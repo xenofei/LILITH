@@ -1424,13 +1424,17 @@ async fn a_genuine_move_seen_while_the_core_runs_is_still_moved() {
     fx.shutdown().await;
 }
 
-/// The folder name whose listing [`DenyProbe`] refuses (`PermissionDenied`), if any.
-static DENY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// [`SystemProbe`], except that listing the folder it names (none at first) fails with
+/// `PermissionDenied`: a folder that is there but can't be read. Each test has its own name to
+/// deny: tests run at once, and a name shared between them denied a folder in the wrong test.
+#[derive(Debug, Default)]
+struct DenyProbe(std::sync::Mutex<Option<String>>);
 
-/// [`SystemProbe`], except that listing the folder named in [`DENY`] fails with
-/// `PermissionDenied`: a folder that is there but can't be read.
-#[derive(Debug)]
-struct DenyProbe;
+impl DenyProbe {
+    fn deny(&self, name: Option<&str>) {
+        *self.0.lock().unwrap() = name.map(str::to_string);
+    }
+}
 
 impl Probe for DenyProbe {
     fn identity(&self, p: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
@@ -1449,7 +1453,7 @@ impl Probe for DenyProbe {
         SystemProbe.reparse_tag(p)
     }
     fn read_dir(&self, dir: &Path) -> std::io::Result<std::fs::ReadDir> {
-        let denied = DENY.lock().unwrap().clone();
+        let denied = self.0.lock().unwrap().clone();
         if let Some(name) = denied
             && dir.file_name().is_some_and(|n| n.to_string_lossy() == name)
         {
@@ -1464,16 +1468,16 @@ async fn an_unreadable_original_is_never_dropped_nor_its_copy_a_move() {
     // The crane beside a plain copy (same UUID). The crane's folder then can't be listed: the
     // index marks its files `missing`, but "can't read" is not "gone", so its rows stay, and
     // the copy's move is never accepted (no redirect sends the crane's refs to the copy).
-    *DENY.lock().unwrap() = None;
-    let fx = Fx::with_probe(crane_copied, Arc::new(DenyProbe));
+    let probe = Arc::new(DenyProbe::default());
+    let fx = Fx::with_probe(crane_copied, probe.clone());
     fx.open().await.index.ready().await;
     assert_eq!(fx.get(COPY).await["repair"]["kind"], "copy");
-    *DENY.lock().unwrap() = Some(CRANE.to_string());
+    probe.deny(Some(CRANE));
     fx.reconcile().await;
     let ids = fx.ids().await;
     let accepted = fx.accept(COPY).await;
     let wrote = fx.redirects().is_some();
-    *DENY.lock().unwrap() = None;
+    probe.deny(None);
     assert!(ids.contains(&CRANE.to_string()), "{ids:?}");
     assert!(matches!(accepted, Outcome::Error { .. }), "{accepted:?}");
     assert!(!wrote, "no redirect");
@@ -1485,23 +1489,23 @@ async fn accept_move_refuses_while_the_old_folder_is_on_disk_whatever_the_index_
     // The index believes the crane gone (its folder can't be listed, so its files are
     // `missing`; the row is kept, with the copy's UUID): the copy reads `moved`. The crane's
     // folder is still on disk, so accept_move refuses and writes nothing.
-    *DENY.lock().unwrap() = None;
-    let fx = Fx::with_probe(crane_copied, Arc::new(DenyProbe));
+    let probe = Arc::new(DenyProbe::default());
+    let fx = Fx::with_probe(crane_copied, probe.clone());
     fx.open().await.index.ready().await;
-    *DENY.lock().unwrap() = Some(CRANE.to_string());
+    probe.deny(Some(CRANE));
     fx.reconcile().await;
     let kind = fx.get(COPY).await["repair"]["kind"].clone();
     let copy_file = manifest_in(&asset_dir(&fx.ws, COPY));
     let bytes = std::fs::read(&copy_file).unwrap();
     let accepted = fx.accept(COPY).await;
     let wrote = fx.redirects().is_some();
-    *DENY.lock().unwrap() = None;
+    probe.deny(None);
     assert_eq!(kind, "moved", "the index believes the old folder gone");
     let e = error(accepted);
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message
-            .contains(&format!("folder projects/{P}/assets/{CRANE}"))
+            .ends_with(&format!("\nthe folder there: projects/{P}/assets/{CRANE}"))
             && e.message.contains("remove or rename"),
         "{}",
         e.message
@@ -1584,7 +1588,7 @@ async fn accept_move_refuses_when_the_old_assets_folder_cant_be_listed() {
     assert!(wrote.is_none(), "{wrote:?}");
     assert!(
         e.message
-            .contains(&format!("folder projects/{P}/assets/{CRANE}"))
+            .ends_with(&format!("\nthe folder there: projects/{P}/assets/{CRANE}"))
             && e.message.contains("remove or rename"),
         "names the folder and what to do: {}",
         e.message
@@ -1603,7 +1607,7 @@ async fn accept_move_says_what_to_do_about_a_file_at_the_old_place() {
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message
-            .contains(&format!("file projects/{P}/assets/{CRANE}"))
+            .ends_with(&format!("\nthe file there: projects/{P}/assets/{CRANE}"))
             && e.message.contains("remove or rename")
             && e.message.contains("asset.accept_move again"),
         "{}",
@@ -1635,9 +1639,18 @@ async fn two_claimants_are_refused(fx: &Fx, a: &str, b: &str) {
         assert_eq!(fx.get(me).await["repair"]["kind"], "invalid", "{me}");
         let e = error(fx.accept(me).await);
         assert_eq!(e.code, "repair.not_needed", "{me}: {e:?}");
+        // The words first, then each place on its own line, last (Appendix M "App reports").
         assert!(
-            e.message.contains(&format!(
-                "{P}/{other} also names {P}/{CRANE} as the folder it moved from"
+            e.message.contains(
+                "Another asset's folder also names this folder's old place as the folder it \
+                 moved from"
+            ),
+            "{me}: {}",
+            e.message
+        );
+        assert!(
+            e.message.ends_with(&format!(
+                "\nthe old place: {P}/{CRANE}\nthe other asset: {P}/{other}"
             )),
             "{me}: names the other claimant: {}",
             e.message
@@ -1954,10 +1967,12 @@ async fn accept_move_never_redirects_a_trashed_assets_old_name() {
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message.contains(&format!("in the trash (entry {entry})"))
-            && e.message.contains(&format!(
-                "Restoring that entry with trash.restore puts that older asset back at \
-                 {P}/{CRANE}, and this folder is then a copy of it"
-            ))
+            && e.message.contains(
+                "Restoring that entry with trash.restore puts that older asset back at the old \
+                 place, and this folder is then a copy of it"
+            )
+            && e.message
+                .ends_with(&format!("\nthe old place: {P}/{CRANE}"))
             && e.message.contains(
                 "Otherwise wait until the trash purges the entry (30 days after it was \
                  trashed), then call asset.accept_move again."
@@ -1997,19 +2012,30 @@ async fn the_claimants_refusal_reads_right_and_suggests_only_valid_names() {
     let e = error(fx.accept("chr_third").await);
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     let m = &e.message;
+    // The words first, then each place on its own line, last (Appendix M "App reports").
     assert!(
-        m.contains(&format!("{P}/{ORIGAMI} and {P}/{XENON} also name")),
+        m.contains("Other assets' folders also name this folder's old place"),
         "plural: {m}"
+    );
+    assert!(
+        m.ends_with(&format!(
+            "\nthe old place: {P}/{CRANE}\nthe other assets:\n{P}/{ORIGAMI}\n{P}/{XENON}"
+        )),
+        "{m}"
     );
     assert!(
         !m.contains("Chr_Paper_Crane"),
         "no invalid name suggested: {m}"
     );
-    assert!(m.contains(&format!("back to {P}/{CRANE}")), "{m}");
+    assert!(
+        m.contains("back to the old place's name, in lowercase"),
+        "{m}"
+    );
     let e = error(fx.accept(XENON).await);
     assert!(
-        e.message
-            .contains(&format!("{P}/{ORIGAMI} and {P}/chr_third also name")),
+        e.message.ends_with(&format!(
+            "\nthe other assets:\n{P}/{ORIGAMI}\n{P}/chr_third"
+        )),
         "{}",
         e.message
     );
@@ -2043,10 +2069,12 @@ async fn accept_move_never_takes_over_a_name_trashed_with_no_redirect() {
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message.contains(&format!("in the trash (entry {entry})"))
-            && e.message.contains(&format!(
-                "Restoring that entry with trash.restore puts that older asset back at \
-                 {P}/{CRANE}, and this folder is then a copy of it"
-            ))
+            && e.message.contains(
+                "Restoring that entry with trash.restore puts that older asset back at the old \
+                 place, and this folder is then a copy of it"
+            )
+            && e.message
+                .ends_with(&format!("\nthe old place: {P}/{CRANE}"))
             && e.message.contains(
                 "Otherwise wait until the trash purges the entry (30 days after it was \
                  trashed), then call asset.accept_move again."

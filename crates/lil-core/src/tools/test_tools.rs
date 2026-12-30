@@ -80,7 +80,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::registry::{
-    CallCtx, ConfirmPolicy, Registry, ToolMeta, TouchDecl, facts_fn, typed_tool, with_estimate_key,
+    CallCtx, ConfirmPolicy, Registry, ToolMeta, TouchDecl, facts_fn, typed_tool, waiting,
+    with_estimate_key,
 };
 use crate::jobs::{
     EngineKind, EstimateKey, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec,
@@ -914,6 +915,10 @@ struct DesktopArgs {
     /// `true`: every post fails; `false`: posts work again.
     #[serde(default)]
     post_fails: Option<bool>,
+    /// `true`: setting the power request fails while it stays available; `false`: it works
+    /// again.
+    #[serde(default)]
+    power_refused: Option<bool>,
     /// Forget the recorded toasts first.
     #[serde(default)]
     clear: bool,
@@ -960,7 +965,7 @@ pub fn register_test_desktop(
     use lil_platform::desktop_fake::ToastOp;
     reg.register(typed_tool(
         "test.desktop",
-        "Test channels only: sets the fake desktop (fullscreen no/d3d/busy/presentation, the foreground suite/other, the shortcut and handlers present or missing, the toasts state; clear forgets the recorded toasts) and returns the toasts it recorded, whether the power request is held, and how many times the fullscreen state was polled.",
+        "Test channels only: sets the fake desktop (fullscreen no/d3d/busy/presentation, the foreground suite/other, the shortcut and handlers present or missing, the toasts state, the power request refused though available; clear forgets the recorded toasts) and returns the toasts it recorded, whether the power request is held, and how many times the fullscreen state was polled.",
         EffectClass::Write,
         TEST_MODULE,
         move |ctx, args: DesktopArgs| {
@@ -1021,6 +1026,9 @@ pub fn register_test_desktop(
                 }
                 if let Some(fails) = args.post_fails {
                     fake.set_post_fails(fails);
+                }
+                if let Some(refused) = args.power_refused {
+                    fake.set_power_refused(refused);
                 }
                 if args.clear {
                     fake.clear();
@@ -1107,7 +1115,8 @@ pub fn register_test_tools(reg: &mut Registry, gates: Arc<TestGates>, states: Ar
     ));
 
     let block_counters = counters.clone();
-    reg.register(typed_tool(
+    // It waits on its gate by design: its span has no slow-operation budget.
+    reg.register(waiting(typed_tool(
         "test.block",
         "Test channels only: a write that waits until an in-process test opens its gate.",
         EffectClass::Write,
@@ -1127,7 +1136,7 @@ pub fn register_test_tools(reg: &mut Registry, gates: Arc<TestGates>, states: Ar
                 ))
             })
         },
-    ));
+    )));
 
     reg.register(typed_tool(
         "test.panic",

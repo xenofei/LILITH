@@ -1,8 +1,11 @@
 //! `Core`, the QML singleton of module `Lilith.Core` (APP-028): the app's one connection to the
 //! core.
 //!
-//! - **Properties:** `connection` (`connecting`, `ready`, `reconnecting`, `incompatible` or
-//!   `unavailable`), `coreProtocol`, `workspace` (`{id, path}`, or null), `project` (the
+//! - **Properties:** `connection` (`connecting`, `ready`, `not_answering` (ready, but the core
+//!   doesn't answer: the runtime's "Not answering", APP-034), `reconnecting`, `incompatible` or
+//!   `unavailable`), `coreProtocol`, `coreTakesAllTopics` (the connection is ready and its core
+//!   takes the topic `*`, from its hello's protocol and `lil_protocol::ALL_TOPICS_SINCE`; false
+//!   otherwise), `workspace` (`{id, path}`, or null), `project` (the
 //!   app's project as the last `app/set_context` answered it, empty for none: the project
 //!   switcher tells it through `noteProject`, since the session keeps its project per connection),
 //!   `unavailable` (while `connection` is `unavailable`: `{reason, cause, code?, retry?, label,
@@ -12,7 +15,8 @@
 //!   workspace, else "Core unavailable" and "The core isn't available"; else null),
 //!   `channelScheme`, `startTimes` (`{firstFrameMs, interactiveMs}` of this start, APP-136, as
 //!   they become known), `buildId` (this app's own) and `coreBuildId` (the `build_id` of the core's
-//!   hello; empty until one is in), `proofWarning` (ARCH-027: the connection's core didn't prove
+//!   hello; empty until one is in), `coreInstance` (its `instance_id`, the same way: another one
+//!   is a restarted core), `proofWarning` (ARCH-027: the connection's core didn't prove
 //!   it holds its pipe and the session carried on with it, in words; set at each `ready`, empty
 //!   when the core proved it), and the build stamp (`build_stamp`, QA-097): `sourceCommit`
 //!   (the commit this app was built from, empty when unstamped), `sourceDirty`, `planBranch` (its
@@ -43,12 +47,15 @@
 //!   callbacks; a call waiting on its confirmation is then detached, not cancelled (APP-029):
 //!   Core keeps the request, an approval still resends it once, and its outcome, signalled to
 //!   nobody, closes the request. Any other open call is cancelled.
-//! - **Events:** `subscribe(topic)` and `unsubscribe(topic)`, counted per topic: each
-//!   subscriber unsubscribes only itself, so they come in pairs. A panel follows a topic only
-//!   through `CoreCall.subscribe(core, topic, owner, onEvent)`, which unsubscribes once, when it
-//!   is ended or its owner is destroyed. Each event of a followed topic comes as
-//!   `coreEvent(topic, kind, seq, dataJson)`, throttled (APP-027); not `event`, which would hide
-//!   `QObject::event`. `kind` is `event`, `snapshot` or `resync_required`.
+//! - **Events:** `subscribe(topic)` and `unsubscribe(topic)`, counted per topic: each subscriber
+//!   unsubscribes only itself, so they come in pairs. A panel follows a topic only through
+//!   `CoreCall.subscribe(core, topic, owner, onEvent)`, which unsubscribes once, when it is ended
+//!   or its owner is destroyed. Each event of a followed topic comes as `coreEvent(topic, kind,
+//!   seq, dataJson)`, throttled (APP-027); not `event`, which would hide `QObject::event`. `kind`
+//!   is `event`, `snapshot` or `resync_required`. The topic `*` brings every topic's events but
+//!   APP-134's leave-outs (since `lil_protocol::ALL_TOPICS_SINCE`; the event log follows it).
+//!   `topicSubscribed(topic)` says the session's subscribe of a followed topic came back ok (at
+//!   once for a topic already answered).
 //! - **What a model does with them** (ARCH-100, APP-033; Checkpoint A):
 //!   - it loads its state with the topic's tool, and applies every later event as the state it
 //!     carries: events can overtake one another within a topic (`throttle`), so none is a step
@@ -66,7 +73,11 @@
 //! - **Others:** `retryNow()` (the Unavailable banner's "Try again"), `endSession()` (the app
 //!   closes: the session ends now, and every later request fails `core.unreachable`),
 //!   `shownText(text, maxChars)` (`lil_parse::shown_text`, P4a-R8), `shownLinkText(text,
-//!   maxChars)` (`args::shown_outside`, P4a-R9).
+//!   maxChars)` (`args::shown_outside`, P4a-R9), and `explanationPage(code)` (QA-111): an error
+//!   code's plain page, `{happened, matters, todo}`, from the pages the suite ships
+//!   (`lil_protocol::explanations`, the same compiled text the core reads), so it shows with no
+//!   core and while the core doesn't answer; null for a code with no page. The app keeps no
+//!   copy of the pages.
 //!
 //! The session starts only in a process that asked for one ([`super::serve`]): lil-image does,
 //! the QML tests don't, and there every request fails `core.unreachable` and the connection is
@@ -77,7 +88,7 @@ use core::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QString, QVariant};
+use cxx_qt_lib::{QMap, QMapPair_QString_QVariant, QString, QVariant};
 use lil_protocol::EventKind;
 use tokio::task::AbortHandle;
 
@@ -101,7 +112,9 @@ pub mod qobject {
         #[qproperty(QString, build_id, READ, CONSTANT)]
         #[qproperty(QString, connection, READ, NOTIFY)]
         #[qproperty(QString, core_protocol, READ, NOTIFY)]
+        #[qproperty(bool, core_takes_all_topics, READ, NOTIFY)]
         #[qproperty(QString, core_build_id, READ, NOTIFY)]
+        #[qproperty(QString, core_instance, READ, NOTIFY)]
         #[qproperty(QString, proof_warning, READ, NOTIFY)]
         #[qproperty(QVariant, workspace, READ, NOTIFY)]
         #[qproperty(QString, project, READ, NOTIFY)]
@@ -152,6 +165,11 @@ pub mod qobject {
         #[qinvokable]
         fn shown_link_text(self: &Core, text: &QString, max_chars: i32) -> QString;
 
+        /// `code`'s explanation page, `{happened, matters, todo}`, or null for a code with none
+        /// (QA-111).
+        #[qinvokable]
+        fn explanation_page(self: &Core, code: &QString) -> QVariant;
+
         /// Switches to workspace `id` with a new hello (P4a-R34).
         #[qinvokable]
         fn set_workspace(self: Pin<&mut Core>, id: &QString) -> QString;
@@ -187,6 +205,10 @@ pub mod qobject {
 
         #[qsignal]
         fn call_pending_confirmation(self: Pin<&mut Core>, id: QString, pending_json: QString);
+
+        /// The session's subscribe of `topic` came back ok: its events come from now on.
+        #[qsignal]
+        fn topic_subscribed(self: Pin<&mut Core>, topic: QString);
 
         #[qsignal]
         fn core_event(
@@ -224,7 +246,9 @@ pub struct CoreRust {
     build_id: QString,
     connection: QString,
     core_protocol: QString,
+    core_takes_all_topics: bool,
     core_build_id: QString,
+    core_instance: QString,
     proof_warning: QString,
     workspace: QVariant,
     /// The id of `workspace`, which each `call` and `app_call` is bound to.
@@ -251,7 +275,9 @@ impl Default for CoreRust {
             build_id: QString::from(lil_protocol::session::BUILD_ID),
             connection: QString::from("connecting"),
             core_protocol: QString::default(),
+            core_takes_all_topics: false,
             core_build_id: QString::default(),
+            core_instance: QString::default(),
             proof_warning: QString::default(),
             workspace: QVariant::default(),
             shown_workspace: ShownWorkspace::default(),
@@ -327,10 +353,19 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                 if let (true, Some(protocol)) = (protocol_changed, protocol) {
                     core.as_mut().rust_mut().core_protocol = protocol;
                 }
+                let takes_changed = core.core_takes_all_topics != view.takes_all_topics;
+                if takes_changed {
+                    core.as_mut().rust_mut().core_takes_all_topics = view.takes_all_topics;
+                }
                 let build_id = view.core_build_id.map(|b| QString::from(b.as_str()));
                 let build_id_changed = build_id.as_ref().is_some_and(|b| core.core_build_id != *b);
                 if let (true, Some(build_id)) = (build_id_changed, build_id) {
                     core.as_mut().rust_mut().core_build_id = build_id;
+                }
+                let instance = view.core_instance.map(|i| QString::from(i.as_str()));
+                let instance_changed = instance.as_ref().is_some_and(|i| core.core_instance != *i);
+                if let (true, Some(instance)) = (instance_changed, instance) {
+                    core.as_mut().rust_mut().core_instance = instance;
                 }
                 let warning = view.proof_warning.map(|w| QString::from(w.as_str()));
                 let warning_changed = warning.as_ref().is_some_and(|w| core.proof_warning != *w);
@@ -355,8 +390,14 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                 if protocol_changed {
                     core.as_mut().core_protocol_changed();
                 }
+                if takes_changed {
+                    core.as_mut().core_takes_all_topics_changed();
+                }
                 if build_id_changed {
                     core.as_mut().core_build_id_changed();
+                }
+                if instance_changed {
+                    core.as_mut().core_instance_changed();
                 }
                 if warning_changed {
                     core.as_mut().proof_warning_changed();
@@ -395,6 +436,10 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                         QString::from(json.as_str()),
                     );
                 }
+            }
+            Delivery::Subscribed(topic) => {
+                core.as_mut()
+                    .topic_subscribed(QString::from(topic.as_str()));
             }
             Delivery::Event(ev) => {
                 let kind = match ev.kind {
@@ -546,6 +591,10 @@ impl qobject::Core {
         QString::from(lil_parse::shown_text(&text.to_string(), max).as_str())
     }
 
+    pub fn explanation_page(&self, code: &QString) -> QVariant {
+        page_variant(&code.to_string())
+    }
+
     pub fn shown_link_text(&self, text: &QString, max_chars: i32) -> QString {
         let max = usize::try_from(max_chars).unwrap_or(0);
         QString::from(crate::args::shown_outside(&text.to_string(), max).as_str())
@@ -579,5 +628,65 @@ impl qobject::Core {
             .as_ref()
             .and_then(|r| r.last_seq(&topic.to_string()))
             .map_or(-1.0, |seq| seq as f64)
+    }
+}
+
+/// `code`'s page from `lil_protocol::explanations` as a map of its three parts; an invalid
+/// variant (QML's null) for a code with no page.
+fn page_variant(code: &str) -> QVariant {
+    let Some(page) = lil_protocol::explanations::page(code) else {
+        return QVariant::default();
+    };
+    let mut map = QMap::<QMapPair_QString_QVariant>::default();
+    for (part, text) in [
+        ("happened", &page.happened),
+        ("matters", &page.matters),
+        ("todo", &page.todo),
+    ] {
+        map.insert(
+            QString::from(part),
+            QVariant::from(&QString::from(text.as_str())),
+        );
+    }
+    QVariant::from(&map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// QA-111: `Core.explanationPage` gives every catalogue code's page as the suite ships it,
+    /// part for part, and null for a code with none.
+    #[test]
+    fn explanation_page_is_the_shipped_page_of_every_code() {
+        for spec in lil_protocol::codes::ALL {
+            let page = lil_protocol::explanations::page(spec.code)
+                .unwrap_or_else(|| panic!("{} has a page", spec.code));
+            let map = page_variant(spec.code)
+                .value::<QMap<QMapPair_QString_QVariant>>()
+                .unwrap_or_else(|| panic!("{}'s page is a map", spec.code));
+            assert_eq!(map.len(), 3, "{}: three parts", spec.code);
+            for (part, text) in [
+                ("happened", &page.happened),
+                ("matters", &page.matters),
+                ("todo", &page.todo),
+            ] {
+                let shown = map
+                    .get(&QString::from(part))
+                    .and_then(|v| v.value::<QString>())
+                    .map(|q| q.to_string());
+                assert_eq!(
+                    shown.as_deref(),
+                    Some(text.as_str()),
+                    "{} {part}",
+                    spec.code
+                );
+            }
+        }
+        assert!(
+            page_variant("no.such_code")
+                .value::<QMap<QMapPair_QString_QVariant>>()
+                .is_none()
+        );
     }
 }

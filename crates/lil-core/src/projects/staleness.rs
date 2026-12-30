@@ -17,7 +17,7 @@
 //! name pins it. An input that doesn't resolve (a loop, a dead end, the trash) can't make its
 //! asset stale. A redirects file that can't be read or parsed fails the check only when an
 //! input or a pin of a checked asset needs it (its name has no live folder), naming that asset
-//! and that input or pin: never a silent "no redirects".
+//! and that input or pin in its data: never a silent "no redirects".
 //!
 //! The check is two steps, [`plan_staleness`] (reads only; every failure happens here) and
 //! [`apply_staleness`] (the manifest edits), so `project.set_status` plans before it writes
@@ -27,15 +27,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use lil_protocol::{ErrorBody, codes};
 use lil_schema::{
     AssetRef, LinkRef, Manifest, ManifestView, Reason, SCHEME, Status, StatusBy, StatusEvent,
     Version, change_status,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::redirects::REDIRECTS_YAML;
 use super::resolve::Resolver;
 use super::{ProjectFile, read_project};
+use crate::events::Op;
 use crate::graph::is_stale;
 use crate::index::{Index, IndexError};
 use crate::store::{Store, StoreError, Writer, WsPath};
@@ -48,22 +50,27 @@ fn index_error(e: &IndexError) -> StoreError {
     }
 }
 
-/// A redirects file that can't be read or parsed, needed for `needed` (`"<asset>'s input
-/// <ref>"`), as a store error: one that doesn't parse is `yaml.unsupported_edit` (as a
-/// `project.yaml` that doesn't parse is for `project.set_status`), any other failure
-/// `store.io`. The message says why, names the file once and says what needed it.
-pub(crate) fn redirects_error(e: &lil_protocol::ErrorBody, needed: &str) -> StoreError {
-    if e.code == lil_protocol::codes::MANIFEST_NEEDS_REPAIR.code {
-        StoreError::YamlUnsupported(format!("{} (needed for {needed})", e.message))
+/// A redirects file that can't be read or parsed, needed for `needed` ("an input of an asset"),
+/// as the store's error: one that doesn't parse is `yaml.unsupported_edit` (as a `project.yaml`
+/// that doesn't parse is for `project.set_status`), any other failure `store.io`. The message
+/// says what needed it on a line of its own, then why, and names the file once, at a line's end.
+/// Whose input it is stands in the data, `about` (`ErrorBody::about`).
+pub(crate) fn redirects_error(e: &ErrorBody, needed: &str, about: Value) -> ErrorBody {
+    let error = if e.code == codes::MANIFEST_NEEDS_REPAIR.code {
+        StoreError::YamlUnsupported(format!(
+            "The redirects file was needed for {needed}\n{}",
+            e.message
+        ))
     } else {
-        // The store's message already starts with the path; `StoreError::Io` adds it again.
-        let prefix = format!("`{REDIRECTS_YAML}`: ");
-        let why = e.message.strip_prefix(&prefix).unwrap_or(&e.message);
+        // The store's message already ends with the path; `StoreError::Io` adds it again.
+        let suffix = format!(": `{REDIRECTS_YAML}`");
+        let why = e.message.strip_suffix(&suffix).unwrap_or(&e.message);
         StoreError::Io {
             path: REDIRECTS_YAML.to_string(),
-            why: format!("{why} (needed for {needed})"),
+            why: format!("The redirects file was needed for {needed}\n{why}"),
         }
-    }
+    };
+    error.to_error("").about(about)
 }
 
 /// Whether `project.yaml` of `slug` says `archived`.
@@ -163,10 +170,11 @@ async fn resolved(
     resolver: &Resolver<'_>,
     target: &(String, String),
     needed: &str,
-) -> Result<Option<(String, String)>, StoreError> {
+    about: &Value,
+) -> Result<Option<(String, String)>, ErrorBody> {
     match resolver.resolve_name(&target.0, &target.1).await {
         Ok(r) => Ok(Some((r.project, r.asset_id))),
-        Err(e) if resolver.is_file_error(&e) => Err(redirects_error(&e, needed)),
+        Err(e) if resolver.is_file_error(&e) => Err(redirects_error(&e, needed, about.clone())),
         Err(_) => Ok(None),
     }
 }
@@ -180,17 +188,16 @@ async fn stale_input(
     project: &str,
     view: &ManifestView,
     approved: &mut HashMap<(String, String), Option<Version>>,
-) -> Result<Option<(String, Version, String)>, StoreError> {
-    let asset = &view.asset_id;
+) -> Result<Option<(String, Version, String)>, ErrorBody> {
+    let about = |link: &str| json!({"project": project, "asset_id": view.asset_id, "ref": link});
     let mut pinned: Vec<(String, String)> = Vec::new();
     for pin in &view.pinned_inputs {
         let Ok(link) = pin.r#ref.parse::<LinkRef>() else {
             continue;
         };
         if let Some((target, _)) = target_of(project, &link) {
-            let needed = format!("{asset}'s pin {}", pin.r#ref);
             pinned.push(
-                resolved(resolver, &target, &needed)
+                resolved(resolver, &target, "a pin of an asset", &about(&pin.r#ref))
                     .await?
                     .unwrap_or(target),
             );
@@ -203,8 +210,8 @@ async fn stale_input(
         let Some((named, version)) = target_of(project, &link) else {
             continue;
         };
-        let needed = format!("{asset}'s input {}", input.r#ref);
-        let Some(target) = resolved(resolver, &named, &needed).await? else {
+        let about = about(&input.r#ref);
+        let Some(target) = resolved(resolver, &named, "an input of an asset", &about).await? else {
             continue;
         };
         let now = match approved.get(&target) {
@@ -253,19 +260,19 @@ fn manifest_sha256(m: &Manifest) -> String {
 /// # Errors
 /// `store.io` when the index fails; the redirects file's error (`yaml.unsupported_edit`, or
 /// `store.io` when it can't be read) when a checked input or pin needs it.
-pub async fn plan_staleness(
-    ws: &OpenWorkspace,
-    project: &str,
-) -> Result<StalenessPlan, StoreError> {
-    ws.index.ready_result().await.map_err(|e| index_error(&e))?;
+pub async fn plan_staleness(ws: &OpenWorkspace, project: &str) -> Result<StalenessPlan, ErrorBody> {
+    ws.index
+        .ready_result()
+        .await
+        .map_err(|e| index_error(&e).to_error(""))?;
     let resolver = Resolver::load(&ws.index, &ws.store)
         .await
-        .map_err(|e| redirects_error(&e, "the staleness check"))?;
+        .map_err(|e| redirects_error(&e, "the staleness check", json!({"project": project})))?;
     let assets = ws
         .index
         .assets_of(project)
         .await
-        .map_err(|e| index_error(&e))?;
+        .map_err(|e| index_error(&e).to_error(""))?;
     let mut approved: HashMap<(String, String), Option<Version>> = HashMap::new();
     let mut marks = Vec::new();
     for asset in assets {
@@ -310,9 +317,9 @@ pub async fn plan_staleness(
 pub async fn restore_staleness(
     ws: &OpenWorkspace,
     project: &str,
-) -> Result<Vec<String>, StoreError> {
+) -> Result<Vec<String>, ErrorBody> {
     let plan = plan_staleness(ws, project).await?;
-    apply_staleness(ws, plan).await
+    apply_staleness(ws, plan).await.map_err(|e| e.to_error(""))
 }
 
 /// The second step of [`restore_staleness`]: marks each planned asset stale. Each edit is the
@@ -393,19 +400,38 @@ pub async fn stale_ref(
     let Some(version) = approved else {
         return format!("{SCHEME}{ws_id}/{project}/{asset_id}");
     };
+    let op = Op::of("projects.stale_ref");
+    let diagnostics = store.diagnostics().file(&format!(
+        "projects/{project}/assets/{asset_id}/{asset_id}.manifest.json"
+    ));
     let sha256 = match store.versions(project, asset_id).await {
-        Ok(versions) => versions
-            .into_iter()
-            .find(|v| v.version == version)
-            .and_then(|v| v.content_hash),
+        Ok(versions) => {
+            let sha256 = versions
+                .into_iter()
+                .find(|v| v.version == version)
+                .and_then(|v| v.content_hash);
+            if sha256.is_none() {
+                tracing::warn!(project, asset_id, %version, "no folder for the approved version; its ref carries no content hash");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE, op,
+                    &format!("The approved version v{version} of an asset has no folder, so its reference carries no content hash."),
+                    json!({"project": project, "asset_id": asset_id, "version": version.to_string()}),
+                );
+            } else {
+                diagnostics.passed(&codes::STORE_FILE_UNUSABLE, op);
+            }
+            sha256
+        }
         Err(e) => {
             tracing::warn!(project, asset_id, error = %e, "a stale asset's versions can't be read");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE, op,
+                &format!("A stale asset's versions can't be read, so its reference carries no content hash: {e}"),
+                json!({"project": project, "asset_id": asset_id}),
+            );
             None
         }
     };
-    if sha256.is_none() {
-        tracing::warn!(project, asset_id, %version, "no folder for the approved version; its ref carries no content hash");
-    }
     AssetRef::Sealed {
         ws: ws_id.to_string(),
         project: project.to_string(),

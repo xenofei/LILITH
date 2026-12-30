@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-  The hands-off check of the Diagnostics panel's bundle export and Backups in the deployed
-  lil-image (ARCH-121, ARCH-122, APP-133, APP-134), in one stretch:
+  The hands-off check of the Diagnostics panel's bundle export, Backups, a link to a finding and a
+  frozen interface in the deployed lil-image (ARCH-121, ARCH-122, APP-133, APP-134, APP-020, QA-109),
+  in one stretch, usually 1 to 2 minutes, longer if Windows holds the front, 10 at most:
     pwsh -NoProfile -File tools/sandbox/diagnostics-check.ps1 [-DryRun]
 
 .DESCRIPTION
@@ -9,22 +10,38 @@
   2. A test channel under a new temporary root (LIL_CHANNEL=test-diagcheck, LIL_TEST_ROOT): the
      deployed lil-image starts on it, with its own test-channel core, and is driven through UI
      Automation. Its dock tab (else Ctrl+6) opens Diagnostics, and then:
-       (a) "Export diagnostics bundle" opens the save dialog: the ComboBox window under
+       (a) "Export diagnostics bundle" opens the bundle's preview (QA-121), "Save…" its save
+           step, and "Choose a file…" the save dialog ("Save the diagnostics bundle"): the
+           ComboBox window under
            FileTypeControlHost (UI Automation shows that host with nothing under it on this Windows
            build) shows *.zip; if no text can be read there, the filter counts as NOT CHECKED,
            neither a pass nor a failure, and tst_diagnostics is what checks it. The file name box
            (id 1001 under FileNameControlHost; the address bar has another 1001) reads empty, which
            counts only once a probe typed into it reads back the same way, and a box that can't be
            found or read fails, with its shape (no names or values) in the output and in -DiagDir.
-           Cancel makes no bundle, checked on disk in the core's folder and in the folder the file
-           would go to;
-       (b) a save to <temp>\out\bundle.zip: the file is a valid ZIP with the bundle's entries, and
-           nothing is left beside it;
+           Cancel makes no bundle, checked on disk in the core's folder (its files: the preview is a
+           folder there) and in the folder the file would go to;
+       (b) a save to <temp>\out\bundle.zip: "Choose a file…" again, then the save step's "Save":
+           the file is a valid ZIP with the bundle's entries, nothing is left beside it, and the
+           core wrote no bundle into its own folder (it writes the zip where you pick);
        (c) "Show in Explorer": an Explorer window opens on that temporary folder with the file
            selected, found through the shell's window list by its folder alone, and only that
            window is closed. If it can't be told apart safely, nothing is closed and the run says
            so;
-       (d) "Open Backups" on the real windows platform: the Backups panel's empty state shows.
+       (d) "Open Backups" on the real windows platform: the Backups panel opens in a window of its own,
+           which stays until the app closes, and its empty state shows;
+       (e) a link to a finding, which is what a notification's click starts: with the Hardware panel in
+           front of Diagnostics, the deployed lil-image is started a second time with
+           lil-test-diagcheck:diagnostics/F-000000. The second process must end by itself with exit
+           code 0 (it opens no window), Diagnostics must be in front of its tabs again, and it must say
+           that the finding is no longer kept. The app's main window must have the front; if the app's
+           log says Windows refused it, its taskbar button flashes and that part counts as NOT CHECKED.
+           No notification is shown, and the step registers nothing with Windows;
+       (f) a frozen interface: the GUI thread of that lil-image is suspended for 7 s and resumed. The
+           app's windows don't answer or redraw meanwhile, and Windows may dim them and add "Not
+           responding" to their titles. Then Diagnostics must list the finding "A LILITH app's window didn't respond for
+           more than 5 seconds.", which the app's stall watcher reports from its own thread. The
+           finding is in the test channel's data, which the cleanup removes.
      Then the app's log is read for QML errors from these panels.
   On a failure, the app's UIA tree and the test channel's logs go to -DiagDir first. The tree holds
   no name from a dialog's file list, navigation pane, address bar or breadcrumb.
@@ -44,12 +61,28 @@
   No key or press is sent unless the foreground window, and the window under the target's point, are
   lil-image's (the run fails instead).
 
-  One trace stays outside the test channel, and it is left alone: the save dialog's own history
-  (ComDlg32 OpenSavePidlMRU, under the user's registry) gains an entry for the saved file. Windows
-  writes it, and this script doesn't clean the user's registry.
+  How the freeze in (f) always ends. A hidden helper process, not this script, suspends the thread, waits
+  and resumes it in its own `finally`, so the thread is released on time also when this script fails, is
+  stopped or is killed. The helper suspends nothing unless the thread is the app's and the freeze ends
+  before the pop-up's cap less 30 s; this script doesn't start it with under 15 s left to that. It
+  is ended if it runs for 15 s, and whatever happened to it, this script then resumes the thread until its
+  suspend count is 0, and fails if there was anything left to resume. What remains: if this script has
+  been killed and then the helper is ended too within those 7 s, the window stays frozen until lil-image
+  is ended in Task Manager (its data is the test channel's). Ending this script's whole process tree
+  ends lil-image with it.
+  A killed script cleans nothing else up: the lil-image, its core, the temporary root and the registry
+  keys stay, and the next run refuses to start until that lil-image and core are ended.
 
-  -DryRun does the disk checks' self-test, and a bundle from the test core through `lil call`, with
-  the same cleanup: no pop-up, no lil-image, no window.
+  Windows' own history stays outside the test channel, and it is left alone: the save dialog's (ComDlg32
+  under the user's registry) gains an entry for the saved file (OpenSavePidlMRU) and one naming
+  lil-image.exe (CIDSizeMRU), and it may gain one for the last folder (LastVisitedPidlMRU), as Explorer's
+  folder views may for the temporary folder. Windows writes them, and this script doesn't clean the
+  user's registry.
+
+  -DryRun does the disk checks' self-test, the freeze's on a hidden cmd.exe of its own (a normal release,
+  one when this script fails meanwhile, one when the helper is ended, one when this script is killed), the
+  texts and the time (d), (e) and (f) rely on against the source, and a bundle from the test core through
+  `lil call`, with the same cleanup: no pop-up, no lil-image, no window.
 #>
 param(
     # The repository whose build/dev/deploy is checked: by default this script's own.
@@ -117,10 +150,125 @@ function Get-NativeText([System.IntPtr]$hwnd) {
     return [pscustomobject]@{ ok = $true; text = $buffer.ToString() }
 }
 
+# --- The freeze of (f) -----------------------------------------------------------------------------
+# Loaded here and, from this text, by the helper (Windows PowerShell 5.1, so C# 5).
+$freezeSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+namespace LilDiagCheck {
+    public static class Freeze {
+        [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, uint threadId);
+        [DllImport("kernel32.dll")] static extern uint GetProcessIdOfThread(IntPtr thread);
+        [DllImport("kernel32.dll")] static extern uint SuspendThread(IntPtr thread);
+        [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+        const uint Failed = 0xFFFFFFFF;
+
+        // The thread, only when it is the process's: THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION.
+        static IntPtr Open(int processId, int threadId) {
+            IntPtr thread = OpenThread(0x0002 | 0x0800, false, (uint)threadId);
+            if (thread == IntPtr.Zero) throw new InvalidOperationException("the thread can't be opened");
+            if (GetProcessIdOfThread(thread) != (uint)processId) {
+                CloseHandle(thread);
+                throw new InvalidOperationException("the thread isn't that process's");
+            }
+            return thread;
+        }
+
+        // Suspends the thread once for `ms` ms (15 s at most) and resumes it once, whatever happens
+        // between: "held <suspend count before> <suspend count at the release>". "no time", with
+        // nothing suspended, when that would end after `stopTicks` (UTC).
+        public static string Hold(int processId, int threadId, int ms, long stopTicks) {
+            if (ms < 0 || ms > 15000) throw new ArgumentOutOfRangeException("ms");
+            IntPtr thread = Open(processId, threadId);
+            try {
+                // Found before the thread is held, so that the release has nothing left to load.
+                Marshal.Prelink(typeof(Freeze).GetMethod("ResumeThread", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static));
+                if (DateTime.UtcNow.Ticks + ms * TimeSpan.TicksPerMillisecond > stopTicks) return "no time";
+                uint before = Failed;
+                uint release = Failed;
+                try {
+                    before = SuspendThread(thread);
+                    if (before == Failed) throw new InvalidOperationException("the thread can't be suspended");
+                    Thread.Sleep(ms);
+                } finally {
+                    if (before != Failed) release = ResumeThread(thread);
+                }
+                return "held " + before + " " + (release == Failed ? "failed" : release.ToString());
+            } finally { CloseHandle(thread); }
+        }
+
+        // Resumes the thread until it isn't suspended: how many times that took. It suspends nothing,
+        // and resuming a thread that runs does nothing.
+        public static int Release(int processId, int threadId) {
+            IntPtr thread = Open(processId, threadId);
+            try {
+                for (int n = 0; ; ++n) {
+                    uint count = ResumeThread(thread);
+                    if (count == Failed) throw new InvalidOperationException("the thread can't be resumed");
+                    if (count == 0) return n;
+                }
+            } finally { CloseHandle(thread); }
+        }
+    }
+}
+'@
+if (-not ('LilDiagCheck.Freeze' -as [type])) { Add-Type -TypeDefinition $freezeSource }
+# A freeze starts only with this long left in the stretch, and its helper is ended after this long.
+$freezeLimitMs = 15000
+# The helper: a hidden process that holds the thread for `ms` ms by itself. Its console is its own, so
+# Ctrl+C here doesn't reach it, and it says how it went only after the release.
+function Start-FreezeHelper([int]$processId, [int]$threadId, [int]$ms, [long]$stopTicks) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+    $run = "Add-Type -TypeDefinition @'`n$freezeSource`n'@`n[LilDiagCheck.Freeze]::Hold($processId, $threadId, $ms, $stopTicks)"
+    foreach ($a in '-NoProfile', '-NonInteractive', '-Command', $run) { $psi.ArgumentList.Add($a) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    # PowerShell 7's module folders aren't Windows PowerShell's.
+    [void]$psi.Environment.Remove('PSModulePath')
+    $helper = [System.Diagnostics.Process]::Start($psi)
+    $helper.StandardInput.Close()
+    return $helper
+}
+# Freezes the thread for `ms` ms through the helper, with `watch` run meanwhile. Returns {said, left}:
+# the helper's answer, and how many resumes the thread still needed after it, which must be 0.
+function Invoke-Freeze([int]$processId, [int]$threadId, [int]$ms, [scriptblock]$watch = {}) {
+    $stopAt = if ($null -eq $script:stopAt) { [DateTime]::MaxValue } else { $script:stopAt }
+    if ([DateTime]::UtcNow -gt $stopAt.AddMilliseconds(-$freezeLimitMs)) { throw "out of the stretch's time" }
+    $out = [pscustomobject]@{ said = 'the helper did not finish'; left = -1 }
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $helper = $null
+    try {
+        $helper = Start-FreezeHelper $processId $threadId $ms $stopAt.Ticks
+        [void](& $watch)
+    } finally {
+        if ($helper) {
+            if ($helper.WaitForExit([Math]::Max(0, $freezeLimitMs - [int]$clock.ElapsedMilliseconds))) {
+                $out.said = ($helper.StandardOutput.ReadToEnd() + $helper.StandardError.ReadToEnd()).Trim()
+            } else {
+                try { $helper.Kill() } catch { }
+                [void]$helper.WaitForExit(5000)
+            }
+            $out.left = [LilDiagCheck.Freeze]::Release($processId, $threadId)
+            if ($out.left -ne 0) { Write-Host "the thread was still suspended: resumed $($out.left) time(s)" }
+        }
+    }
+    if ($out.said -eq 'no time') { throw "out of the stretch's time" }
+    return $out
+}
+
 # --- The disk checks -------------------------------------------------------------------------
 function Get-Listing([string]$dir) {
     if (-not (Test-Path -LiteralPath $dir)) { return @() }
     @(Get-ChildItem -LiteralPath $dir -Force -File | Sort-Object Name | ForEach-Object { $_.Name })
+}
+# The lines of the app's log that name these panels with an error word: a QML error from one of them.
+function Get-PanelErrors([string[]]$lines) {
+    @($lines | Where-Object { $_ -match 'panels/(diagnostics|backups)' -and $_ -match 'TypeError|ReferenceError|Cannot |is not|Binding loop|Unable to' })
 }
 # Failures of a diagnostics bundle at `file`: a ZIP that opens, with the entries every bundle has
 # and a manifest of a bundle.
@@ -178,6 +326,11 @@ function Self-Test {
         Check (Test-SameFolder $folderUrl $d) 'self-test: a window on the folder is told by its URL'
         Check (-not (Test-SameFolder $folderUrl (Join-Path $d 'src'))) 'self-test: a window on another folder is not'
         Check (-not (Test-SameFolder '' $d)) 'self-test: a window with no location is not'
+        $qml = 'qrc:/qt/qml/Lilith/UiKit/qml/panels'
+        $bad = @(Get-PanelErrors @("$qml/diagnostics/FindingDetail.qml:40:5: TypeError: Cannot read property 'width' of null",
+            "$qml/backups/BackupsPanel.qml:7:3: QML Text: Binding loop detected for property `"width`"",
+            "$qml/hardware/HardwarePanel.qml:7: TypeError: x", 'opened panels/diagnostics'))
+        Check ($bad.Count -eq 2) "self-test: the log check finds a QML error of each of these panels, and no other line ($($bad.Count))"
         # The reader, on controls of this process that are never shown.
         Add-Type -AssemblyName System.Windows.Forms
         $box = [System.Windows.Forms.TextBox]::new()
@@ -209,8 +362,138 @@ function Self-Test {
     } finally { Remove-Item -Recurse -Force -LiteralPath $d }
 }
 
-# --- The test channel ------------------------------------------------------------------------
+# A hidden cmd.exe that answers on its pipe while its one thread runs: the freeze's self-test. It ends
+# when its input closes.
+function Start-Victim {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\cmd.exe'))
+    foreach ($a in '/d', '/q', '/k', 'rem') { $psi.ArgumentList.Add($a) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $v = [pscustomobject]@{ process = $p; thread = 0; asked = 0; line = $null }
+    if (-not (Test-Answer $v 10000)) { throw 'the self-test''s cmd.exe doesn''t answer' }
+    $v.thread = (@($p.Threads) | Sort-Object StartTime | Select-Object -First 1).Id
+    return $v
+}
+# Whether `v` answers a new question within `ms` ms.
+function Test-Answer($v, [int]$ms) {
+    $v.asked++
+    $v.process.StandardInput.WriteLine("echo answer-$($v.asked)")
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if (-not $v.line) { $v.line = $v.process.StandardOutput.ReadLineAsync() }
+        if (-not $v.line.Wait([Math]::Max(0, $ms - [int]$clock.ElapsedMilliseconds))) { return $false }
+        $text = $v.line.Result
+        $v.line = $null
+        if ($null -eq $text) { return $false }
+        if ($text.EndsWith("answer-$($v.asked)")) { return $true }
+    }
+}
+# Until `v` stops answering, 10 s at most: whether it did.
+function Wait-Frozen($v) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($clock.ElapsedMilliseconds -lt 10000) { if (-not (Test-Answer $v 300)) { return $true } }
+    return $false
+}
+function Self-TestFreeze {
+    $d = Join-Path ([IO.Path]::GetTempPath()) ("lil-diagcheck-freeze-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory $d | Out-Null
+    $v = $null
+    $watcher = $null
+    try {
+        $v = Start-Victim
+        $id = $v.process.Id
+        # Nothing is suspended for another process's thread, or without the time for the whole freeze.
+        $why = ''
+        try { [void][LilDiagCheck.Freeze]::Hold($PID, $v.thread, 100, [DateTime]::MaxValue.Ticks) } catch { $why = "$_" }
+        Check ($why -like "*isn't that process's*") 'self-test: a thread of another process is refused'
+        $said = [LilDiagCheck.Freeze]::Hold($id, $v.thread, 3000, [DateTime]::UtcNow.AddSeconds(2).Ticks)
+        Check ($said -eq 'no time' -and (Test-Answer $v 1000)) "self-test: a freeze that would end past the deadline doesn't start ($said)"
+        $script:stopAt = [DateTime]::UtcNow.AddMilliseconds($freezeLimitMs - 1000)
+        $why = ''
+        try { [void](Invoke-Freeze $id $v.thread 1000) } catch { $why = "$_" } finally { $script:stopAt = $null }
+        Check ($why -like "out of the stretch's time*" -and (Test-Answer $v 1000)) "self-test: with under $($freezeLimitMs / 1000) s left the helper isn't started"
+
+        # A normal release.
+        $seen = [pscustomobject]@{ frozen = $false }
+        $r = Invoke-Freeze $id $v.thread 3000 { $seen.frozen = Wait-Frozen $v }
+        Check ($seen.frozen) 'self-test: normal release: the process doesn''t answer while its thread is held'
+        Check ($r.said -eq 'held 0 1' -and $r.left -eq 0) "self-test: normal release: suspended once, resumed once, nothing left to resume ($($r.said), $($r.left) left)"
+        Check (Test-Answer $v 5000) 'self-test: normal release: it answers again'
+
+        # The watching part throws.
+        $seen.frozen = $false
+        $why = ''
+        try { [void](Invoke-Freeze $id $v.thread 3000 { $seen.frozen = Wait-Frozen $v; throw 'the watching part failed' }) } catch { $why = "$_" }
+        Check ($seen.frozen -and $why -eq 'the watching part failed') 'self-test: a failure while the thread is held reaches the caller'
+        $answers = Test-Answer $v 1000
+        $left = [LilDiagCheck.Freeze]::Release($id, $v.thread)
+        Check ($answers -and $left -eq 0) "self-test: after that failure it answers again, with nothing left to resume ($left)"
+
+        # The helper is ended while it holds the thread: this script releases it.
+        $r = Invoke-Freeze $id $v.thread 5000 { if (Wait-Frozen $v) { $helper.Kill() } }
+        Check ($r.left -eq 1 -and (Test-Answer $v 1000)) "self-test: with the helper ended meanwhile, the script resumes the thread itself ($($r.left) time)"
+
+        # The watching process is killed: another PowerShell with this script's own functions.
+        $file = Join-Path $d 'watcher.ps1'
+        Set-Content -LiteralPath $file -Encoding utf8 -Value @(
+            '$ErrorActionPreference = ''Stop''', '$script:stopAt = $null', "`$freezeLimitMs = $freezeLimitMs",
+            "`$freezeSource = @'", $freezeSource, "'@", 'Add-Type -TypeDefinition $freezeSource',
+            "function Start-FreezeHelper {${function:Start-FreezeHelper}}", "function Invoke-Freeze {${function:Invoke-Freeze}}",
+            "Invoke-Freeze $id $($v.thread) 5000 { Start-Sleep 60 }")
+        $psi = [System.Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
+        foreach ($a in '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $file) { $psi.ArgumentList.Add($a) }
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $watcher = [System.Diagnostics.Process]::Start($psi)
+        $frozen = Wait-Frozen $v
+        $running = -not $watcher.HasExited
+        $watcher.Kill()
+        $dead = $watcher.WaitForExit(5000)
+        $still = -not (Test-Answer $v 300)
+        Check ($frozen -and $running -and $dead -and $still) 'self-test: the watching process is killed while the thread is held, and it stays held'
+        $answers = Test-Answer $v 10000
+        $left = [LilDiagCheck.Freeze]::Release($id, $v.thread)
+        Check ($answers -and $left -eq 0) "self-test: it is released all the same, with nothing left to resume ($left)"
+    } finally {
+        if ($watcher -and -not $watcher.HasExited) { $watcher.Kill() }
+        if ($v) {
+            try { $v.process.StandardInput.Close() } catch { }
+            if (-not $v.process.WaitForExit(3000)) { $v.process.Kill() }
+        }
+        Remove-Item -Recurse -Force -LiteralPath $d
+    }
+}
+
+# --- What (d), (e) and (f) rely on ------------------------------------------------------------------
+# The test channel's activation scheme (Env::activation_scheme) and a finding's id that no finding has.
 $channel = 'test-diagcheck'
+$link = "lil-${channel}:diagnostics/F-000000"
+# The core's status line with no backup drive (backup/status.rs), which (d) counts.
+$noBackupsLine = 'No backups yet: your work exists only on this disk'
+# DiagnosticsText.js's findingGoneLine.
+$goneLine = 'The finding you opened is no longer kept.'
+# The title of ui.frozen: the first sentence of its explanation page.
+$frozenTitle = "A LILITH app's window didn't respond for more than 5 seconds."
+# The stall watcher reports once the GUI thread is stuck for over kFrozenMs, 5 s.
+$freezeMs = 7000
+function Self-TestSource {
+    $read = { param($path) Get-Content -Raw -LiteralPath (Join-Path $Repo $path) }
+    $m = [regex]::Match((& $read 'crates/lil-platform/src/env.rs'), 'fn scheme_to_parse[\s\S]*?Channel::Test\(id\)[\s\S]*?format!\("([a-z-]+)\{id\}"\)')
+    $scheme = $m.Groups[1].Value + ($channel -replace '^test-', '')
+    Check ($m.Success -and $link.StartsWith("${scheme}:", [StringComparison]::Ordinal)) "self-test: (e)'s link has the test channel's scheme in the source ($scheme)"
+    Check ((& $read 'crates/lil-core/src/backup/status.rs').Contains("`"$noBackupsLine`".to_string()")) 'self-test: (d)''s line is the core''s in the source'
+    Check ((& $read 'apps/lil-ui-kit/qml/panels/diagnostics/DiagnosticsText.js').Contains("const findingGoneLine = `"$goneLine`"")) 'self-test: (e)''s line is findingGoneLine in the source'
+    $m = [regex]::Match((& $read 'crates/lil-protocol/src/explanations.toml'), '\["ui\.frozen"\]\s*happened = "([^"]*?[.!?])(\s|")')
+    Check ($m.Success -and $m.Groups[1].Value -ceq $frozenTitle) 'self-test: (f)''s title is ui.frozen''s in the source'
+    $m = [regex]::Match((& $read 'apps/lil-qt-shim/include/lilshim/StallWatchdog.h'), 'kFrozenMs = ([\d'']+);')
+    $needs = [int]($m.Groups[1].Value -replace '''', '')
+    Check ($m.Success -and $freezeMs -ge $needs + 1000 -and $freezeMs -lt $freezeLimitMs) "self-test: (f)'s $freezeMs ms are at least 1 s more than the stall watcher needs ($needs ms)"
+}
+
+# --- The test channel ------------------------------------------------------------------------
 $root = Join-Path ([IO.Path]::GetTempPath()) ("lil-diagcheck-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $outDir = Join-Path $root 'out'
 $coreBundles = Join-Path $root "local\LILITH-$channel\diagnostics"
@@ -318,6 +601,8 @@ function Exit-TestChannel {
 
 if ($DryRun) {
     Self-Test
+    Self-TestSource
+    try { Self-TestFreeze } catch { Fail "self-test of the freeze: $_" }
     # Past the stretch's deadline, the input guard (Assert-InputGoesToApp) and the waits stop at once.
     $script:stopAt = [DateTime]::UtcNow.AddSeconds(-1)
     $late = $false
@@ -340,7 +625,7 @@ if ($DryRun) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         Pass 'dry run: UI Automation loads'
         $count = (New-Object -ComObject Shell.Application).Windows().Count
-        Check ($count -ge 0) 'dry run: the shell window list can be read'
+        Check ($count -is [int]) 'dry run: the shell window list can be read'
     } catch { Fail "dry run: $_" } finally {
         try { Exit-TestChannel } catch { Fail "cleanup: $_" }
     }
@@ -353,7 +638,7 @@ $state = Join-Path ([IO.Path]::GetTempPath()) ("lil-diagcheck-{0}.state" -f $PID
 $capSec = 600
 $psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
 foreach ($a in '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Repo 'tools\sandbox\hands-off.ps1'),
-               '-What', 'checks the diagnostics bundle (a window, a save dialog and an Explorer window open)', '-WarnSec', '10', '-RunSec', '60',
+               '-What', "checks Diagnostics (a window, a save dialog and an Explorer window open; the window freezes for $($freezeMs / 1000) s)", '-WarnSec', '10', '-RunSec', '120',
                '-CapSec', [string]$capSec, '-StateFile', $state, '-ParentPid', ([string]$PID)) { $psi.ArgumentList.Add($a) }
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true
@@ -498,17 +783,24 @@ function Find-NameStarting([string]$prefix) {
     }
     return $null
 }
-# Diagnostics in front: its dock tab through UIA (select, else invoke), else Ctrl+6; then what it
-# reads only once it is shown must be there: its keep-awake line, from `desktop.get`.
-function Open-DiagnosticsPanel {
+# A panel's own element, there only while the panel is in front of its tabs: Qt leaves invisible items
+# out of the UIA tree.
+function Find-Panel([string]$title) {
+    $c = And (Prop $AE::NameProperty $title) (Prop $AE::ControlTypeProperty ([System.Windows.Automation.ControlType]::Pane))
+    foreach ($w in App-Windows) { $e = Retry-Walk { $w.FindFirst($TS::Descendants, $c) }; if ($e) { return $e } }
+    return $null
+}
+# The panel `title` in front: its dock tab through UIA (select, else invoke), else its shortcut `keys`;
+# then `found` must find `what`. Returns how.
+function Open-Panel([string]$title, [string]$keys, [string]$shortcut, [scriptblock]$found, [string]$what) {
     $how = ''
-    $tabName = And (Prop $AE::NameProperty 'Diagnostics') (Prop $AE::ControlTypeProperty ([System.Windows.Automation.ControlType]::TabItem))
+    $tabName = And (Prop $AE::NameProperty $title) (Prop $AE::ControlTypeProperty ([System.Windows.Automation.ControlType]::TabItem))
     $tab = $null
     try {
         $tab = Wait-For {
             $script:main = Find-Main
             if ($script:main) { Retry-Walk { $script:main.FindFirst($TS::Descendants, $tabName) } }
-        } 20 'the Diagnostics tab'
+        } 20 "the $title tab"
     } catch { Rethrow-Stretch $_ }
     if ($tab) {
         Assert-InStretch
@@ -516,19 +808,24 @@ function Open-DiagnosticsPanel {
         if ($tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $p.Select(); $how = 'its dock tab (select)' }
         elseif ($tab.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); $how = 'its dock tab (invoke)' }
     }
-    if (-not $how) { Show-App; Send-Keys '^6' $script:main $script:main 'Ctrl+6'; $how = 'Ctrl+6' }
-    $found = {
-        $e = Find-NameStarting 'Keep-awake is '
-        if ($e) { $e } else { Find-NameStarting "This PC doesn't let LILITH" }
-    }
+    if (-not $how) { Show-App; Send-Keys $keys $script:main $script:main $shortcut; $how = $shortcut }
     try {
-        [void](Wait-For $found 15 'the keep-awake line')
+        [void](Wait-For $found 15 $what)
     } catch {
         Rethrow-Stretch $_
-        if ($how -eq 'Ctrl+6') { throw }
-        Show-App; Send-Keys '^6' $script:main $script:main 'Ctrl+6'; $how = "Ctrl+6 (after $how did nothing)"
-        [void](Wait-For $found 15 'the keep-awake line')
+        if ($how -eq $shortcut) { throw }
+        Show-App; Send-Keys $keys $script:main $script:main $shortcut; $how = "$shortcut (after $how did nothing)"
+        [void](Wait-For $found 15 $what)
     }
+    return $how
+}
+# Diagnostics in front, and what it reads only once it is shown must be there: its keep-awake line, from
+# `desktop.get`.
+function Open-DiagnosticsPanel {
+    $how = Open-Panel 'Diagnostics' '^6' 'Ctrl+6' {
+        $e = Find-NameStarting 'Keep-awake is '
+        if ($e) { $e } else { Find-NameStarting "This PC doesn't let LILITH" }
+    } 'the keep-awake line'
     Pass "$how opened Diagnostics: its keep-awake line, read from desktop.get, shows"
 }
 
@@ -560,10 +857,23 @@ function Save-UiaTree([string]$path) {
     Set-Content -LiteralPath $path -Value $lines -Encoding utf8
 }
 
-$dialogTitle = 'Export the diagnostics bundle'
+$dialogTitle = 'Save the diagnostics bundle'
+# An enabled element of the app named `name`, waited for up to `sec` seconds.
+function Wait-Enabled([string]$name, [int]$sec, [string]$what) {
+    return Wait-For { $b = Find-Named $script:main $name; if ($b -and $b.Current.IsEnabled) { $b } } $sec $what
+}
+# The save dialog (QA-121): from the panel, "Export diagnostics bundle" opens the preview and its
+# "Save…" the save step; in the save step already (after a cancel), "Choose a file…" alone.
 function Open-SaveDialog {
-    $btn = Wait-For { $b = Find-Named $script:main 'Export diagnostics bundle'; if ($b -and $b.Current.IsEnabled) { $b } } 30 'an enabled export button'
-    Invoke-Element $btn 'the export button'
+    $choose = Find-Named $script:main 'Choose a file…'
+    if (-not ($choose -and $choose.Current.IsEnabled)) {
+        $btn = Wait-Enabled 'Export diagnostics bundle' 30 'an enabled export button'
+        Invoke-Element $btn 'the export button'
+        $save = Wait-Enabled 'Save…' 30 'the preview''s "Save…"'
+        Invoke-Element $save 'the preview''s "Save…"'
+        $choose = Wait-Enabled 'Choose a file…' 15 'the save step''s "Choose a file…"'
+    }
+    Invoke-Element $choose 'the save step''s "Choose a file…"'
     return Wait-For { Find-Window $script:app.Id $dialogTitle } 20 'the save dialog'
 }
 # SendKeys' own characters, escaped.
@@ -729,12 +1039,22 @@ function Find-ExplorerWindow([string]$folder) {
     return $null
 }
 
+# How many lines of the app's log say that Windows refused it the front (lilshim::activate).
+function Count-FrontRefused {
+    $log = Get-ChildItem -LiteralPath (Join-Path $root "local\LILITH-$channel\logs") -Filter 'lil-image.*.log' -ErrorAction SilentlyContinue
+    if (-not $log) { return 0 }
+    return @($log | Get-Content | Where-Object { $_ -match 'SetForegroundWindow was refused' }).Count
+}
+
 $script:app = $null
 $script:main = $null
+$script:second = $null
 try {
     Enter-TestChannel
     Assert-InStretch
     $script:app = Start-Process -FilePath $image -WorkingDirectory $root -PassThru
+    # Held open, so its exit code can be read after it has ended.
+    [void]$script:app.Handle
     [void](Wait-For { Find-Window $script:app.Id '' } 40 'the lil-image window')
     [void](Wait-For { if ((Get-CorePid) -ne 0) { $true } } 30 'a core on the test channel')
     $script:main = Wait-For { Find-Main } 10 'the main window'
@@ -744,7 +1064,7 @@ try {
 
     # (a) The dialog, then Cancel.
     $dlg = Open-SaveDialog
-    Pass '(a) "Export diagnostics bundle" opened a window with the dialog''s title'
+    Pass '(a) "Export diagnostics bundle", "Save…" and "Choose a file…" opened a window with the dialog''s title'
     # The filter: only the app's own text can be there, and it is printed only when it is that.
     $filter = Read-FileTypeBox $dlg
     if ($filter -eq '') {
@@ -797,20 +1117,28 @@ try {
         [void](Wait-For $closed 10 'the dialog to close')
     }
     Start-Sleep -Seconds 2
-    Check ((Get-Listing $coreBundles).Count -eq 0) "(a) cancelled: no file in the core's bundle folder 2 s later"
+    # Without it, "no file" could be the read of a folder the core doesn't use.
+    $previews = @(Get-ChildItem -LiteralPath (Join-Path $coreBundles 'previews') -Directory -ErrorAction SilentlyContinue)
+    Check ($previews.Count -ge 1) "(a) the open preview is in the folder watched for the core's bundles"
+    Check ((Get-Listing $coreBundles).Count -eq 0) "(a) cancelled: no file in the core's bundle folder 2 s later (the preview is a folder)"
     Check ((Get-Listing $outDir).Count -eq 0) '(a) cancelled: no file in the folder the file would go to 2 s later'
 
     # (b) Save.
     $dlg = Open-SaveDialog
     Save-As $dlg $file
+    # The dialog only picks the file: the save step's "Save" writes it, once the core has said
+    # whether that folder is synced.
+    $write = Wait-Enabled 'Save' 30 'the save step''s "Save"'
+    Invoke-Element $write 'the save step''s "Save"'
     [void](Wait-For { if (Test-Path -LiteralPath $file) { $true } } 30 'bundle.zip')
     [void](Wait-For { Find-NameStarting 'Saved the diagnostics bundle as ' } 15 'the saved banner')
     Pass '(b) a banner starting "Saved the diagnostics bundle as" shows'
     $r = @(Test-Bundle $file)
     Check ($r.Count -eq 0) "(b) the file is a valid ZIP with the bundle's entries ($($r -join '; '))"
-    $left = @(Get-Listing $outDir | Where-Object { $_ -ne 'bundle.zip' })
+    # Folders too: the core could leave one it worked in.
+    $left = @(Get-ChildItem -LiteralPath $outDir -Force | ForEach-Object { $_.Name } | Where-Object { $_ -ne 'bundle.zip' })
     Check ($left.Count -eq 0) "(b) nothing left beside it ($($left -join ', '))"
-    Check ((Get-Listing $coreBundles).Count -eq 1) "(b) one file in the core's bundle folder"
+    Check ((Get-Listing $coreBundles).Count -eq 0) "(b) no bundle in the core's own folder: the core wrote it where you picked"
 
     # (c) Show in Explorer.
     $show = Wait-For { Find-Named $script:main 'Show in Explorer' } 10 'Show in Explorer'
@@ -842,15 +1170,63 @@ try {
 
     # (d) Open Backups: the status line's words (the core's `backup.status` line: no destination in
     # this test root), and the panel's own beside them.
-    $line = 'No backups yet: your work exists only on this disk'
     # Not one look: the Explorer window has just closed, and the tree can be moving.
-    [void](Wait-For { if ((Count-Named $line) -ge 1) { $true } } 15 'the backup status line')
-    Check ((Count-Named $line) -eq 1) '(d) the backup status line is in the UIA tree once: the closed panel''s isn''t'
+    [void](Wait-For { if ((Count-Named $noBackupsLine) -ge 1) { $true } } 15 'the backup status line')
+    Check ((Count-Named $noBackupsLine) -eq 1) '(d) the backup status line is in the UIA tree once: the closed panel''s isn''t'
     $windowsBefore = (App-Windows).Count
     $open = Wait-For { Find-Named $script:main 'Open Backups' } 10 'Open Backups'
     Invoke-Element $open 'Open Backups'
-    [void](Wait-For { if ((Count-Named $line) -ge 2) { $true } } 15 'the Backups panel''s empty state')
+    [void](Wait-For { if ((Count-Named $noBackupsLine) -ge 2) { $true } } 15 'the Backups panel''s empty state')
     Pass "(d) after Open Backups the empty-state sentence shows a second time (the app's windows: $windowsBefore, then $((App-Windows).Count))"
+
+    # (e) A link to a finding that isn't kept, with another panel in front: what a notification's click
+    # starts. The second process sends no input: the app itself asks Windows for the front.
+    # Counted while Diagnostics is in front: a hidden panel's items aren't in the UIA tree.
+    $shown = [bool](Find-Panel 'Diagnostics')
+    $gone = Count-Named $goneLine
+    Check ($shown -and $gone -eq 0) "(e) before the link: Diagnostics is in front ($shown), and no line in it says a finding is gone ($gone)"
+    $how = Open-Panel 'Hardware' '^4' 'Ctrl+4' { if ((Find-Panel 'Hardware') -and -not (Find-Panel 'Diagnostics')) { $true } } 'Hardware in front of Diagnostics'
+    Pass "(e) before the link: $how put Hardware in front of Diagnostics"
+    $script:main = Find-Main
+    $mainWindow = [System.IntPtr]$script:main.Current.NativeWindowHandle
+    $hadFront = [LilDiagCheck.Win]::GetForegroundWindow() -eq $mainWindow
+    $refused = Count-FrontRefused
+    Assert-InStretch
+    $script:second = Start-Process -FilePath $image -ArgumentList $link -WorkingDirectory $root -PassThru
+    # Held open, so its exit code can be read after it has ended.
+    [void]$script:second.Handle
+    [void](Wait-For { $script:second.HasExited } 15 'the second lil-image to end by itself')
+    Check ($script:second.ExitCode -eq 0) "(e) the second lil-image ended by itself, with exit code $($script:second.ExitCode)"
+    [void](Wait-For { Find-Panel 'Diagnostics' } 15 'Diagnostics in front after the link')
+    Pass '(e) the link brought Diagnostics in front of Hardware'
+    [void](Wait-For { if ((Count-Named $goneLine) -ge 1) { $true } } 15 'the line that the finding is no longer kept')
+    Pass "(e) Diagnostics says: $goneLine"
+    $front = $false
+    try { $front = Wait-For { [LilDiagCheck.Win]::GetForegroundWindow() -eq $mainWindow } 5 'the main window in front' } catch { Rethrow-Stretch $_ }
+    if ($front) {
+        Pass "(e) the app's main window is in front (before the link: $(if ($hadFront) { 'it was already' } else { 'it was not' }))"
+    } elseif ((Count-FrontRefused) -gt $refused) {
+        Not-Checked '(e) the main window in front: Windows refused the app the front, so its taskbar button flashes instead'
+    } else {
+        Fail "(e) the app's main window isn't in front, and its log doesn't say that Windows refused it"
+    }
+
+    # (f) A frozen interface. Nothing asks the window anything until the thread is released.
+    if (-not (Find-Panel 'Diagnostics')) {
+        Fail "(f) Diagnostics isn't in front before the freeze, so what it lists can't be read and the freeze would prove nothing"
+    } elseif (Find-NameStarting $frozenTitle) {
+        Fail '(f) Diagnostics lists a frozen interface before the freeze: the app froze by itself, so the freeze would prove nothing'
+    } else {
+        $owner = [uint32]0
+        $thread = [LilDiagCheck.Win]::GetWindowThreadProcessId($mainWindow, [ref]$owner)
+        if ($thread -eq 0 -or $owner -ne $script:app.Id) { throw "the main window's thread isn't the started lil-image's" }
+        $r = Invoke-Freeze $script:app.Id $thread $freezeMs
+        Check ($r.said -eq 'held 0 1' -and $r.left -eq 0) "(f) the GUI thread was suspended once for $($freezeMs / 1000) s and resumed once, with nothing left to resume ($($r.said), $($r.left) left)"
+        # Its row in the findings list is named by its title, then where it is; its heading is the title.
+        [void](Wait-For { Find-NameStarting "$frozenTitle, at the Image app" } 20 'the finding for the frozen interface')
+        [void](Wait-For { if ((Count-Named $frozenTitle) -ge 1) { $true } } 5 'that finding''s title')
+        Pass "(f) the findings list has it, at the Image app: $frozenTitle"
+    }
 } catch {
     Fail "the check stopped: $_"
     # What the app showed, and its and the core's logs, for the fix (the test root goes below).
@@ -862,12 +1238,23 @@ try {
         Write-Host "diagnostics in $(Hide-Paths $DiagDir)"
     } catch { Write-Host "the diagnostics weren't saved: $_" }
 } finally {
+    # It ends by itself once it has handed its link over; one that didn't runs as an app of its own.
+    if ($script:second -and -not $script:second.HasExited) {
+        Stop-Process -Id $script:second.Id -Force -ErrorAction SilentlyContinue
+        Check ($script:second.WaitForExit(5000)) 'cleanup: the second lil-image, which didn''t end by itself, was stopped'
+    }
     if ($script:app -and -not $script:app.HasExited) {
         try {
             $wp = $null
             if ($script:main -and $script:main.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) { $wp.Close() }
-            if (-not $script:app.WaitForExit(10000)) { Stop-Process -Id $script:app.Id -Force }
-        } catch { Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue }
+            if (-not $script:app.WaitForExit(10000)) {
+                Stop-Process -Id $script:app.Id -Force
+                if ($wp) { Fail 'cleanup: lil-image didn''t end within 10 s of closing its window, and was stopped' }
+            } elseif ($wp) { Check ($script:app.ExitCode -eq 0) "cleanup: lil-image ended when its window was closed, with exit code $($script:app.ExitCode)" }
+        } catch {
+            Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue
+            Not-Checked "cleanup: lil-image's exit code: its window couldn't be closed ($_)"
+        }
         [void]$script:app.WaitForExit(5000)
         Check $script:app.HasExited 'cleanup: the lil-image this run started has exited'
     }
@@ -876,8 +1263,9 @@ try {
     try {
         $log = Get-ChildItem -LiteralPath (Join-Path $root "local\LILITH-$channel\logs") -Filter 'lil-image.*.log' -ErrorAction SilentlyContinue
         if ($log) {
-            $bad = @($log | Get-Content | Where-Object { $_ -match 'panels/(diagnostics|backups)' -and $_ -match 'TypeError|ReferenceError|Cannot |is not|Binding loop|Unable to' })
-            Check ($bad.Count -eq 0) "no line of the app's log names these panels with an error word ($($bad.Count))"
+            $lines = @($log | Get-Content)
+            $bad = @(Get-PanelErrors $lines)
+            Check ($lines.Count -gt 0 -and $bad.Count -eq 0) "no line of the app's log names these panels with an error word ($($bad.Count) of $($lines.Count) lines)"
             $bad | Select-Object -First 3 | ForEach-Object { Write-Host ((Hide-Paths $_) -replace '^(.{300}).*$', '$1…') }
         } else { Fail "the app's log wasn't found" }
     } catch { Fail "the app's log couldn't be read: $_" }

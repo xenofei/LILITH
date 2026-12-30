@@ -24,6 +24,11 @@ function ready(control) {
     return !!core && core.connection === "ready"
 }
 
+// Whether "Make this the default" is offered for a row of `workspaces.list`: its folder is there.
+function canBeDefault(w) {
+    return !w.default && !w.missing && !w.problem && !w.row_cut
+}
+
 // The core refused the hello over its workspace (`lil workspace use` elsewhere, a renamed folder):
 // the session waits, and "Try again" would repeat the refusal.
 function refusedWorkspace(core) {

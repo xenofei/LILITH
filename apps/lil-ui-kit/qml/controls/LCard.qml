@@ -8,6 +8,7 @@ Rectangle {
 
     property string title
     default property alias content: body.data
+    readonly property alias heading: heading
 
     implicitWidth: Math.max(heading.implicitWidth, body.childrenRect.width) + 2 * Theme.spacing
     implicitHeight: (title !== "" ? heading.implicitHeight + Theme.spacing : 0) + body.childrenRect.height + 2 * Theme.spacing

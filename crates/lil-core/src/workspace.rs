@@ -24,7 +24,7 @@
 //! closes once no call holds it, and until then an open in the same core takes it back as it
 //! is, so this core's own running idempotency rows are never released by a reopen.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -32,12 +32,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use lil_platform::fs::{LockedFile, PLACEHOLDER_ATTRIBUTES, Probe};
 use lil_platform::names::{LEGACY_WORKSPACE_DIR, WORKSPACE_DIR};
 use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Clock, Env, IdSource, check_workspace};
 use lil_protocol::codes::{
-    CORE_DRAINING, STATE_UNAVAILABLE, STORE_IO, WORKSPACE_UNKNOWN, WORKSPACE_UNSUPPORTED,
+    CORE_BUG, CORE_DRAINING, CORE_UPKEEP_FAILED, INDEX_UNAVAILABLE, STATE_UNAVAILABLE,
+    STORE_FILE_UNUSABLE, STORE_IO, STORE_ORPHAN, WORKSPACE_READ_ONLY, WORKSPACE_UNKNOWN,
+    WORKSPACE_UNSUPPORTED,
 };
 use lil_protocol::{AgentHint, ErrorBody, Fix, NO_WORKSPACE, UiAction};
 use lil_schema::SuiteToml;
@@ -46,12 +49,14 @@ use lil_schema::yaml_edit::YamlEdit;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, FailureLatch, Op, PlaceComponent, PlacedSink, panics};
 use crate::index::{Index, IndexError};
 pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
 pub use crate::store::Access;
-use crate::store::{FailPoints, PurgedAsset, Store, Writer, WsPath, fsops, record_workspace_id};
+use crate::store::{
+    FailPoints, OrphanWalk, PurgedAsset, PutBack, Store, Writer, WsPath, fsops, record_workspace_id,
+};
 use crate::watch::{WatchConfig, Watcher};
 
 /// The UI action and the tool that make another workspace the default (`lil workspace use`).
@@ -76,21 +81,45 @@ pub const NETWORK_WARNING: &str = "This folder is on a network or cloud-synced v
 pub const NO_FILE_IDS_WARNING: &str = "This volume can't track files by ID, so changes are \
     found by size and time, and a file changed in the last 2 seconds is hashed again.";
 
+/// Whether the folder `path` is on a network or cloud-synced volume (OPS-061): the volume is
+/// remote or a cloud sync root, or the folder carries the cloud-files attributes. `None` when the
+/// volume's facts or the folder's attributes can't be read and the other doesn't say that it is.
+/// The diagnostics bundle's save step (`diagnostics.bundle_destination`) asks it; the workspace
+/// check asks it too, and an open's warnings ([`volume_warnings`]) make the same test, taking what
+/// they can't read as not synced.
+pub(crate) fn synced(probe: &dyn Probe, path: &Path) -> Option<bool> {
+    let volume = probe.volume_info(path).map(|i| volume_synced(&i));
+    let folder = cloud_attributes(probe, path);
+    if matches!(volume, Ok(true)) || matches!(folder, Ok(true)) {
+        return Some(true);
+    }
+    (volume.is_ok() && folder.is_ok()).then_some(false)
+}
+
+fn volume_synced(info: &lil_platform::fs::VolumeInfo) -> bool {
+    info.remote || info.cloud_sync_root
+}
+
+/// Whether the folder `path` carries the cloud-files attributes.
+fn cloud_attributes(probe: &dyn Probe, path: &Path) -> std::io::Result<bool> {
+    let attributes = probe.identity(path)?.attributes;
+    Ok(attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0)
+}
+
 /// The volume check's warnings for the workspace folder `path` (Review Focus 4), which
 /// `workspace.create`, `workspace.set_default` and every open run.
 pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
-    let cloud_attributes = probe
-        .identity(path)
-        .is_ok_and(|i| i.attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0);
-    let (synced, no_ids) = match probe.volume_info(path) {
-        Ok(info) => (
-            info.remote || info.cloud_sync_root || cloud_attributes,
+    let info = probe.volume_info(path);
+    let synced =
+        info.as_ref().is_ok_and(volume_synced) || cloud_attributes(probe, path).unwrap_or(false);
+    let no_ids = match &info {
+        Ok(info) => {
             !(info.fs_name.eq_ignore_ascii_case("NTFS")
-                || info.fs_name.eq_ignore_ascii_case("ReFS")),
-        ),
+                || info.fs_name.eq_ignore_ascii_case("ReFS"))
+        }
         Err(e) => {
             tracing::info!(folder = %path.display(), error = %e, "the volume facts can't be read; it is served without stable IDs");
-            (cloud_attributes, true)
+            true
         }
     };
     let mut warnings = Vec::new();
@@ -136,7 +165,7 @@ pub fn resolve_workspace(
         Ok(text) => match SuiteToml::parse(&text) {
             Ok(suite) => suite,
             Err(e) => {
-                tracing::warn!(file = %file.display(), error = %e, "suite.toml is not valid");
+                tracing::warn!(answered = true, file = %file.display(), error = %e, "suite.toml is not valid");
                 return Err(unknown(
                     "the workspace registry (suite.toml) cannot be read",
                 ));
@@ -146,7 +175,7 @@ pub fn resolve_workspace(
             return Err(unknown("no workspace is registered"));
         }
         Err(e) => {
-            tracing::warn!(file = %file.display(), error = %e, "cannot read suite.toml");
+            tracing::warn!(answered = true, file = %file.display(), error = %e, "cannot read suite.toml");
             return Err(unknown(
                 "the workspace registry (suite.toml) cannot be read",
             ));
@@ -175,7 +204,7 @@ pub fn resolve_workspace(
             "it is not a registered workspace, or its folder no longer exists",
         )),
         [(_, a), (_, b), ..] => {
-            tracing::warn!(id = requested, first = %a.display(), second = %b.display(), "two registered workspace folders claim one id");
+            tracing::warn!(answered = true, id = requested, first = %a.display(), second = %b.display(), "two registered workspace folders claim one id");
             Err(unknown(&format!(
                 "two registered folders claim it, \"{}\" and \"{}\"; remove the `id` line \
                  from one of their lilith.yaml files, and that folder takes its own id",
@@ -361,7 +390,11 @@ pub struct LockError {
 ///
 /// # Errors
 /// A lock file that can't be opened, with its workspace-relative path.
-pub fn take_core_locks(root: &Path, probe: &dyn Probe) -> Result<Option<CoreLocks>, LockError> {
+pub fn take_core_locks(
+    root: &Path,
+    probe: &dyn Probe,
+    diagnostics: &PlacedSink,
+) -> Result<Option<CoreLocks>, LockError> {
     let take = |dir: &str| {
         let file = Path::new(dir).join(CORE_LOCK);
         match fsops::lock_exclusive(&root.join(&file)) {
@@ -370,6 +403,11 @@ pub fn take_core_locks(root: &Path, probe: &dyn Probe) -> Result<Option<CoreLock
             // elsewhere, never an open error.
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
                 tracing::warn!(workspace = %root.display(), file = %file.display(), error = %e, "the workspace is served read-only: another program has its lock file open with delete access; close it to serve the workspace read-write");
+                diagnostics.report(
+                    &WORKSPACE_READ_ONLY, Op::of("workspace.lock"),
+                    &format!("The workspace is served read-only: another program has its lock file open; close that program to serve the workspace read-write. The lock file: {}", file.display()),
+                    json!({"file": file.display().to_string(), "error": e.to_string()}),
+                );
                 Ok(None)
             }
             Err(error) => Err(LockError { file, error }),
@@ -399,6 +437,11 @@ pub fn take_core_locks(root: &Path, probe: &dyn Probe) -> Result<Option<CoreLock
         Err(e) => {
             let file = Path::new(LEGACY_WORKSPACE_DIR).join(CORE_LOCK);
             tracing::warn!(workspace = %root.display(), file = %file.display(), error = %e, "the workspace is served read-only: whether the legacy workspace data folder exists can't be read, so its lock file can't be taken");
+            diagnostics.report(
+                &WORKSPACE_READ_ONLY, Op::of("workspace.lock"),
+                &format!("The workspace is served read-only: whether its old data folder exists can't be read, so its lock file can't be taken. The lock file: {}", file.display()),
+                json!({"file": file.display().to_string(), "error": e.to_string()}),
+            );
             return Ok(None);
         }
     };
@@ -410,6 +453,8 @@ pub fn take_core_locks(root: &Path, probe: &dyn Probe) -> Result<Option<CoreLock
     } else {
         None
     };
+    // Every lock is held, so the workspace is read-write now: that verifies at once.
+    diagnostics.passed(&WORKSPACE_READ_ONLY, Op::of("workspace.lock"));
     Ok(Some(CoreLocks {
         _new: new,
         _legacy: legacy,
@@ -445,15 +490,36 @@ pub struct WorkspaceHub {
     watch: WatchConfig,
     /// The default workspace of `suite.toml`, as last read.
     default: Mutex<Option<WorkspaceRef>>,
+    /// Whether its `lilith.yaml` said the default's id when it was last read
+    /// ([`Env::read_workspace_id`]).
+    default_id_read: AtomicBool,
     opens: Mutex<Opens>,
     /// Given the deleted assets each maintenance pass purged (`set_purged_assets_hook`); read
     /// at purge time, so it applies to workspaces opened before it was set too.
     purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
+    /// Given the orphans each read-write open's recovery put back (`set_put_back_hook`).
+    put_back_hook: Mutex<Option<PutBackHook>>,
+    /// Asked, before each read-write open's recovery, what it must not put back again
+    /// (`set_undone_put_backs_hook`).
+    undone_put_backs_hook: Mutex<Option<UndonePutBacksHook>>,
     /// Given each workspace once it is open (`set_opened_hook`).
     opened_hook: Mutex<Option<OpenedHook>>,
     /// Given each workspace opened read-write, before it serves anything (`set_keys_hook`).
     keys_hook: Mutex<Option<KeysHook>>,
 }
+
+/// Given, after a read-write open's recovery put orphans back (CORE-038, PDF-R19:
+/// [`RecoveryReport::put_back`](crate::store::RecoveryReport)), the workspace and those
+/// put-backs. The server sets it (`WorkspaceHub::set_put_back_hook`): Diagnostics records them
+/// as a fix run you can undo.
+pub type PutBackHook = Arc<dyn Fn(&WorkspaceRef, Vec<PutBack>) + Send + Sync>;
+
+/// Gives the put-backs of the workspace you undid, or `None` when Diagnostics, which keeps
+/// their fix runs, can't record one now (`Store::with_undone_put_backs`); and since when it
+/// knows them, when earlier ones were lost (`Store::with_undone_known_since`). The server sets
+/// it (`WorkspaceHub::set_undone_put_backs_hook`).
+pub type UndonePutBacksHook =
+    Arc<dyn Fn(&WorkspaceRef) -> (Option<Vec<PutBack>>, Option<i64>) + Send + Sync>;
 
 /// Given each workspace the hub opens read-write, with its own open `state.db`, at step 3a of
 /// the open, before the workspace serves anything: the backups release there the keys still
@@ -514,8 +580,11 @@ impl WorkspaceHub {
             probe,
             watch,
             default: Mutex::new(None),
+            default_id_read: AtomicBool::new(false),
             opens: Mutex::new(Opens::default()),
             purged_assets_hook: Arc::new(Mutex::new(None)),
+            put_back_hook: Mutex::new(None),
+            undone_put_backs_hook: Mutex::new(None),
             opened_hook: Mutex::new(None),
             keys_hook: Mutex::new(None),
         });
@@ -554,6 +623,11 @@ impl WorkspaceHub {
         &self.failpoints
     }
 
+    /// The core's event bus, and with it the reporting route.
+    pub fn events(&self) -> &Arc<EventBus> {
+        &self.events
+    }
+
     /// The core's clock.
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
@@ -562,6 +636,16 @@ impl WorkspaceHub {
     /// The core's id source.
     pub fn ids(&self) -> &Arc<dyn IdSource> {
         &self.ids
+    }
+
+    /// Sets the hook each read-write open hands the orphans its recovery put back to.
+    pub fn set_put_back_hook(&self, hook: PutBackHook) {
+        *lock(&self.put_back_hook) = Some(hook);
+    }
+
+    /// Sets the hook that says which put-backs a read-write open's recovery doesn't repeat.
+    pub fn set_undone_put_backs_hook(&self, hook: UndonePutBacksHook) {
+        *lock(&self.undone_put_backs_hook) = Some(hook);
     }
 
     /// The id of the default workspace, as last read from `suite.toml`.
@@ -578,6 +662,23 @@ impl WorkspaceHub {
             .collect()
     }
 
+    /// The ids of the workspaces the core looks at: the default, and those that are open or being
+    /// opened right now; one whose open failed is neither. `None` when that can't be told: no
+    /// default workspace, or one whose `lilith.yaml` didn't say its id.
+    pub fn looked_at(&self) -> Option<BTreeSet<String>> {
+        let default = self.default_id()?;
+        if !self.default_id_read.load(Ordering::SeqCst) {
+            return None;
+        }
+        let opens = lock(&self.opens);
+        // An open that runs holds its cell; a failed one leaves it empty.
+        let looked_at = |c: &Arc<OnceCell<_>>| c.initialized() || Arc::strong_count(c) > 1;
+        let open = opens.cells.iter().filter(|(_, c)| looked_at(c));
+        let mut ids: BTreeSet<String> = open.map(|(id, _)| id.clone()).collect();
+        ids.insert(default);
+        Some(ids)
+    }
+
     /// The default workspace, as last read from `suite.toml`.
     pub fn default_ref(&self) -> Option<WorkspaceRef> {
         lock(&self.default).clone()
@@ -587,7 +688,12 @@ impl WorkspaceHub {
     /// or a default whose folder is gone is no default.
     pub fn refresh_default(&self) {
         let found = default_of(&self.env);
-        *lock(&self.default) = found;
+        let read = found
+            .as_ref()
+            .is_some_and(|w| Env::read_workspace_id(&w.path).as_ref() == Some(&w.id));
+        let mut default = lock(&self.default);
+        self.default_id_read.store(read, Ordering::SeqCst);
+        *default = found;
     }
 
     /// `workspace.unsupported` for a session in `ws`, which is not the default workspace
@@ -681,24 +787,44 @@ impl WorkspaceHub {
         {
             test_gate_mark(&gate, ".joined");
         }
-        cell.get_or_try_init(|| async move {
+        let opened = cell.get_or_try_init(|| async move {
             if let Some(mut gone) = wait {
                 // Ends (with an error) once the last holder's drop has closed everything.
                 let _ = gone.changed().await;
             }
             self.open_now(ws).await
-        })
-        .await
-        .cloned()
+        });
+        lil_platform::timing::waited("workspace open", opened)
+            .await
+            .cloned()
     }
 
-    async fn open_now(&self, ws: &WorkspaceRef) -> Result<Arc<OpenWorkspace>, ErrorBody> {
+    /// The core's reporting route at `workspace:<ws's id>`.
+    fn placed(&self, ws: &WorkspaceRef) -> PlacedSink {
+        self.events
+            .diagnostics_sink()
+            .at(PlaceComponent::Workspace, &ws.id)
+    }
+
+    /// Boxed: its body is large, and [`WorkspaceHub::open`], which awaits it, is awaited from
+    /// many places. A plain `fn` compiles it once instead of again in each codegen unit that
+    /// reaches it.
+    fn open_now<'a>(
+        &'a self,
+        ws: &'a WorkspaceRef,
+    ) -> BoxFuture<'a, Result<Arc<OpenWorkspace>, ErrorBody>> {
+        Box::pin(self.open_now_unboxed(ws))
+    }
+
+    async fn open_now_unboxed(&self, ws: &WorkspaceRef) -> Result<Arc<OpenWorkspace>, ErrorBody> {
         // 1.
         check_workspace(&ws.path);
         // 2. Both locks (D4) before anything else: the access follows from holding both.
         let root = ws.path.clone();
         let probe = self.probe.clone();
-        let taken = tokio::task::spawn_blocking(move || take_core_locks(&root, probe.as_ref()))
+        let diagnostics = self.placed(ws);
+        let taken =
+            tokio::task::spawn_blocking(move || take_core_locks(&root, probe.as_ref(), &diagnostics))
             .await
             .unwrap_or_else(|e| {
                 Err(LockError {
@@ -707,13 +833,14 @@ impl WorkspaceHub {
                 })
             })
             .map_err(|LockError { file, error: e }| {
-                tracing::error!(workspace = %ws.path.display(), file = %file.display(), error = %e, "core.lock can't be opened");
+                tracing::error!(answered = true, workspace = %ws.path.display(), file = %file.display(), error = %e, "core.lock can't be opened");
                 ErrorBody::new(
                     &STORE_IO,
                     format!(
-                        "The workspace {} can't be opened: its {} can't be opened ({e}).",
-                        ws.path.display(),
-                        file.display()
+                        "The workspace can't be opened: its lock file can't be opened ({e}): {}\n\
+                         The workspace: {}",
+                        file.display(),
+                        ws.path.display()
                     ),
                     "",
                 )
@@ -744,6 +871,9 @@ impl WorkspaceHub {
         }
         let _ = self.failpoints.hit("workspace.pending_keys_released");
         // 4.
+        let undone = lock(&self.undone_put_backs_hook).clone();
+        let (undone, known_since) =
+            undone.map_or_else(|| (Some(Vec::new()), None), |hook| hook(ws));
         let store = Arc::new(
             Store::new(
                 ws.path.clone(),
@@ -754,17 +884,34 @@ impl WorkspaceHub {
                 self.probe.clone(),
             )
             .with_access(access)
-            .with_machine(&self.env.machine_id()),
+            .with_machine(&self.env.machine_id())
+            .with_undone_put_backs(undone)
+            .with_undone_known_since(known_since)
+            .with_diagnostics(self.placed(ws)),
         );
         let mut conflicts = None;
+        let mut put_back = Vec::new();
         if access == Access::ReadWrite {
             match store.recover().await {
-                Ok(report) => {
-                    tracing::info!(workspace = %ws.path.display(), ?report, "workspace recovered");
-                    conflicts = Some(report.conflict_copies);
+                Ok(recovered) => {
+                    tracing::info!(workspace = %ws.path.display(), report = ?recovered, "workspace recovered");
+                    store
+                        .diagnostics()
+                        .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.recover"));
+                    conflicts = Some((recovered.conflict_copies, recovered.unlisted));
+                    put_back = recovered.put_back;
                 }
                 Err(e) => {
-                    tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace recovery stopped; it runs again at the next open")
+                    tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace recovery stopped; it runs again at the next open");
+                    let diagnostics = store.diagnostics();
+                    diagnostics.report(
+                        &CORE_UPKEEP_FAILED,
+                        Op::of("workspace.recover"),
+                        &format!(
+                            "The workspace's recovery stopped; it runs again at the next open: {e}"
+                        ),
+                        Value::Null,
+                    );
                 }
             }
         }
@@ -773,15 +920,69 @@ impl WorkspaceHub {
         // 5. The conflict copies come from recovery's walk (plan-2b Minor 9); only without one
         // (read-only, or a recovery that stopped) does the orphan scan walk the tree itself.
         let orphans = match conflicts {
-            Some(conflicts) => store.orphans_with_conflicts(conflicts).await,
-            None => store.orphans().await,
+            Some((conflicts, unlisted)) => {
+                let walk = store.orphans_with_conflicts(conflicts).await;
+                walk.map(|mut walk| {
+                    walk.skipped.extend(unlisted);
+                    walk
+                })
+            }
+            None => store.orphan_walk().await,
         };
-        let orphans = orphans.unwrap_or_else(|e| {
-            tracing::warn!(workspace = %ws.path.display(), error = %e, "the orphans can't be listed");
-            Vec::new()
-        });
+        let orphans = match orphans {
+            Ok(OrphanWalk { orphans, skipped }) => {
+                store
+                    .diagnostics()
+                    .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.list_orphans"));
+                // Everything was looked at (never so in a read-only open), and nothing is left to
+                // review. What recovery put back just now is claimed below.
+                if orphans.is_empty() && skipped.is_empty() && put_back.is_empty() {
+                    store
+                        .diagnostics()
+                        .passed(&STORE_ORPHAN, Op::of("workspace.list_orphans"));
+                }
+                orphans
+            }
+            Err(e) => {
+                tracing::warn!(workspace = %ws.path.display(), error = %e, "the orphans can't be listed");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &CORE_UPKEEP_FAILED,
+                    Op::of("workspace.list_orphans"),
+                    &format!("The workspace's orphans can't be listed at this open: {e}"),
+                    Value::Null,
+                );
+                Vec::new()
+            }
+        };
+        // What recovery put back is a fix run you can undo (PDF-R19), recorded before the
+        // orphans that stay are reported: the run claims the `store.orphan` finding, and the
+        // report brings it back.
+        if !put_back.is_empty() {
+            let hook = lock(&self.put_back_hook).clone();
+            match hook {
+                Some(hook) => hook(ws, put_back),
+                None => {
+                    tracing::info!(workspace = %ws.path.display(), ?put_back, "orphans were put back at open; no fix run records them");
+                }
+            }
+        }
         if !orphans.is_empty() {
             let paths: Vec<Value> = orphans.iter().map(|p| Value::from(p.as_str())).collect();
+            // Recovery's orphans that weren't put back are listed in the workspace's
+            // `store.orphan` finding (CORE-038; Appendix M "Orphans").
+            if access == Access::ReadWrite {
+                store.diagnostics().report(
+                    &STORE_ORPHAN,
+                    Op::of("workspace.list_orphans"),
+                    &format!(
+                        "{} {} listed for review",
+                        lil_protocol::words::counted(paths.len(), "orphan", "orphans"),
+                        lil_protocol::words::is_are(paths.len())
+                    ),
+                    json!({ "orphans": paths }),
+                );
+            }
             self.events
                 .publish("workspace", json!({"kind": "orphans", "paths": paths}));
         }
@@ -791,7 +992,7 @@ impl WorkspaceHub {
             .await
             .unwrap_or_default();
         if !warnings.is_empty() {
-            tracing::warn!(workspace = %ws.path.display(), ?warnings, "the workspace's volume can't be fully trusted");
+            tracing::info!(workspace = %ws.path.display(), ?warnings, "the workspace's volume can't be fully trusted");
             self.events.publish(
                 "workspace",
                 json!({
@@ -876,10 +1077,22 @@ impl WorkspaceHub {
         index: &Index,
     ) {
         match state.done_once(TRUST_REF_NAMES).await {
-            Ok(true) => return,
+            // The step is done for good: settled (QA-114).
+            Ok(true) => {
+                store
+                    .diagnostics()
+                    .settled(&CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"));
+                return;
+            }
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step can't read its marker; the next open tries again");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"),
+                    &format!("The step that names the sources of old trust records can't read whether it ran; the next open tries again: {e}"),
+                    Value::Null,
+                );
                 return;
             }
         }
@@ -891,6 +1104,12 @@ impl WorkspaceHub {
             Ok(manifests) => manifests,
             Err(e) => {
                 tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step can't list the manifests; the next open tries again");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"),
+                    &format!("The step that names the sources of old trust records can't list the manifests; the next open tries again: {e}"),
+                    Value::Null,
+                );
                 return;
             }
         };
@@ -911,6 +1130,17 @@ impl WorkspaceHub {
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
         if let Err(e) = state.set_done_once(TRUST_REF_NAMES, now).await {
             tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step's marker can't be written; the next open runs it again");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"),
+                &format!("The step that names the sources of old trust records can't record that it ran; the next open runs it again: {e}"),
+                Value::Null,
+            );
+        } else {
+            // The step never runs in this workspace again: its one success settles it.
+            store
+                .diagnostics()
+                .settled(&CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"));
         }
     }
 
@@ -932,9 +1162,15 @@ impl WorkspaceHub {
             )
         });
         match started {
-            Ok(watcher) => watcher,
+            Ok(watcher) => {
+                store
+                    .diagnostics()
+                    .passed(&lil_protocol::codes::WATCH_LOST, Op::of("watch.serve"));
+                watcher
+            }
             Err(e) => {
-                tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace folder can't be watched");
+                // The no-watcher mode reports `watch.lost` with this reason (`Shared::lost`).
+                tracing::info!(workspace = %ws.path.display(), error = %e, "the workspace folder can't be watched");
                 Watcher::unwatched(
                     store.clone(),
                     index.clone(),
@@ -957,11 +1193,28 @@ impl WorkspaceHub {
         let file = ws.path.join(WORKSPACE_FILE);
         match std::fs::read_to_string(&file) {
             Ok(text) => match workspace_id_key(&text) {
-                Ok(WorkspaceIdKey::Valid(_)) => {}
+                Ok(WorkspaceIdKey::Valid(_)) => {
+                    let diagnostics = store.diagnostics();
+                    diagnostics
+                        .file(WORKSPACE_FILE)
+                        .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id"));
+                    // The id is written: the write has nothing to do, a good run of it.
+                    diagnostics.passed(&CORE_UPKEEP_FAILED, Op::of("workspace.write_id"));
+                }
                 Ok(WorkspaceIdKey::Malformed(value)) => {
                     tracing::warn!(file = %file.display(), %value, id = %ws.id, "the workspace's `id` isn't a workspace id (16 lowercase hex characters); its path's hash stands in, and the file is left as it is");
+                    let diagnostics = store.diagnostics().file(WORKSPACE_FILE);
+                    diagnostics.report(
+                        &STORE_FILE_UNUSABLE, Op::of("workspace.read_id"),
+                        &format!("The `id` in {WORKSPACE_FILE} isn't a workspace id (16 lowercase hex characters), so the id made from the folder's path stands in; the file is left as it is."),
+                        json!({"file": WORKSPACE_FILE, "value": value}),
+                    );
                 }
                 Ok(WorkspaceIdKey::Absent) if access == Access::ReadWrite => {
+                    store
+                        .diagnostics()
+                        .file(WORKSPACE_FILE)
+                        .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id"));
                     let edit = YamlEdit::SetScalar {
                         path: vec!["id".to_string()],
                         value: ws.id.clone(),
@@ -970,24 +1223,65 @@ impl WorkspaceHub {
                     match store.edit_yaml(&rel, &[edit], Writer::Other).await {
                         Ok(_) => {
                             tracing::info!(file = %file.display(), id = %ws.id, "the workspace id was written");
+                            store
+                                .diagnostics()
+                                .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.write_id"));
                         }
                         Err(e) => {
                             tracing::warn!(file = %file.display(), error = %e, "the workspace id can't be written; it is written at the next open");
+                            let diagnostics = store.diagnostics();
+                            diagnostics.report(
+                                &CORE_UPKEEP_FAILED, Op::of("workspace.write_id"),
+                                &format!("The workspace id can't be written to {WORKSPACE_FILE}; it is written at the next open: {e}"),
+                                json!({"file": WORKSPACE_FILE}),
+                            );
                         }
                     }
                 }
-                Ok(WorkspaceIdKey::Absent) => {}
+                Ok(WorkspaceIdKey::Absent) => store
+                    .diagnostics()
+                    .file(WORKSPACE_FILE)
+                    .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id")),
                 Err(e) => {
                     tracing::warn!(file = %file.display(), error = %e, "the workspace file can't be read for its id");
+                    let diagnostics = store.diagnostics().file(WORKSPACE_FILE);
+                    diagnostics.report(
+                        &STORE_FILE_UNUSABLE,
+                        Op::of("workspace.read_id"),
+                        &format!("{WORKSPACE_FILE} can't be read for the workspace id: {e}"),
+                        json!({"file": WORKSPACE_FILE}),
+                    );
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                store
+                    .diagnostics()
+                    .file(WORKSPACE_FILE)
+                    .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id"));
+            }
             Err(e) => {
                 tracing::warn!(file = %file.display(), error = %e, "the workspace file can't be read for its id");
+                let diagnostics = store.diagnostics().file(WORKSPACE_FILE);
+                diagnostics.report(
+                    &STORE_FILE_UNUSABLE,
+                    Op::of("workspace.read_id"),
+                    &format!("{WORKSPACE_FILE} can't be read for the workspace id: {e}"),
+                    json!({"file": WORKSPACE_FILE}),
+                );
             }
         }
         if let Err(e) = record_workspace_id(&self.env, &ws.path, &ws.id, &self.failpoints).await {
             tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace id can't be recorded in suite.toml");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &CORE_UPKEEP_FAILED, Op::of("workspace.record_id"),
+                &format!("The workspace id can't be recorded in suite.toml; the next open tries again: {e}"),
+                Value::Null,
+            );
+        } else {
+            store
+                .diagnostics()
+                .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.record_id"));
         }
     }
 
@@ -1013,6 +1307,12 @@ impl WorkspaceHub {
                     .unwrap_or_else(|e| Err(IndexError::Io(format!("the open stopped: {e}"))))
                     .inspect_err(|e| {
                         tracing::warn!(workspace = %ws.path.display(), error = %e, "index.db can't be opened; an in-memory index stands in");
+                        let diagnostics = self.placed(ws);
+                        diagnostics.report(
+                            &INDEX_UNAVAILABLE, Op::of("index.open"),
+                            &format!("index.db can't be opened, so an index kept in memory stands in until the workspace opens again: {e}"),
+                            Value::Null,
+                        );
                     })
                     .ok()
             }
@@ -1026,7 +1326,7 @@ impl WorkspaceHub {
                 panic!("an in-memory index can't be created: {e}")
             }),
         };
-        Arc::new(index)
+        Arc::new(index.with_diagnostics(self.placed(ws)))
     }
 
     /// Lets go of the workspace `id` if it is open. Unless a call still holds it, it is closed
@@ -1062,8 +1362,38 @@ impl WorkspaceHub {
             tracing::info!(workspace = %open.ws.path.display(), "workspace let go of; it closes when its last call ends");
         }
         // The last reference closes it as it drops: on a blocking thread when that is this one.
-        if let Err(e) = tokio::task::spawn_blocking(move || drop(open)).await {
-            tracing::error!(error = %e, "closing a workspace failed");
+        let ended = tokio::task::spawn_blocking(move || drop(open)).await;
+        self.close_ended(id, ended);
+    }
+
+    /// [`WorkspaceHub::close`] for every open workspace but `id` and the default, read at each
+    /// close: another switch meanwhile may have made it one of them.
+    pub async fn close_others(&self, id: &str) {
+        let open: Vec<String> = lock(&self.opens).cells.keys().cloned().collect();
+        for other in open.iter().filter(|o| *o != id) {
+            if self.default_id().as_ref() != Some(other) {
+                self.close(other).await;
+            }
+        }
+    }
+
+    /// The close of the workspace `id` ended: a fault is a `core.bug`, else a good run of it.
+    fn close_ended(&self, id: &str, ended: Result<(), tokio::task::JoinError>) {
+        let sink = self.events.diagnostics_sink();
+        let op = Op::new("workspace.close", id);
+        match ended {
+            Ok(()) => sink.passed(&CORE_BUG, PlaceComponent::Process, CORE_PROCESS, op),
+            Err(e) => {
+                tracing::error!(error = %e, "closing a workspace failed");
+                sink.report(
+                    &CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    op,
+                    &format!("Closing a workspace failed: {e}"),
+                    panics::joined(&e, Value::Null),
+                );
+            }
         }
     }
 
@@ -1083,9 +1413,9 @@ impl WorkspaceHub {
                 .collect()
         };
         for open in opens {
-            if let Err(e) = tokio::task::spawn_blocking(move || open.close_now()).await {
-                tracing::error!(error = %e, "closing a workspace failed");
-            }
+            let id = open.ws.id.clone();
+            let ended = tokio::task::spawn_blocking(move || open.close_now()).await;
+            self.close_ended(&id, ended);
         }
     }
 }
@@ -1124,10 +1454,15 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>, hook: Arc<Mutex<Option<Pur
                 break;
             };
             let stop = || shut.load(Ordering::SeqCst);
+            // An entry or asset the pass couldn't handle is reported and skipped by its own step,
+            // which passes its own operation when it succeeds; this passes the pass as a whole.
             match store.maintenance_until(store.now_utc(), &stop).await {
                 Ok(report) => {
+                    store
+                        .diagnostics()
+                        .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.maintain"));
                     if !report.purged.is_empty() || !report.runs_trashed.is_empty() {
-                        tracing::info!(workspace = %path.display(), ?report, "workspace maintenance");
+                        tracing::info!(workspace = %path.display(), purged = report.purged.len(), purged_assets = report.purged_assets.len(), runs_trashed = report.runs_trashed.len(), "workspace maintenance");
                     }
                     if let Some(local) = local.clone()
                         && !report.purged_assets.is_empty()
@@ -1140,6 +1475,12 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>, hook: Arc<Mutex<Option<Pur
                 }
                 Err(e) => {
                     tracing::warn!(workspace = %path.display(), error = %e, "the workspace maintenance stopped; it runs again later");
+                    let diagnostics = store.diagnostics();
+                    diagnostics.report(
+                        &CORE_UPKEEP_FAILED, Op::of("workspace.maintain"),
+                        &format!("The workspace's daily upkeep (the trash, rejected runs) stopped; it runs again later: {e}"),
+                        Value::Null,
+                    );
                 }
             }
         }
@@ -1162,23 +1503,27 @@ fn spawn_verify_ticks(open: &Arc<OpenWorkspace>) {
         open.watch.as_ref(),
         open.shut.clone(),
         open.ws.path.clone(),
+        open.store.diagnostics().clone(),
     );
 }
 
 /// `spawn_verify_ticks`' task on `index`, with the watcher `watch` when there is one, until
-/// `shut` is set or the index is dropped; `path` names the workspace in the log. Public so a
-/// test drives the tick on an index of its own.
+/// `shut` is set or the index is dropped; `path` names the workspace in the log, and a failed
+/// run is reported to `diagnostics`. Public so a test drives the tick on an index of its own.
 pub fn spawn_index_ticks(
     index: &Arc<Index>,
     watch: Option<&Arc<Watcher>>,
     shut: Arc<AtomicBool>,
     path: PathBuf,
+    diagnostics: PlacedSink,
 ) {
     let index = Arc::downgrade(index);
     let watch = watch.map(Arc::downgrade);
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(VERIFY_PERIOD);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Each runs every tick: only the first failure after a success is reported.
+        let (parked_latch, verify_latch) = (FailureLatch::default(), FailureLatch::default());
         loop {
             ticks.tick().await;
             if shut.load(Ordering::SeqCst) {
@@ -1191,8 +1536,11 @@ pub fn spawn_index_ticks(
             if index.failed() {
                 // The first whole-workspace run failed: try it again (the read tools answer
                 // store.io until one succeeds).
-                if let Err(e) = index.retry_first().await {
-                    tracing::debug!(workspace = %path.display(), error = %e, "the workspace still can't be indexed");
+                match index.retry_first().await {
+                    Ok(_) => index.passed(Op::of("index.reconcile")),
+                    Err(e) => {
+                        tracing::debug!(workspace = %path.display(), error = %e, "the workspace still can't be indexed");
+                    }
                 }
                 continue;
             }
@@ -1201,19 +1549,36 @@ pub fn spawn_index_ticks(
             // without another file event or a watcher (audit M-1); through the watcher when
             // there is one, which decides what the re-check found, as after a batch. Nothing
             // runs while no parked path is due.
+            // Both report `core.upkeep_failed` here, each with its own operation, so the
+            // verification's successes never verify a re-check's finding (QA-114).
             let now = index.now();
             if index.parked_due(now) {
                 match watch.as_ref().and_then(std::sync::Weak::upgrade) {
                     Some(watch) => watch.retry_parked_due(now).await,
-                    None => {
-                        if let Err(e) = index.retry_parked_due(now).await {
-                            tracing::warn!(workspace = %path.display(), error = %e, "parked paths couldn't be re-checked");
+                    None => match index.retry_parked_due(now).await {
+                        Ok(_) => {
+                            parked_latch.succeeded();
+                            diagnostics
+                                .passed(&CORE_UPKEEP_FAILED, Op::of(crate::watch::RETRY_PARKED));
                         }
-                    }
+                        Err(e) if parked_latch.failed() => {
+                            tracing::warn!(workspace = %path.display(), error = %e, "parked paths couldn't be re-checked");
+                            diagnostics.report(
+                                &CORE_UPKEEP_FAILED, Op::of(crate::watch::RETRY_PARKED),
+                                &format!("Files the index set aside for a later look couldn't be looked at again; it tries again later: {e}"),
+                                Value::Null,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::debug!(workspace = %path.display(), error = %e, "parked paths still can't be re-checked");
+                        }
+                    },
                 }
             }
             match index.verify_pending(VERIFY_BATCH).await {
                 Ok(mismatches) => {
+                    verify_latch.succeeded();
+                    diagnostics.passed(&CORE_UPKEEP_FAILED, Op::of("index.tick.verify"));
                     for m in &mismatches {
                         tracing::info!(workspace = %path.display(), path = %m.path, sha256 = %m.sha256, recorded = %m.recorded, "a file differs from the hash its manifest records");
                     }
@@ -1223,8 +1588,16 @@ pub fn spawn_index_ticks(
                     }
                 }
                 Err(IndexError::ActorGone) => break,
-                Err(e) => {
+                Err(e) if verify_latch.failed() => {
                     tracing::warn!(workspace = %path.display(), error = %e, "the index verification stopped; it runs again later");
+                    diagnostics.report(
+                        &CORE_UPKEEP_FAILED, Op::of("index.tick.verify"),
+                        &format!("The check of the files' hashes against their manifests stopped; it runs again later: {e}"),
+                        Value::Null,
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(workspace = %path.display(), error = %e, "the index verification still fails");
                 }
             }
         }
@@ -1259,7 +1632,7 @@ pub(crate) fn registered_ref(env: &Env, id: &str) -> Option<WorkspaceRef> {
 /// `state.unavailable` for a workspace `state.db` that can't be opened. A damaged, newer or
 /// mid-write file needs the person: a retry can't help, and `lil doctor` offers the repair.
 fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {
-    tracing::error!(workspace = %ws.path.display(), error = %e, "the workspace state.db can't be opened");
+    tracing::error!(answered = true, workspace = %ws.path.display(), error = %e, "the workspace state.db can't be opened");
     let next = match e {
         StateError::TooNew { .. } | StateError::Corrupt(_) | StateError::HotJournal => {
             "this needs you: run `lil doctor` in a terminal; it explains what it found and asks \
@@ -1270,7 +1643,8 @@ fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {
     ErrorBody::new(
         &STATE_UNAVAILABLE,
         format!(
-            "The state database of the workspace {} is not available ({e}); {next}.",
+            "The state database of the workspace is not available ({e}); {next}. The \
+             workspace: {}",
             ws.path.display()
         ),
         "",

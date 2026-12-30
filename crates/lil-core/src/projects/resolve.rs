@@ -256,10 +256,7 @@ fn names(chain: &[Name]) -> Vec<String> {
 fn broken(chain: &[Name], reason: &str, why: String, to: Option<&Name>) -> ErrorBody {
     let mut e = ErrorBody::new(
         &REF_REDIRECT_BROKEN,
-        format!(
-            "The redirect for {} leads nowhere: {why}.",
-            name_of(&chain[0])
-        ),
+        format!("A redirect leads nowhere: {why}"),
         "",
     );
     let mut data = json!({ "chain": names(chain), "reason": reason });
@@ -287,17 +284,13 @@ fn trashed(entry_id: &str) -> ErrorBody {
 
 /// `asset.unknown` for a name that has no folder, no redirect and no trash entry.
 fn unknown(name: &Name) -> ErrorBody {
-    let mut e = ErrorBody::new(
+    ErrorBody::new(
         &ASSET_UNKNOWN,
-        format!(
-            "There is no asset `{}` in the project `{}`, no redirect from it and nothing of it \
-             in the trash; assets.query lists the assets there are.",
-            name.1, name.0
-        ),
+        "There is no such asset in this project, no redirect from it and nothing of it in the \
+         trash; assets.query lists the assets there are.",
         "",
-    );
-    e.data = Some(json!({ "project": name.0, "asset_id": name.1 }));
-    e
+    )
+    .about(json!({ "project": name.0, "asset_id": name.1 }))
 }
 
 /// The error of a redirects file that can't be read: `manifest.needs_repair` naming it.
@@ -305,8 +298,9 @@ fn needs_repair(why: &str) -> ErrorBody {
     let mut e = ErrorBody::new(
         &MANIFEST_NEEDS_REPAIR,
         format!(
-            "{REDIRECTS_YAML} needs repair: {why}. No ref can be resolved through it until it is \
-             fixed by hand (or taken back from git); project.status lists it."
+            "The redirects file needs repair: no ref can be resolved through it until it is \
+             fixed by hand (or taken back from git); project.status lists it: \
+             {REDIRECTS_YAML}\n{why}"
         ),
         "",
     );
@@ -532,11 +526,13 @@ impl<'a> Resolver<'a> {
                 if let Some(entry) = self.trash_entry_of_any(Self::loop_of(&chain)).await? {
                     return Err(trashed(&entry));
                 }
-                let repeat = name_of(chain.last().expect("a chain is never empty"));
                 Err(broken(
                     &chain,
                     "cycle",
-                    format!("it loops back to {repeat} ({})", arrows(&chain)),
+                    format!(
+                        "its chain loops back to a name it passed. The chain: {}",
+                        arrows(&chain)
+                    ),
                     None,
                 ))
             }
@@ -544,7 +540,7 @@ impl<'a> Resolver<'a> {
                 &chain,
                 "cycle",
                 format!(
-                    "the chain is longer than {MAX_HOPS} redirects ({} → …)",
+                    "its chain is longer than {MAX_HOPS} redirects. The chain begins: {} → …",
                     arrows(&chain[..3])
                 ),
                 None,
@@ -561,8 +557,8 @@ impl<'a> Resolver<'a> {
                     &chain,
                     "target_missing",
                     format!(
-                        "{} has no asset folder and isn't in the trash ({})",
-                        name_of(end),
+                        "its chain ends at a name with no asset folder that isn't in the \
+                         trash. The chain: {}",
                         arrows(&chain)
                     ),
                     Some(end),
@@ -644,8 +640,8 @@ impl<'a> Resolver<'a> {
                     let mut e = ErrorBody::new(
                         &ASSET_UNKNOWN,
                         format!(
-                            "{} has no sealed version {version} on this machine; asset.get \
-                             lists its versions.",
+                            "The asset has no sealed version {version} on this machine; \
+                             asset.get lists its versions. The asset: {}",
                             name_of(&name)
                         ),
                         "",
@@ -661,9 +657,9 @@ impl<'a> Resolver<'a> {
                         let mut e = ErrorBody::new(
                             &REF_HASH_MISMATCH,
                             format!(
-                                "The ref names {}@{version} with a content hash that version \
+                                "The ref names a version with a content hash that version \
                                  doesn't have: it was renumbered or its files changed. asset.get \
-                                 lists its versions with their hashes.",
+                                 lists its versions with their hashes. The version: {}@{version}",
                                 name_of(&name)
                             ),
                             "",
@@ -764,18 +760,19 @@ impl<'a> Resolver<'a> {
             }) => ((slug, asset), version),
             Ok(LinkRef::Library { .. } | LinkRef::Style(_)) => return None,
             Err(_) => {
+                let invalid = |why: String| {
+                    Err(ErrorBody::new(&REF_INVALID, why, "").about(json!({ "ref": text })))
+                };
                 return Some(match text.parse::<AssetRef>() {
                     Ok(AssetRef::Sealed { ws, .. } | AssetRef::Candidate { ws, .. })
                         if ws != ws_id =>
                     {
-                        Err(ErrorBody::new(
-                            &REF_INVALID,
-                            format!("`{text}` is a ref of the workspace {ws}, not of this one"),
-                            "",
+                        invalid(format!(
+                            "This ref is of the workspace {ws}, not of this one."
                         ))
                     }
                     Ok(r) => self.resolve_ref(&r).await,
-                    Err(why) => Err(ErrorBody::new(&REF_INVALID, why, "")),
+                    Err(why) => invalid(why),
                 });
             }
         };

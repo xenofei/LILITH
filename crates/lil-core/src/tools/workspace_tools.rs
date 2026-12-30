@@ -83,8 +83,9 @@
 //! `workspace.create`. The workspace id is written and a copy re-keyed as in
 //! `workspace.create`'s step 3, and a move is recognised as in its step 5. It is registered as
 //! the default, the hub re-reads the default,
-//! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and the old default
-//! is let go of: it closes once no call holds it.
+//! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and every other
+//! workspace still open is let go of, the old default also when its folder is gone: it closes
+//! once no call holds it.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -108,6 +109,8 @@ use serde_json::json;
 
 use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
+use crate::events::{CORE_PROCESS, PlaceComponent};
+use crate::store::git_config::{GIT_RUN_LIMIT, GitFailure};
 use crate::store::{
     Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace_moving,
     registered_id, set_workspace_file_id,
@@ -479,6 +482,12 @@ struct Tools {
     probe: Arc<dyn Probe>,
     /// Added to every `git` `workspace.create` runs (`CoreConfig.git_env`).
     git_env: Arc<Vec<(OsString, OsString)>>,
+    /// One change of the default at a time: held from the read of the old default until its
+    /// change is told and the other workspaces are let go of ([`default_switched`]), so two
+    /// switches at once tell theirs in the order `suite.toml` took them, and neither closes what
+    /// the other just made the default. Nothing under it takes it again, and a close under it
+    /// waits for no call, so only another switch waits for it.
+    switching: tokio::sync::Mutex<()>,
 }
 
 const CREATE_DESCRIPTION: &str = "Create a LILITH workspace in a folder, or register a \
@@ -505,6 +514,7 @@ pub fn register_workspace_tools(
         env,
         probe,
         git_env,
+        switching: tokio::sync::Mutex::new(()),
     });
     let t = tools.clone();
     reg.register(typed_tool(
@@ -579,14 +589,14 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err(format!(
-                "The workspace registry {} can't be read: {e}.",
+                "The workspace registry can't be read ({e}): {}",
                 file.display()
             ));
         }
     };
     let suite = SuiteToml::parse(&text).map_err(|e| {
         format!(
-            "The workspace registry {} is not valid: {e}. Fix or remove it, or run lil doctor.",
+            "The workspace registry is not valid ({e}); fix or remove it, or run lil doctor: {}",
             file.display()
         )
     })?;
@@ -794,8 +804,29 @@ async fn adopt(
             Some(warning),
         ));
     }
-    if let Err(e) = set_workspace_file_id(&ws.path, &ws.id, true, fp).await {
+    let written = set_workspace_file_id(&ws.path, &ws.id, true, fp).await;
+    if written.is_ok() {
+        t.hub
+            .events()
+            .diagnostics_sink()
+            .at(crate::events::PlaceComponent::Workspace, &ws.id)
+            .passed(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                crate::events::Op::of("workspace.write_id"),
+            );
+    }
+    if let Err(e) = written {
         tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace id can't be written; the first read-write open writes it");
+        let diagnostics = t
+            .hub
+            .events()
+            .diagnostics_sink()
+            .at(crate::events::PlaceComponent::Workspace, &ws.id);
+        diagnostics.report(
+            &lil_protocol::codes::CORE_UPKEEP_FAILED, crate::events::Op::of("workspace.write_id"),
+            &format!("The workspace id can't be written to lilith.yaml; the first read-write open writes it: {e}"),
+            serde_json::Value::Null,
+        );
     }
     Ok((ws, None))
 }
@@ -818,11 +849,23 @@ async fn fill_restored(
     use crate::backup::restore::{FillError, fill_local_data};
     let (env, path, id) = (t.env.clone(), ws.path.clone(), ws.id.clone());
     let fp = t.hub.failpoints().clone();
+    let diagnostics = t
+        .hub
+        .events()
+        .diagnostics_sink()
+        .at(PlaceComponent::Process, CORE_PROCESS);
     let filled = tokio::task::spawn_blocking(move || {
         let local = env
             .workspace_local_dir_for(&path, &id)
             .map_err(|_| FillError::Io(std::io::ErrorKind::InvalidInput))?;
-        fill_local_data(&path, &local, &lil_platform::volume::free_bytes, &fp)
+        fill_local_data(
+            &path,
+            &id,
+            &local,
+            &lil_platform::volume::free_bytes,
+            &fp,
+            &diagnostics,
+        )
     })
     .await
     .unwrap_or(Err(FillError::Io(std::io::ErrorKind::Other)));
@@ -836,7 +879,7 @@ async fn fill_restored(
         }
         Ok(false) => Ok(None),
         Err(e) => {
-            tracing::warn!(
+            tracing::warn!(answered = true,
                 id = %ws.id,
                 why = %e.why(),
                 refused = opens,
@@ -984,8 +1027,6 @@ pub(crate) fn with_lfs_block(text: &str) -> String {
 /// Where the workspace repository's pre-commit hook stands ([`hook_state`]; P4b-R31).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HookState {
-    /// The workspace root holds no `.git`.
-    NoRepository,
     /// `core.hooksPath` is set (to this value): git runs the hooks there, never
     /// `.git\hooks`, so the suite's hook isn't installed.
     HooksPath(String),
@@ -1000,33 +1041,18 @@ pub(crate) enum HookState {
     Missing,
 }
 
-/// The pre-commit hook's state. `core.hooksPath` is read through the store's git runner in the
-/// workspace repository, with git's normal scopes (the ones git itself honours).
+/// The pre-commit hook's state in the workspace repository, whose effective `core.hooksPath` is
+/// `hooks_path` ([`Store::repo_config`]).
 ///
 /// # Errors
-/// Why `core.hooksPath` can't be read (no `git` on `PATH`, a failing `git config`).
+/// Why the hook can't be read.
 pub(crate) async fn hook_state(
     store: &Store,
-    git_env: &[(OsString, OsString)],
+    hooks_path: Option<&str>,
 ) -> Result<HookState, String> {
     let git_dir = store.root().join(".git");
-    if !git_dir.exists() {
-        return Ok(HookState::NoRepository);
-    }
-    let out = store
-        .git(&["config", "--get", "core.hooksPath"], git_env)
-        .await
-        .map_err(|e| e.to_string())?;
-    match out.code {
-        Some(0) => return Ok(HookState::HooksPath(out.stdout.trim().to_string())),
-        // `git config --get` exits 1 for an unset key.
-        Some(1) => {}
-        _ => {
-            return Err(format!(
-                "`git config --get core.hooksPath` failed: {}",
-                out.stderr.trim()
-            ));
-        }
+    if let Some(path) = hooks_path {
+        return Ok(HookState::HooksPath(path.to_string()));
     }
     if std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_file()) {
         return Ok(HookState::LinkedWorktree);
@@ -1035,12 +1061,15 @@ pub(crate) async fn hook_state(
     let found = tokio::task::spawn_blocking(move || {
         let long = lil_platform::fs::long_path(&hook);
         match std::fs::symlink_metadata(&long) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            // A folder, a link or a file that can't be read is another hook all the same.
-            _ => Some(std::fs::read(&long).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            // A folder or a link that can't be read is another hook all the same.
+            Ok(m) if !m.is_file() => Ok(Some(std::fs::read(&long).unwrap_or_default())),
+            Ok(_) => std::fs::read(&long).map(Some),
+            Err(e) => Err(e),
         }
     })
     .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     .map_err(|e| format!("the hook can't be read: {e}"))?;
     Ok(match found {
         None => HookState::Missing,
@@ -1066,7 +1095,15 @@ pub(crate) async fn write_hook(root: PathBuf) -> std::io::Result<()> {
 /// `workspace.create`'s hook step (module docs): the hook is written only when it is
 /// [`HookState::Missing`]; a warning when its state can't be read or the write fails.
 async fn install_hook(store: &Store, git_env: &[(OsString, OsString)]) -> Option<String> {
-    let why = match hook_state(store, git_env).await {
+    if !store.root().join(".git").exists() {
+        return None;
+    }
+    let state = match store.repo_config(git_env, GIT_RUN_LIMIT).await {
+        Ok(config) => hook_state(store, config.hooks_path.as_deref()).await,
+        Err(GitFailure::Run(e)) => Err(e.why("git config")),
+        Err(GitFailure::Said(said)) => Err(format!("`git config` failed: {said}")),
+    };
+    let why = match state {
         Ok(HookState::Missing) => match write_hook(store.root().to_path_buf()).await {
             Ok(()) => return None,
             Err(e) => e.to_string(),
@@ -1188,8 +1225,9 @@ async fn write_layout(
 }
 
 /// After `suite.toml` named `new` the default: `{kind: "default_changed"}` on the `workspace`
-/// topic, and the old default is let go of (it closes once no call holds it). Nothing when
-/// the default didn't change.
+/// topic, and every other open workspace is let go of (it closes once no call holds it): the core
+/// serves only the default, and an old one whose folder is gone is no `old` here. Nothing when the
+/// default didn't change. The caller holds [`Tools::switching`].
 async fn default_switched(
     t: &Tools,
     ctx: &CallCtx,
@@ -1203,9 +1241,7 @@ async fn default_switched(
         "workspace",
         json!({"kind": "default_changed", "id": new.id, "path": new.path.display().to_string()}),
     );
-    if let Some(old) = old {
-        t.hub.close(&old.id).await;
-    }
+    t.hub.close_others(&new.id).await;
 }
 
 /// After a registration moved from the gone folder `from` to `ws` (ruling R4): the hub lets go
@@ -1363,12 +1399,14 @@ async fn create(
         match write_layout(t, &ws, &name, trace_id, Writer::of(&ctx.session.caller)).await {
             Ok(layout_warnings) => warnings.extend(layout_warnings),
             Err(e) => {
+                let _switching = t.switching.lock().await;
                 close_unless_default(t, &ws).await;
                 return Err(e);
             }
         }
     }
     // 5.
+    let switching = t.switching.lock().await;
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let make_default = args.default.unwrap_or(old.is_none());
@@ -1388,6 +1426,7 @@ async fn create(
     } else {
         t.hub.close(&ws.id).await;
     }
+    drop(switching);
     let path = ws.path.display().to_string();
     let summary = if created {
         format!("workspace created at {path}")
@@ -1435,6 +1474,7 @@ async fn set_default(
     let (ws, copied) = adopt(t, ws, trace_id).await?;
     warnings.extend(copied);
     warnings.extend(fill_restored(t, &ws, true, trace_id).await?);
+    let switching = t.switching.lock().await;
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let registered = register_workspace_moving(&t.env, &ws.path, true, t.hub.failpoints())
@@ -1443,6 +1483,7 @@ async fn set_default(
     moved(t, &ws, registered.moved_from.as_deref()).await;
     t.hub.refresh_default();
     default_switched(t, ctx, old.as_ref(), &ws).await;
+    drop(switching);
     let path = ws.path.display().to_string();
     tracing::info!(workspace = %path, "workspace.set_default");
     let summary = format!("default workspace: {path}");

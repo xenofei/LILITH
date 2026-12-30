@@ -59,6 +59,7 @@ use lil_platform::volume::Volume;
 use lil_platform::{Clock, Env};
 use lil_protocol::ErrorBody;
 use lil_protocol::codes::{self, CodeSpec};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::drive::{self, Found, Location, Protected};
@@ -69,6 +70,7 @@ use super::retention::{self, Retained, RetentionCtx, RetentionPhase};
 use super::secret::{SecretEnv, entry};
 use super::stage::{self, StageCtx, Staged, Tokens};
 use super::{BackupGuard, Shared};
+use crate::events::{Op, PlacedSink};
 use crate::state::{StateDb, StateRegistry, WorkspaceRef};
 
 /// The tag of the backups you start (OPS-078); the only one a run takes for now (`scheduled`
@@ -265,6 +267,8 @@ pub struct RunCtx {
     pub drain_within: Duration,
     /// The longest one restic call may run (`restic::RUN_LIMIT`).
     pub restic_within: Duration,
+    /// Hears what goes wrong beside the run's own result (QA-106).
+    pub diagnostics: PlacedSink,
     /// [`Setup::while_paused`].
     #[doc(hidden)]
     pub while_paused: Option<PauseHook>,
@@ -522,6 +526,15 @@ pub async fn backup_holding(
             .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
         {
             tracing::warn!(error = %e.kind(), "the backup stage couldn't be removed");
+            ctx.diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("backup.remove_stage"),
+                "The temporary copies a backup makes couldn't be removed; the next backup removes them.",
+                json!({"error": e.kind().to_string()}),
+            );
+        } else {
+            ctx.diagnostics
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.remove_stage"));
         }
         let ms = u64::try_from(ctx.clock.monotonic().saturating_sub(started).as_millis())
             .unwrap_or(u64::MAX);
@@ -628,7 +641,15 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
                 detail,
                 ..refused(destination, spec, &message)
             };
-            record_run(&suite_db, &result, &ctx.workspace.id, now, None).await;
+            record_run(
+                &suite_db,
+                &result,
+                &ctx.workspace.id,
+                now,
+                None,
+                &ctx.diagnostics,
+            )
+            .await;
             result
         }
         Attempt::Saved(saved) => finish(ctx, &record, &suite_db, saved, now).await,
@@ -719,6 +740,17 @@ async fn attempt(
             destination = id,
             kind = e.kind(),
             "the backup drive's last sighting can't be recorded"
+        );
+        ctx.diagnostics.report(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("backup.record_seen", id),
+            "When a backup drive was last connected couldn't be written down.",
+            json!({"destination": id, "error": e.kind()}),
+        );
+    } else {
+        ctx.diagnostics.passed(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("backup.record_seen", id),
         );
     }
     if let Some(provider) = (ctx.facts.synced_by)(&repo) {
@@ -903,8 +935,25 @@ async fn attempt(
     };
     let forgot = call(&cleanup, vec!["forget".to_string(), first.id.clone()]).await;
     if forgot != Outcome::Ok {
-        // The second is saved and kept; the first stays until retention removes it.
-        tracing::warn!(destination = id, outcome = ?forgot, "the first pass's snapshot couldn't be forgotten; it stays for retention");
+        // The second is saved and kept; the first stays until retention removes it. How the call
+        // ended, never restic's own text or a file it named (QA-084).
+        let end = Failure::of(forgot).map(|f| f.end);
+        tracing::warn!(
+            destination = id,
+            ?end,
+            "the first pass's snapshot couldn't be forgotten; it stays for retention"
+        );
+        ctx.diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.forget_first_pass", id),
+            "The first of a backup's two passes couldn't be removed from the backup drive; it goes when old backups are removed.",
+            json!({"destination": id}),
+        );
+    } else {
+        ctx.diagnostics.passed(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.forget_first_pass", id),
+        );
     }
     drop(operation);
     Ok(Attempt::Saved(Saved {
@@ -975,10 +1024,18 @@ async fn finish(
         partial_count,
         ms: 0,
     };
-    record_run(suite_db, &result, &ctx.workspace.id, now, Some(now)).await;
+    record_run(
+        suite_db,
+        &result,
+        &ctx.workspace.id,
+        now,
+        Some(now),
+        &ctx.diagnostics,
+    )
+    .await;
     if cancelled {
         // The run was cancelled: the backup is kept and recorded, and nothing more runs.
-        size(suite_db, id, saved.repo).await;
+        size(suite_db, id, saved.repo, &ctx.diagnostics).await;
         return result;
     }
 
@@ -1010,6 +1067,7 @@ async fn finish(
             label: &record.label,
             now,
             on_phase: &on_phase,
+            diagnostics: &ctx.diagnostics,
         },
         id,
     )
@@ -1023,15 +1081,23 @@ async fn finish(
             result.code = Some(step.code.to_string());
             result.message = Some(step.message);
             result.detail = step.detail;
-            record_run(suite_db, &result, &ctx.workspace.id, now, None).await;
+            record_run(
+                suite_db,
+                &result,
+                &ctx.workspace.id,
+                now,
+                None,
+                &ctx.diagnostics,
+            )
+            .await;
         }
     }
-    size(suite_db, id, saved.repo).await;
+    size(suite_db, id, saved.repo, &ctx.diagnostics).await;
     result
 }
 
 /// Records the size of the repository folder `repo`.
-async fn size(suite_db: &StateDb, id: &str, repo: PathBuf) {
+async fn size(suite_db: &StateDb, id: &str, repo: PathBuf, diagnostics: &PlacedSink) {
     match tokio::task::spawn_blocking(move || folder_size(&repo)).await {
         Ok(Ok(bytes)) => {
             if let Err(e) = records::set_size(suite_db, id, bytes).await {
@@ -1039,6 +1105,17 @@ async fn size(suite_db: &StateDb, id: &str, repo: PathBuf) {
                     destination = id,
                     kind = e.kind(),
                     "the backups' size can't be recorded"
+                );
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED,
+                    Op::new("backup.record_size", id),
+                    "How much space the backups on a drive take couldn't be written down.",
+                    json!({"destination": id, "error": e.kind()}),
+                );
+            } else {
+                diagnostics.passed(
+                    &codes::CORE_RECORD_FAILED,
+                    Op::new("backup.record_size", id),
                 );
             }
         }
@@ -1054,6 +1131,7 @@ async fn record_run(
     workspace: &str,
     now: i64,
     saved_at: Option<i64>,
+    diagnostics: &PlacedSink,
 ) {
     let run = LastRun {
         at: lil_schema::time::rfc3339(now),
@@ -1072,6 +1150,17 @@ async fn record_run(
     };
     if let Err(e) = records::set_run(db, &result.destination, workspace, &run, saved_at).await {
         tracing::warn!(destination = %result.destination, kind = e.kind(), "the backup run can't be recorded");
+        diagnostics.report(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("backup.record_run", &result.destination),
+            "How a backup ended couldn't be written down, so the Backups panel may show the one before it.",
+            json!({"destination": result.destination, "error": e.kind()}),
+        );
+    } else {
+        diagnostics.passed(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("backup.record_run", &result.destination),
+        );
     }
 }
 

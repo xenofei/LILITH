@@ -125,9 +125,11 @@
 // yet), and the entry's name made an asset id (`suggestedAssetId`). Its Keep sends `inbox.keep
 // {import_id, project, asset_id, type}`; a `kept_as` answer closes it with "Already kept as …",
 // any other with "Kept as <ref>." and the first warning; a refusal keeps it open with the core's
-// words. It closes, and what it waits for is dropped, when the workspace changes, the connection
-// isn't ready or the source changes. A right click on the Inbox changes nothing (no menu, no
-// selection). Every other key stays inert there.
+// words. A keep is a long call (PDF-R22): after `slowWaitMs` with no answer the dialog says "This
+// is taking longer than usual." with "Hide" (PDF-R23), which closes it; the keep goes on and the
+// line says how it went, the item named. It closes, and what it waits for is dropped, when the
+// workspace changes, the connection isn't ready or the source changes. A right click on the Inbox
+// changes nothing (no menu, no selection). Every other key stays inert there.
 //
 // The toolbar's "Open from LILITH…" opens the shared dialog (OpenFromLilithDialog, made the first
 // time); what it gives goes to the shell's openTarget, with the focus.
@@ -167,6 +169,8 @@ ScopeKeys {
     property string loupe: "quality"
     // The wait before browser.json is written after a change (ms). A test may lower it.
     property int stateWriteMs: 1000
+    // How long a keep waits before its dialog says so (CoreCall.SLOW_WAIT_MS). A test may lower it.
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
 
     readonly property alias toolbar: toolbar
     readonly property alias grid: grid
@@ -1501,6 +1505,11 @@ ScopeKeys {
         const here = () => opening === root._keepSerial && d.visible
         CoreCall.call(core, "inbox.keep", {import_id: _keepId, project: project, asset_id: assetId, type: type}, {
             owner: root,
+            slowAfterMs: root.slowWaitMs,
+            slow: () => {
+                if (sent === root._keptSerial && here())
+                    d.slow = true
+            },
             ok: r => {
                 if (sent !== root._keptSerial)
                     return

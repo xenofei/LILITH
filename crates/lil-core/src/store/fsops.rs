@@ -205,9 +205,9 @@ pub fn write_new_suite_cache_file(
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         format!(
-            "{} and its {} numbered names are all taken",
-            path.display(),
-            NEW_CACHE_NAMES - 1
+            "a cache file's name and its {} numbered names are all taken: {}",
+            NEW_CACHE_NAMES - 1,
+            path.display()
         ),
     ))
 }
@@ -282,7 +282,10 @@ pub fn write_workspace_local_file(
             } else {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!("{} is there, but not as a plain file", path.display()),
+                    format!(
+                        "something is there, but not as a plain file: {}",
+                        path.display()
+                    ),
                 ))
             }
         }
@@ -315,7 +318,7 @@ pub fn touch_workspace_local_file(
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} is not a plain file", path.display()),
+            format!("not a plain file: {}", path.display()),
         ));
     }
     let file = OpenOptions::new()
@@ -325,7 +328,10 @@ pub fn touch_workspace_local_file(
     if lil_platform::fs::link_count(&file)? > 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} has more than one name (a hard link)", path.display()),
+            format!(
+                "a file has more than one name (a hard link): {}",
+                path.display()
+            ),
         ));
     }
     file.set_modified(when)
@@ -367,7 +373,7 @@ fn remove_local_file_in(local_dir: &Path, path: &Path, allowed: &[&[&str]]) -> s
     if std::fs::symlink_metadata(long_path(path))?.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} is a folder", path.display()),
+            format!("a folder, not a file: {}", path.display()),
         ));
     }
     let links = {
@@ -381,7 +387,7 @@ fn remove_local_file_in(local_dir: &Path, path: &Path, allowed: &[&[&str]]) -> s
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} has more than one name (a hard link); it is left as it is",
+                "a file has more than one name (a hard link); it is left as it is: {}",
                 path.display()
             ),
         ));
@@ -408,7 +414,7 @@ pub fn write_git_hook_new(ws: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "the pre-commit hook isn't written: {} {why}",
+                "the pre-commit hook isn't written because this {why}: {}",
                 path.display()
             ),
         )
@@ -453,7 +459,7 @@ fn check_local_path<'p>(
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a file of the workspace's local cache folders: {why}",
+                "not a file of the workspace's local cache folders ({why}): {}",
                 path.display()
             ),
         )
@@ -577,7 +583,7 @@ fn check_cache_path<'p>(
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a file of the suite's .lilref or diagnostics folder: {why}",
+                "not a file of the suite's .lilref or diagnostics folder ({why}): {}",
                 path.display()
             ),
         )
@@ -650,9 +656,16 @@ fn settle_replace(
         Ok(()) => {
             let _ = remove_file(backup);
         }
-        Err(_) if !path.exists() && backup.exists() => {
+        Err(first) if !path.exists() && backup.exists() => {
             if let Err(e) = restore(backup, path) {
-                tracing::warn!(backup = %backup.display(), error = %e, "the old file could not be put back; it is kept at its backup name");
+                tracing::warn!(answered = true, backup = %backup.display(), error = %e, "the old file could not be put back; it is kept at its backup name");
+                let kept = backup.file_name().unwrap_or_default().to_string_lossy();
+                return Err(std::io::Error::new(
+                    first.kind(),
+                    format!(
+                        "{first}; the old file could not be put back ({e}) and is kept as {kept}"
+                    ),
+                ));
             }
         }
         Err(_) => {}
@@ -816,7 +829,7 @@ pub fn discard_unverified(dir: &Path, file: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a staged copy in {}",
+                "not a staged copy in the staging folder: {}\nthe staging folder: {}",
                 file.display(),
                 dir.display()
             ),
@@ -836,6 +849,16 @@ pub fn replace(target: &Path, temp: &Path, backup: &Path) -> std::io::Result<()>
 #[allow(clippy::disallowed_methods)]
 pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     lil_platform::fs::move_new(from, to)
+}
+
+/// [`move_new`] of a file its writer didn't flush (SQLite's `VACUUM INTO`): its data reaches the
+/// disk first, so `to` is only ever a whole file.
+#[allow(clippy::disallowed_methods)]
+pub fn move_new_flushed(from: &Path, to: &Path) -> std::io::Result<()> {
+    let file = OpenOptions::new().write(true).open(long_path(from))?;
+    lil_platform::fs::flush(&file)?;
+    drop(file);
+    move_new(from, to)
 }
 
 /// Deletes a file, clearing `FILE_ATTRIBUTE_READONLY` first (`DeleteFile` fails with
@@ -863,7 +886,7 @@ fn check_engine_file(root: &Path, file: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a ComfyUI output or upload under {}: {why}",
+                "not a ComfyUI output or upload ({why}): {}\nComfyUI's folder: {}",
                 file.display(),
                 root.display()
             ),
@@ -1002,10 +1025,11 @@ pub fn copy_new_locked(from: &Path, to: &Path, on_held: &dyn Fn()) -> std::io::R
     }
 }
 
-/// Sets a damaged or foreign-version `telemetry.db` aside: it and its `-wal`, `-shm` and
-/// `-journal` files are renamed to `<name>.damaged-<utc>` (`lil_platform::sqlite_files::set_aside`),
-/// and nothing is deleted or replaced. For the disposable `telemetry.db` only (CORE-004): a
-/// `state.db` is set aside by `lil doctor` alone, after a yes.
+/// Sets a damaged or foreign-version `telemetry.db`, or a damaged `diagnostics.db`, aside: it
+/// and its `-wal`, `-shm` and `-journal` files are renamed to `<name>.damaged-<utc>`
+/// (`lil_platform::sqlite_files::set_aside`), and nothing is deleted or replaced. For the
+/// disposable `telemetry.db` (CORE-004) and for `diagnostics.db` (QA-105) only: a `state.db` is set
+/// aside by `lil doctor` alone, after a yes.
 #[allow(clippy::disallowed_methods)]
 pub fn set_aside_db(db: &Path, utc: &str) -> std::io::Result<Vec<PathBuf>> {
     lil_platform::sqlite_files::set_aside(db, utc)
@@ -1075,7 +1099,7 @@ pub fn append_line_locked(path: &Path, line: &str) -> std::io::Result<bool> {
     let refused = |why: &str| {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} {why}", path.display()),
+            format!("the file {why}: {}", path.display()),
         )
     };
     match std::fs::symlink_metadata(long_path(path)) {

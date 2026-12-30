@@ -1039,7 +1039,7 @@ fn lil_doctor_says_the_backup_checks_may_take_a_while_before_they_run() {
             .any(|l| l.contains("backups: no backup drive yet")),
         "{lines:#?}"
     );
-    assert!(!lines.iter().any(|l| l.contains("Checking")), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains(CHECKING)), "{lines:#?}");
 }
 
 /// Each `workspace.doctor` call runs the backup checks again, an offer's after a y included,
@@ -1081,7 +1081,7 @@ fn lil_doctor_says_it_before_each_call_and_nothing_for_a_damaged_suite_toml() {
     write_file(&file, format!("backup = \"damaged\"\n{text}").as_bytes());
     let (lines, code) = doctor_merged(&damaged.env);
     assert!(code.is_some(), "it ends: {lines:#?}");
-    assert!(!lines.iter().any(|l| l.contains("Checking")), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains(CHECKING)), "{lines:#?}");
     for still in ["backup tool: ", "problem: backups: "] {
         assert!(
             lines.iter().any(|l| l.contains(still)),

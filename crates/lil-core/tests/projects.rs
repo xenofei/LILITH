@@ -8,11 +8,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use lil_core::events::{Op, PlaceComponent, Reporter};
 use lil_core::graph::cycles;
-use lil_core::projects::{ActiveProjects, HintWrite, add_done_entry, dependents, remember_project};
+use lil_core::projects::{
+    ActiveProjects, HintWrite, add_done_entry, dependents, remember_project, stale_ref,
+};
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
 use lil_core::tools::{
@@ -23,7 +26,7 @@ use lil_core::workspace::{Access, WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, start_in_thread};
 use lil_platform::fs::{Probe, SystemProbe};
 use lil_platform::{Clock, IdSource};
-use lil_protocol::{CallerKind, EffectClass, Outcome, ToolCallParams, ToolOutput};
+use lil_protocol::{CallerKind, CodeSpec, EffectClass, Outcome, ToolCallParams, ToolOutput};
 use lil_schema::workspace_yaml::new_project_yaml;
 use lil_testkit::files::write_file;
 use lil_testkit::{FakeClock, RawPipe, SeqIds, TestEnv, sha256_bytes, version_content_hash_of};
@@ -1726,6 +1729,73 @@ async fn set_status_announces_each_asset_whose_status_it_changed() {
             json!({"kind": "status", "status": "active"})
         )]
     );
+    fx.shutdown().await;
+    assert_removed(env);
+}
+
+/// What the route is told of the operation `projects.stale_ref`: its key, and the message of a
+/// report (`None`: a good run).
+#[derive(Default)]
+struct StaleRefs(Mutex<Vec<(String, Option<String>)>>);
+
+impl StaleRefs {
+    fn add(&self, op: Op<'_>, subject: &str, message: Option<&str>) {
+        let key = op.key(subject);
+        if key.starts_with("projects.stale_ref:") {
+            let told = (key, message.map(str::to_string));
+            self.0.lock().unwrap().push(told);
+        }
+    }
+}
+
+impl Reporter for StaleRefs {
+    fn report(
+        &self,
+        _code: &CodeSpec,
+        _component: PlaceComponent,
+        subject: &str,
+        op: Op<'_>,
+        message: &str,
+        _data: Value,
+    ) {
+        self.add(op, subject, Some(message));
+    }
+
+    fn pass(&self, _code: &CodeSpec, _component: PlaceComponent, subject: &str, op: Op<'_>) {
+        self.add(op, subject, None);
+    }
+}
+
+/// Versions that can't be read are one report with that reason, not also "it has no folder";
+/// and a good run on another project's asset of the same name isn't a good run on this one.
+#[tokio::test] // spec: CORE-047, QA-106, QA-114
+async fn a_stale_refs_failure_is_told_once_and_apart_from_another_projects_asset() {
+    let env = TestEnv::new();
+    let ws = workspace(&env, |ws| {
+        // Its asset folder is a file, so its versions can't be listed.
+        write_file(&file(ws, "projects/sketchbook/assets/chr_hero"), b"x");
+        write_file(
+            &file(ws, "projects/gallery/assets/chr_hero/v1.0.0/hero.png"),
+            b"hero",
+        );
+    });
+    let fx = fx_with(&env, &ws, None);
+    let told = Arc::new(StaleRefs::default());
+    fx.events.set_reporter(&(told.clone() as Arc<dyn Reporter>));
+    let open = fx.hub.open(&fx.ws).await.expect("the workspace opens");
+    let version = "1.0.0".parse().expect("a version");
+    for project in ["sketchbook", "gallery"] {
+        stale_ref(&open.store, &open.ws.id, project, "chr_hero", Some(version)).await;
+    }
+    {
+        let told = told.0.lock().unwrap();
+        let [(failed, Some(why)), (good, None)] = &told[..] else {
+            panic!("one report, then one good run: {told:?}");
+        };
+        assert!(why.contains("versions can't be read"), "{why}");
+        assert_ne!(failed, good, "two assets, two keys");
+    }
+    drop(open);
     fx.shutdown().await;
     assert_removed(env);
 }

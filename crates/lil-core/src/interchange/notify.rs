@@ -14,6 +14,9 @@
 //!     ([`Notifier::agent_opened`]) and each recovery that held jobs not counted in a
 //!     restart-hold toast yet ([`Notifier::restart_held`]; once per held batch, kept in the suite
 //!     `state.db`, owner decision 2026-10-26).
+//!   - `diagnostics` for each finding Diagnostics hands over ([`Notifier::diagnostics`];
+//!     QA-115, Appendix M "Notifications"): Diagnostics chooses which findings and when, and
+//!     the rules below hold for them as for every toast.
 //!   - No toast is ever a progress toast or updated in place (P4a-R36).
 //! - **As posted** (Checkpoint A walkthrough): every toast's title and body are redacted as a
 //!   diagnostics bundle's entries are (BUG-1), and while the handlers aren't this channel's, a
@@ -39,6 +42,8 @@
 //!   without a toast from this run gets one, with a fresh token (the same Tag replaces an
 //!   earlier run's toast and its dead Deny), and a confirmation toast in the notification
 //!   centre whose confirmation isn't pending is removed.
+//! - **A finding's toast goes when its finding closes** ([`Notifier::diagnostics_ended`]), as
+//!   Diagnostics asks.
 //! - **Tags.** A confirmation's toast is tagged with its id, so it is never replaced by
 //!   another's; a batch from a panel with its batch id; any other batch's with `o_<16 hex>` of
 //!   its origin, so a newer one from the same origin replaces the older one (a new post, never
@@ -65,8 +70,9 @@ use lil_protocol::app::{
     ConfirmationView, DesktopSettings, HandlersWire, NotificationPath as PathWire, ShortcutWire,
     ToastsWire,
 };
-use lil_protocol::{CallerKind, Cover, EventKind, EventParams};
-use serde_json::Value;
+use lil_protocol::commit_trailers::is_finding_id;
+use lil_protocol::{CallerKind, Cover, EventKind, EventParams, codes};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -74,7 +80,7 @@ use tokio_util::sync::CancellationToken;
 use super::toast_xml::{SHOWN_CHARS, ToastActions, ToastText, cut_token, shown_plain, toast_xml};
 use crate::confirm::{Confirm, ListState, NotificationPath};
 use crate::desktop::{DesktopSettingsStore, DesktopWatch, UiApps};
-use crate::events::{ClientId, EventBus};
+use crate::events::{CORE_PROCESS, ClientId, EventBus, Op, PlaceComponent, panics};
 use crate::jobs::{BatchJob, JobId, JobStatus, Jobs, Priority, Surface};
 use crate::state::{StateDb, StateError};
 
@@ -113,6 +119,8 @@ pub const JOB_FAILED: &str = "job_failed";
 pub const CONFIRMATION_WAITING: &str = "confirmation_waiting";
 pub const CAP_ALERT: &str = "cap_alert";
 pub const AGENT_ACTIVITY: &str = "agent_activity";
+/// Diagnostics' findings that need you (Appendix M "Notifications").
+pub const DIAGNOSTICS: &str = "diagnostics";
 
 /// `url` as a toast's launch, unless it passes the longest `lil:` argument. A valid target
 /// (4,096 bytes at most) never makes one that long; this is the bound should that change.
@@ -333,7 +341,7 @@ impl Notifier {
                 };
                 let Some(p) = event_of(&line) else { continue };
                 if p.kind == EventKind::ResyncRequired {
-                    tracing::warn!(
+                    tracing::info!(
                         "the notifier missed caps events; a cap alert's toast may be lost"
                     );
                     continue;
@@ -572,6 +580,33 @@ impl Notifier {
         self.post(AGENT_ACTIVITY, &self.ids.id("n"), &text).await
     }
 
+    /// A finding that needs you (QA-115; Appendix M "Notifications"): `title` over `body`,
+    /// tagged with the finding's id, so its next toast replaces this one, and launching
+    /// `<scheme>:diagnostics/<finding id>`. A `finding` that is no finding's id is the tag of
+    /// the toast that stands for several, which launches `<scheme>:diagnostics/findings`.
+    pub async fn diagnostics(&self, finding: &str, title: &str, body: &str) -> NotifyOutcome {
+        let url = if is_finding_id(finding) {
+            lil_parse::finding_url(&self.scheme, finding)
+        } else {
+            lil_parse::findings_url(&self.scheme)
+        };
+        let text = ToastText {
+            title: title.to_string(),
+            body: body.to_string(),
+            launch: Some(url),
+            actions: ToastActions::None,
+        };
+        let outcome = self.post(DIAGNOSTICS, finding, &text).await;
+        tracing::info!(finding, outcome = ?outcome, "a diagnostics toast");
+        outcome
+    }
+
+    /// The finding `finding` closed, or nothing needs you any more (its tag then stands for
+    /// several): the toast [`Notifier::diagnostics`] posted for it goes, whichever run did.
+    pub async fn diagnostics_ended(&self, finding: &str) {
+        self.remove_toast(finding, DIAGNOSTICS).await;
+    }
+
     /// The restart hold (P4a-R41): one `job_failed` toast for a recovery that held `held` (in
     /// queue order), launching the first. Once per held batch (owner decision 2026-10-26): when
     /// every one of them was counted in a restart-hold toast already, of this run or an earlier
@@ -588,7 +623,7 @@ impl Notifier {
             match all_toasted(db, ids.clone()).await {
                 Ok(true) => return NotifyOutcome::Duplicate,
                 Ok(false) => {}
-                Err(e) => tracing::warn!(error = %e, "the restart-hold toasts could not be read"),
+                Err(e) => tracing::info!(error = %e, "the restart-hold toasts could not be read"),
             }
         }
         let body = if held.len() == 1 {
@@ -609,7 +644,7 @@ impl Notifier {
             && let Some(db) = &state
             && let Err(e) = count_toasted(db, ids, self.utc_ms()).await
         {
-            tracing::warn!(error = %e, "the restart-hold toast could not be recorded");
+            tracing::info!(error = %e, "the restart-hold toast could not be recorded");
         }
         outcome
     }
@@ -758,7 +793,7 @@ impl Notifier {
                 .iter()
                 .any(|(tag, group)| *tag == view.id && group == CONFIRMATION_WAITING)
             {
-                self.remove_toast(&view.id).await;
+                self.remove_toast(&view.id, CONFIRMATION_WAITING).await;
             }
         }
     }
@@ -770,29 +805,65 @@ impl Notifier {
             memory.confirmations.remove(id);
             memory.bare.remove(id);
         }
-        self.remove_toast(id).await;
+        self.remove_toast(id, CONFIRMATION_WAITING).await;
     }
 
-    async fn remove_toast(&self, id: &str) {
+    /// Takes the toast tagged `id` of the category `group` out of the notification centre.
+    async fn remove_toast(&self, id: &str, group: &'static str) {
         let (desktop, tag) = (self.desktop.clone(), id.to_string());
         let removed = tokio::task::spawn_blocking(move || {
-            desktop.remove(&tag, CONFIRMATION_WAITING);
+            desktop.remove(&tag, group);
         })
         .await;
+        let sink = self.events.diagnostics_sink();
+        if removed.is_ok() {
+            sink.passed(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.remove_toast"),
+            );
+        }
         if let Err(e) = removed {
-            tracing::warn!(confirmation = %id, error = %e, "a confirmation toast could not be removed");
+            tracing::warn!(tag = %id, group, error = %e, "a toast could not be removed");
+            sink.report(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.remove_toast"),
+                &format!("Removing a notification stopped on a fault, so it may stay: {e}"),
+                panics::joined(&e, json!({"thread": "toast"})),
+            );
         }
     }
 
     /// The confirmation toasts against the pending confirmations (module docs, "Reconcile").
-    async fn reconcile_confirmations(&self) {
+    /// Public for tests only, which run one at a moment they choose.
+    #[doc(hidden)]
+    pub async fn reconcile_confirmations(&self) {
         let Some(confirm) = self.confirm.get().and_then(Weak::upgrade) else {
             return;
         };
         let rows = match confirm.list(ListState::Pending, RECONCILE_LIMIT).await {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                self.events.diagnostics_sink().passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("notify.reconcile_confirmations"),
+                );
+                rows
+            }
             Err(e) => {
                 tracing::warn!(code = %e.code, "the confirmation toasts could not be reconciled");
+                let sink = self.events.diagnostics_sink();
+                sink.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    PlaceComponent::Process,
+                    CORE_PROCESS, Op::of("notify.reconcile_confirmations"),
+                    &format!("The confirmations' toasts could not be matched to the confirmations still waiting; the next pass tries again: {}", e.message),
+                    json!({"code": e.code}),
+                );
                 return;
             }
         };
@@ -822,7 +893,7 @@ impl Notifier {
         for (tag, group) in shown {
             if group == CONFIRMATION_WAITING && !pending.contains(&tag) {
                 tracing::info!(confirmation = %tag, "a stale confirmation toast is removed");
-                self.remove_toast(&tag).await;
+                self.remove_toast(&tag, CONFIRMATION_WAITING).await;
             }
         }
         tracing::info!(
@@ -917,7 +988,7 @@ impl Notifier {
             match desktop.post(&toast) {
                 Ok(()) => (NotifyOutcome::Posted, bare),
                 Err(e) => {
-                    tracing::warn!(tag = %toast.tag, group = %toast.group, error = %e, "a toast could not be posted");
+                    tracing::info!(tag = %toast.tag, group = %toast.group, error = %e, "a toast could not be posted");
                     // Reachable sees the failure at once (Appendix G "Ready").
                     settings.notification_path(true);
                     (NotifyOutcome::Unavailable, false)
@@ -925,8 +996,25 @@ impl Notifier {
             }
         })
         .await;
+        let sink = self.events.diagnostics_sink();
+        if matches!(posted, Ok((NotifyOutcome::Posted, _))) {
+            sink.passed(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.post_toast"),
+            );
+        }
         posted.unwrap_or_else(|e| {
             tracing::error!(error = %e, "posting a toast failed");
+            sink.report(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.post_toast"),
+                &format!("Posting a toast stopped on a fault, so it was not shown: {e}"),
+                panics::joined(&e, json!({"thread": "toast"})),
+            );
             (NotifyOutcome::Unavailable, false)
         })
     }
@@ -976,8 +1064,9 @@ fn can_post(path: &PathWire) -> bool {
 /// them and once more after the cut ([`settled`]); and, while `handlers` isn't `ok`, a toast
 /// with a target without it, its body cut so that it always ends [`OPEN_LILITH`]. The title
 /// and the body are redacted apart (a key split between them is a known limit). The URLs are
-/// never redacted. It reads `suite.toml` and may ask Windows for a short name: call it off the
-/// runtime.
+/// never redacted. It reads `suite.toml` and asks Windows for the long and short names of the
+/// profile folder (its drive isn't checked) and of each `config_dir` on a local drive: call it
+/// off the runtime.
 fn as_posted(env: &Env, handlers: &HandlersWire, mut text: ToastText) -> ToastText {
     let suite_toml = env.read_suite_toml().ok();
     let redactor = crate::redact::redactor_for(env, suite_toml.as_deref()).compile();
@@ -1246,23 +1335,13 @@ fn batch_text(scheme: &str, end: &BatchEnd) -> (&'static str, ToastText) {
     )
 }
 
-/// `secs` as "45 s", "3 min 4 s" or "1 h 5 min".
-pub fn elapsed_text(secs: i64) -> String {
-    let s = secs.max(0);
-    match s {
-        0..60 => format!("{s} s"),
-        60..3600 if s % 60 == 0 => format!("{} min", s / 60),
-        60..3600 => format!("{} min {} s", s / 60, s % 60),
-        _ if (s % 3600) / 60 == 0 => format!("{} h", s / 3600),
-        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
-    }
-}
+pub use lil_protocol::words::elapsed_text;
 
 /// [`Notifier::pause_job_events`]: sets `held` to `on` on a test channel (`true`); on any
 /// other channel nothing changes (`false`).
 fn hold_job_events(channel: &Channel, held: &watch::Sender<bool>, on: bool) -> bool {
     if !matches!(channel, Channel::Test(_)) {
-        tracing::warn!(%channel, "the job events lever is for test channels only; refused");
+        tracing::info!(%channel, "the job events lever is for test channels only; refused");
         return false;
     }
     held.send_replace(on);
@@ -1300,16 +1379,6 @@ mod tests {
         assert!(*held.borrow());
         assert!(hold_job_events(&test, &held, false));
         assert!(!*held.borrow());
-    }
-
-    #[test] // spec: APP-146
-    fn elapsed_reads_seconds_minutes_and_hours() {
-        assert_eq!(elapsed_text(0), "0 s");
-        assert_eq!(elapsed_text(45), "45 s");
-        assert_eq!(elapsed_text(184), "3 min 4 s");
-        assert_eq!(elapsed_text(120), "2 min");
-        assert_eq!(elapsed_text(3900), "1 h 5 min");
-        assert_eq!(elapsed_text(7200), "2 h");
     }
 
     #[test] // spec: APP-022

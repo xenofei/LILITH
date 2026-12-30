@@ -39,6 +39,9 @@ std::atomic<qint64> g_lastBeatMs{0};
 std::atomic<bool> g_stop{false};
 std::atomic<int> g_stalls{0};
 std::atomic<int> g_stacks{0};
+std::atomic<StallReporter> g_reporter{nullptr};
+std::atomic<StallHeartbeat> g_heartbeat{nullptr};
+std::atomic<int> g_frozenAfterMs{kFrozenMs};
 DWORD g_guiTid = 0;
 
 struct Module
@@ -125,21 +128,53 @@ void watch()
 {
     qint64 dumpedFor = -1;
     qint64 lastDumpMs = -kDumpEveryMs;
+    WatchState state;
+    state.lastLoopMs = g_clock.elapsed();
     while (!g_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         const qint64 beat = g_lastBeatMs.load();
         const qint64 now = g_clock.elapsed();
         const qint64 stalled = now - beat;
+        const WatchStep step = watchStep(state, now, beat, g_frozenAfterMs.load(), kFrozenHeartbeatMs);
+        if (step.heartbeat) {
+            if (const StallHeartbeat beatNow = g_heartbeat.load())
+                beatNow();
+        }
+        if (step.report) {
+            if (const StallReporter report = g_reporter.load())
+                report(step.stalledMs);
+        }
         if (stalled > kStallDumpMs && dumpedFor != beat && now - lastDumpMs >= kDumpEveryMs) {
             dumpedFor = beat;
             lastDumpMs = now;
             logEvent(QStringLiteral("gui_stall_stack"), {{"ms", double(stalled)}, {"frames", guiStack()}});
             ++g_stacks;
         }
+        // After the dump, which may take a while: the next pass's gap is the watcher's own.
+        state.lastLoopMs = g_clock.elapsed();
     }
 }
 
 } // namespace
+
+WatchStep watchStep(WatchState &state, qint64 nowMs, qint64 beatMs, qint64 frozenAfterMs, qint64 heartbeatMs)
+{
+    // The watcher itself didn't run for a while (the PC slept, the process was suspended): the
+    // time before isn't the GUI thread's, so its stall is counted from here.
+    if (nowMs - state.lastLoopMs > kWatcherGapMs)
+        state.originMs = std::max(beatMs, nowMs);
+    const qint64 stalledMs = nowMs - std::max(beatMs, state.originMs);
+    WatchStep step{false, stalledMs, false};
+    if (stalledMs > frozenAfterMs && state.reportedFor != beatMs) {
+        state.reportedFor = beatMs;
+        step.report = true;
+    }
+    if (state.lastHeartbeatMs < 0 || nowMs - state.lastHeartbeatMs >= heartbeatMs) {
+        state.lastHeartbeatMs = nowMs;
+        step.heartbeat = true;
+    }
+    return step;
+}
 
 void startStallWatchdog()
 {
@@ -168,6 +203,21 @@ void startStallWatchdog()
 StallCounts stallCounts()
 {
     return {g_stalls.load(), g_stacks.load()};
+}
+
+void setStallReporter(StallReporter reporter)
+{
+    g_reporter.store(reporter);
+}
+
+void setStallHeartbeat(StallHeartbeat heartbeat)
+{
+    g_heartbeat.store(heartbeat);
+}
+
+void setFrozenAfterMsForTests(int ms)
+{
+    g_frozenAfterMs.store(ms);
 }
 
 void warmFonts()

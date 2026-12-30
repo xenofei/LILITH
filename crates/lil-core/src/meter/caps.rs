@@ -89,7 +89,7 @@ use serde_json::{Map, Value, json};
 
 use super::caps_settings::{CapsSettings, MONTHLY, PER_CALL_MAX, provider_cap};
 use super::record;
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink};
 use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFuture, JobId, JobStatus, Reservations, Substatus,
     is_cancelled, never_started, resolved_unknown,
@@ -109,11 +109,21 @@ type SetCap = (String, Option<Money>, String);
 pub const TOPIC: &str = "caps";
 /// The fail point after a reservation is committed.
 pub const AFTER_RESERVE: &str = "caps.after_reserve";
+/// The fail point at the start of the suite scope's repair at start ([`Caps::repair`]), before
+/// it reads anything (plan DF Task 10: `cap.reservations_held`'s failure mode).
+pub const BEFORE_REPAIR: &str = "caps.before_repair";
+/// A cap evaluated, and whether it is at or above its lowest alert level (`None`: it can't be
+/// measured).
+type Alerting = (String, Option<bool>);
+
 /// The alert levels, in percent of a cap (CORE-089).
 pub const ALERT_LEVELS: [u32; 3] = [50, 80, 100];
 
 /// One micro-unit per micro-unit: the rate of the display currency itself.
 const ONE: i64 = 1_000_000;
+
+/// The one problem of a `suite.toml` that can't be read, among those [`Caps`] reports once.
+const UNREAD: &str = "\u{0}unread";
 
 /// What the caps say about an estimate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +282,7 @@ fn sql(e: &rusqlite::Error) -> StateError {
 }
 
 fn state_unavailable(e: &StateError) -> ErrorBody {
-    tracing::error!(error = %e, "the caps' state.db failed; the call is refused (caps fail closed)");
+    tracing::error!(answered = true, error = %e, "the caps' state.db failed; the call is refused (caps fail closed)");
     ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         "The core's state database is not available, so the caps can't be checked; retry with the same idempotency key.",
@@ -482,8 +492,15 @@ pub struct Caps {
     reported_invalid: Mutex<Vec<String>>,
     /// The caps set whose `suite.toml` value was last found missing or looser.
     reported_outside: Mutex<Vec<String>>,
+    /// The `[caps]` keys that aren't caps the last read found ([`super::newly_found`]).
+    reported_ignored: Mutex<Vec<String>>,
+    /// The caps the last read of `suite.toml` couldn't use, or [`UNREAD`], likewise.
+    reported_unusable: Mutex<Vec<String>>,
     /// One `app/caps.set` at a time.
     setting: tokio::sync::Mutex<()>,
+    /// Each cap's last alert evaluation this run: at or above its lowest alert level
+    /// ([`Caps::alerts`]).
+    alerting: Mutex<BTreeMap<String, bool>>,
 }
 
 impl std::fmt::Debug for Caps {
@@ -526,7 +543,10 @@ impl Caps {
             run,
             reported_invalid: Mutex::new(Vec::new()),
             reported_outside: Mutex::new(Vec::new()),
+            reported_ignored: Mutex::new(Vec::new()),
+            reported_unusable: Mutex::new(Vec::new()),
             setting: tokio::sync::Mutex::new(()),
+            alerting: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -554,21 +574,72 @@ impl Caps {
         self.states.suite_db()
     }
 
+    /// Where the caps report: the core's process (the reservations are the suite's).
+    fn diagnostics(&self) -> PlacedSink {
+        self.events
+            .diagnostics_sink()
+            .at(PlaceComponent::Process, CORE_PROCESS)
+    }
+
     /// `suite.toml`'s caps and money settings, read now. A missing file is no caps; one that
-    /// can't be read fails closed.
+    /// can't be read fails closed. Read on every reserve, settle and view, so each problem is
+    /// reported once, when a read first finds it: a key that is no cap, and a cap (or the whole
+    /// file) that can't be used and so blocks what it caps.
     fn file_settings(&self) -> CapsSettings {
         let path = self.env.suite_toml_to_read();
-        match self.env.read_suite_toml() {
-            Ok(text) => CapsSettings::from_suite_toml(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CapsSettings::default(),
+        let (settings, unread) = match self.env.read_suite_toml() {
+            Ok(text) => (CapsSettings::from_suite_toml(&text), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (CapsSettings::default(), None),
             Err(e) => {
-                tracing::warn!(file = %path.display(), error = %e, "suite.toml can't be read; the caps fail closed");
-                CapsSettings {
+                let closed = CapsSettings {
                     invalid: vec![MONTHLY.to_string(), PER_CALL_MAX.to_string()],
                     ..CapsSettings::default()
-                }
+                };
+                (closed, Some(e))
+            }
+        };
+        let diagnostics = self.diagnostics().file("suite.toml");
+        let op = Op::of("caps.read_settings");
+        for key in super::newly_found(&self.reported_ignored, &settings.ignored) {
+            tracing::warn!(key = %key, "suite.toml: [caps] has a key that is not a cap; it is ignored");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                op,
+                &format!(
+                    "suite.toml's [caps] has a key that is not a cap, so it is ignored: {key}"
+                ),
+                json!({"file": "suite.toml", "key": key}),
+            );
+        }
+        let unusable = match &unread {
+            Some(_) => vec![UNREAD.to_string()],
+            None => settings.invalid.clone(),
+        };
+        // One report however many caps one change made unusable.
+        if !super::newly_found(&self.reported_unusable, &unusable).is_empty() {
+            if let Some(e) = &unread {
+                tracing::warn!(file = %path.display(), error = %e, "suite.toml can't be read; the caps fail closed");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE, op,
+                    &format!("suite.toml can't be read, so every spending cap counts as exceeded until it can: {e}"),
+                    json!({"file": "suite.toml"}),
+                );
+            } else {
+                let caps = settings.invalid.join(", ");
+                tracing::warn!(%caps, "suite.toml: caps that can't be used count as exceeded");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE, op,
+                    &format!("Spending caps in suite.toml can't be used, so they count as exceeded until they are corrected: {caps}"),
+                    json!({"file": "suite.toml", "caps": settings.invalid}),
+                );
             }
         }
+        // No file, or read, parsed and every key a usable cap: a good run of the caps' reading
+        // (QA-114).
+        if settings.ignored.is_empty() && unusable.is_empty() {
+            diagnostics.passed(&codes::STORE_FILE_UNUSABLE, op);
+        }
+        settings
     }
 
     /// The caps in force now: `suite.toml`'s, read now, under the caps last set through
@@ -611,7 +682,7 @@ impl Caps {
             changed
         };
         if outside_changed && !outside.is_empty() {
-            tracing::warn!(caps = ?outside, "suite.toml lost or loosened caps set in the app; the caps set stay");
+            tracing::info!(caps = ?outside, "suite.toml lost or loosened caps set in the app; the caps set stay");
             self.events
                 .publish(TOPIC, json!({"kind": "changed_outside"}));
         }
@@ -988,12 +1059,18 @@ impl Caps {
     }
 
     /// Raises the alerts of `period` that the settled totals reached and that weren't raised
-    /// yet (CORE-089).
+    /// yet (CORE-089). Each alert raised opens a `cap.alert` finding at `cap:<cap>` (QA-098);
+    /// a cap this evaluation finds below its lowest alert level, after it was at or above it
+    /// (or for the first time this run, or a cap that is gone), verifies its finding: a new
+    /// month, a raised cap, or spend that came back down. Only an evaluation of the current
+    /// period verifies: a late settle of an earlier month says nothing of this month's spend.
+    /// With no caps and none at or above a level, nothing is read or written.
     async fn alerts(&self, period: &str) {
+        let diagnostics = self.events.diagnostics_sink();
         let s = match self.settings().await {
             Ok(s) => s,
             Err(e) => {
-                tracing::error!(code = %e.code, "the caps could not be read; no alert is raised now");
+                tracing::info!(code = %e.code, "the caps could not be read; no alert is raised now");
                 return;
             }
         };
@@ -1004,21 +1081,35 @@ impl Caps {
         for (p, l) in &s.provider_monthly {
             caps.push((provider_cap(p), *l));
         }
+        let current = period == self.period(self.clock.utc_now());
         if caps.is_empty() {
+            // Caps that are gone verify their findings; no transaction is needed for that.
+            if current {
+                for cap in self.cleared_alerts(Vec::new()) {
+                    diagnostics.passed(
+                        &codes::CAP_ALERT,
+                        PlaceComponent::Cap,
+                        &cap,
+                        Op::of("caps.alerts"),
+                    );
+                }
+            }
             return;
         }
         let named = period.to_string();
         let currency = s.display.to_string();
         let (period, date, now) = (period.to_string(), self.today(), self.now_ms());
-        let raised = self
+        let evaluated = self
             .db()
             .call(move |conn| {
-                let mut run = || -> rusqlite::Result<Vec<RaisedAlert>> {
+                let mut run = || -> rusqlite::Result<(Vec<RaisedAlert>, Vec<Alerting>)> {
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     let mut raised = Vec::new();
+                    let mut alerting = Vec::new();
                     for (cap, limit) in &caps {
                         let total = settled_total(&tx, &s, &date, &period, cap)?;
-                        // A part without a rate can't be measured: no alert is guessed.
+                        // A part without a rate can't be measured: no alert is guessed, and
+                        // none is verified either.
                         let settled = if total.complete {
                             total.amount
                         } else {
@@ -1028,11 +1119,17 @@ impl Caps {
                         let spent = (limit.micros() > 0).then(|| {
                             i128::from(settled.micros()) * 100 / i128::from(limit.micros())
                         });
-                        for level in ALERT_LEVELS {
-                            let reached = settled > Money::ZERO
+                        let reached = |level: u32| {
+                            settled > Money::ZERO
                                 && i128::from(settled.micros()) * 100
-                                    >= i128::from(limit.micros()) * i128::from(level);
-                            if reached
+                                    >= i128::from(limit.micros()) * i128::from(level)
+                        };
+                        alerting.push((
+                            cap.clone(),
+                            total.complete.then(|| reached(ALERT_LEVELS[0])),
+                        ));
+                        for level in ALERT_LEVELS {
+                            if reached(level)
                                 && tx.execute(
                                     "INSERT OR IGNORE INTO cap_alerts
                                          (period, cap, threshold_pct, alerted_ms)
@@ -1045,26 +1142,68 @@ impl Caps {
                         }
                     }
                     tx.commit()?;
-                    Ok(raised)
+                    Ok((raised, alerting))
                 };
                 run().map_err(|e| sql(&e))
             })
             .await;
-        match raised {
-            Ok(raised) => {
+        match evaluated {
+            Ok((raised, alerting)) => {
                 for (cap, level, spent, settled) in raised {
                     let spent = spent.map(|p| u64::try_from(p).unwrap_or(u64::MAX));
                     tracing::info!(cap = %cap, threshold_pct = level, spent_pct = ?spent, "a cap alert");
-                    self.events.publish(
-                        TOPIC,
-                        json!({"kind": "alert", "cap": cap, "threshold_pct": level,
+                    let data = json!({"kind": "alert", "cap": cap, "threshold_pct": level,
                                "spent_pct": spent, "spent": settled.to_decimal_string(),
-                               "currency": currency, "period": named}),
+                               "currency": currency, "period": named});
+                    self.events.publish(TOPIC, data.clone());
+                    diagnostics.report(
+                        &codes::CAP_ALERT,
+                        PlaceComponent::Cap,
+                        &cap,
+                        Op::of("caps.alerts"),
+                        &format!("The spending cap {cap} reached {level} % in {named}"),
+                        data,
                     );
                 }
+                if current {
+                    for cap in self.cleared_alerts(alerting) {
+                        diagnostics.passed(
+                            &codes::CAP_ALERT,
+                            PlaceComponent::Cap,
+                            &cap,
+                            Op::of("caps.alerts"),
+                        );
+                    }
+                }
             }
-            Err(e) => tracing::warn!(error = %e, "the cap alerts could not be checked"),
+            Err(e) => {
+                tracing::info!(error = %e, "the cap alerts could not be checked; the next settle checks them")
+            }
         }
+    }
+
+    /// The caps whose alert finding this evaluation verifies (module docs of
+    /// [`Caps::alerts`]): `alerting` is each cap evaluated and whether it is at or above its
+    /// lowest alert level (`None`: it can't be measured, so nothing changes).
+    fn cleared_alerts(&self, alerting: Vec<Alerting>) -> Vec<String> {
+        let mut was = self.alerting.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cleared: Vec<String> = was
+            .iter()
+            .filter(|(cap, on)| **on && !alerting.iter().any(|(c, _)| c == *cap))
+            .map(|(cap, _)| cap.clone())
+            .collect();
+        for cap in &cleared {
+            was.remove(cap);
+        }
+        for (cap, now) in alerting {
+            let Some(now) = now else { continue };
+            // Not seen yet this run: a finding of an earlier run may be open.
+            let before = was.insert(cap.clone(), now).unwrap_or(true);
+            if before && !now {
+                cleared.push(cap);
+            }
+        }
+        cleared
     }
 
     /// Releases reservation `reservation` of `owner`, unused (no usage line). Idempotent; one
@@ -1083,10 +1222,21 @@ impl Caps {
             })
             .await;
         match changed {
-            Ok(1) => tracing::info!(reservation, owner, "a cap reservation is released unused"),
-            Ok(_) => {}
+            Ok(n) => {
+                if n == 1 {
+                    tracing::info!(reservation, owner, "a cap reservation is released unused");
+                }
+                self.diagnostics()
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("caps.release"));
+            }
             Err(e) => {
                 tracing::warn!(reservation, error = %e, "a cap reservation could not be released; it stays held (fail closed)");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED, Op::of("caps.release"),
+                    &format!("Spending set aside for a call or job could not be released, so it still counts against the caps: {e}"),
+                    json!({"reservation": reservation}),
+                );
             }
         }
     }
@@ -1107,13 +1257,21 @@ impl Caps {
             .await;
         match changed {
             Ok(1) => {
-                tracing::debug!(reservation, from, to = %to, "a cap reservation is handed over")
+                tracing::debug!(reservation, from, to = %to, "a cap reservation is handed over");
+                self.diagnostics()
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("caps.hand_over"));
             }
             Ok(_) => {
-                tracing::warn!(reservation, from, to = %to, "a cap reservation to hand over was not held by its owner")
+                tracing::info!(reservation, from, to = %to, "a cap reservation to hand over was not held by its owner")
             }
             Err(e) => {
-                tracing::warn!(reservation, error = %e, "a cap reservation could not be handed over")
+                tracing::warn!(reservation, error = %e, "a cap reservation could not be handed over");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED, Op::of("caps.hand_over"),
+                    &format!("Spending set aside for a call could not be handed to its job, so it stays held until the next start: {e}"),
+                    json!({"reservation": reservation, "job_id": to.to_string()}),
+                );
             }
         }
     }
@@ -1122,8 +1280,15 @@ impl Caps {
     /// settled, kept or released.
     ///
     /// # Errors
-    /// `state.unavailable`.
+    /// `state.unavailable`; `store.io` from the `caps.before_repair` fail point.
     pub async fn repair(&self) -> Result<u32, ErrorBody> {
+        if let Err(e) = self.failpoints.hit(BEFORE_REPAIR) {
+            return Err(ErrorBody::new(
+                &codes::STORE_IO,
+                format!("{BEFORE_REPAIR}: {e}"),
+                "",
+            ));
+        }
         self.repair_scope(NO_WORKSPACE, &self.states.suite_db())
             .await
     }
@@ -1245,7 +1410,7 @@ impl Caps {
                     if job.external_side_effects
                         && job.substatus == Some(Substatus::Interrupted) =>
                 {
-                    tracing::warn!(reservation = %r.id, job_id = %job.job_id, "an interrupted job with external side effects may have been charged; its reservation stays held");
+                    tracing::info!(reservation = %r.id, job_id = %job.job_id, "an interrupted job with external side effects may have been charged; its reservation stays held");
                     self.keep(&r.id).await?;
                 }
                 _ => self.settle(&r.id, None, false).await?,
@@ -1268,7 +1433,7 @@ impl Caps {
                 Ok(true) => repaired += 1,
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::error!(reservation = %r.id, code = %e.code, error = %e.message, "a dead call's cap reservation could not be repaired; it stays held until the next start");
+                    tracing::info!(reservation = %r.id, code = %e.code, error = %e.message, "a dead call's cap reservation could not be repaired; it stays held until the next start");
                     first_error.get_or_insert(e);
                 }
             }
@@ -1282,14 +1447,14 @@ impl Caps {
             .await
             .map_err(|e| state_unavailable(&e))?;
         if let Some(job) = job {
-            tracing::warn!(reservation = %r.id, job_id = %job.job_id, "a dead call's reservation was never handed over to its job; the jobs' repair decides it");
+            tracing::info!(reservation = %r.id, job_id = %job.job_id, "a dead call's reservation was never handed over to its job; the jobs' repair decides it");
             return Ok(false);
         }
         let rows = record::of_reservation(usage, &r.id)
             .await
             .map_err(|e| state_unavailable(&e))?;
         if rows.iter().any(|row| !row.logging) {
-            tracing::warn!(reservation = %r.id, "a dead call's usage was pending; its reservation stays held");
+            tracing::info!(reservation = %r.id, "a dead call's usage was pending; its reservation stays held");
             self.keep(&r.id).await?;
         } else if rows.is_empty() {
             // The meter never removes a call's row while its reservation is undecided
@@ -1301,7 +1466,7 @@ impl Caps {
             let billed = records
                 .iter()
                 .all(|rec| rec.get("status").and_then(Value::as_str) == Some("succeeded"));
-            tracing::warn!(reservation = %r.id, billed, "a dead call's usage line was written; its reservation is settled");
+            tracing::info!(reservation = %r.id, billed, "a dead call's usage line was written; its reservation is settled");
             self.settle_from_records(&r.id, &records, billed).await?;
         }
         Ok(true)
@@ -1426,7 +1591,7 @@ impl Caps {
         if !matches!(by.caller, CallerKind::Ui(_))
             || !by.capabilities.iter().any(|c| c == CAPS_CAPABILITY)
         {
-            tracing::warn!(caller = %by.caller, session = %by.id, "a caps change from a session that may not make one; refused");
+            tracing::warn!(answered = true, caller = %by.caller, session = %by.id, "a caps change from a session that may not make one; refused");
             return Err(ErrorBody::new(
                 &codes::CALLER_NOT_ALLOWED,
                 "Only the LILITH app can change the caps.",
@@ -1554,8 +1719,19 @@ impl Caps {
             o if is_cancelled(o) || never_started(o) => false,
             Outcome::Error { .. } => false,
         };
-        if let Err(e) = self.settle(rv, None, billed).await {
+        let settled = self.settle(rv, None, billed).await;
+        if settled.is_ok() {
+            self.diagnostics()
+                .passed(&codes::CORE_RECORD_FAILED, Op::of("caps.settle_job"));
+        }
+        if let Err(e) = settled {
             tracing::error!(job_id = %job.id, reservation = %rv, code = %e.code, "a job's cap reservation could not be settled; it stays held");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_RECORD_FAILED, Op::of("caps.settle_job"),
+                &format!("The spending set aside for a job could not be settled, so it stays held until the next start: {}", e.message),
+                json!({"job_id": job.id.to_string(), "reservation": rv, "code": e.code}),
+            );
         }
     }
 }

@@ -11,13 +11,20 @@
 //! (the writer's lock is held), so the hook can't deadlock on it.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::env::Env;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+use crate::env::{Channel, Env};
+use crate::timing;
 
 /// A day's file stops at this size (ARCH-117).
 pub const LOG_CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -29,12 +36,14 @@ pub const LOG_FILES_KEPT: usize = 14;
 #[derive(Debug)]
 pub struct LogGuard;
 
-/// Logs `process` to [`Env::logs_dir`] with the 64 MiB cap, and installs the panic hook.
+/// Logs `process` to [`Env::logs_dir`] with the 64 MiB cap, and installs the panic hook. On a
+/// test channel the log also holds the [`timing`] lines.
 ///
 /// # Errors
 /// If the folder can't be made, or the process already has a global `tracing` subscriber.
 pub fn init(env: &Env, process: &str) -> io::Result<LogGuard> {
-    init_at(&env.logs_dir(), process, LOG_CAP_BYTES)
+    let writer = DailyWriter::new(&env.logs_dir(), process, LOG_CAP_BYTES, utc_today)?;
+    start(writer, process, matches!(env.channel(), Channel::Test(_)))
 }
 
 /// [`init`] in `dir` with a cap of `cap_bytes` (tests).
@@ -51,10 +60,27 @@ pub fn init_at(dir: &Path, process: &str, cap_bytes: u64) -> io::Result<LogGuard
 /// # Errors
 /// If the process already has a global `tracing` subscriber.
 pub fn init_with(writer: DailyWriter, process: &str) -> io::Result<LogGuard> {
+    start(writer, process, false)
+}
+
+/// Info and up, and with `timings` the [`timing`] lines too.
+fn start(writer: DailyWriter, process: &str, timings: bool) -> io::Result<LogGuard> {
+    let most = if timings {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::INFO
+    };
     tracing_subscriber::fmt()
         .json()
         .with_ansi(false)
+        .with_max_level(most)
         .with_writer(writer)
+        .finish()
+        .with(
+            Targets::new()
+                .with_default(LevelFilter::INFO)
+                .with_target(timing::TARGET, most),
+        )
         .try_init()
         .map_err(|e| io::Error::other(format!("cannot start logging: {e}")))?;
     let previous = std::panic::take_hook();
@@ -295,6 +321,68 @@ fn days_of(date: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+/// One process's day logs as QA-109's log detector reads them ([`log_days`]): whether its log
+/// of the day asked for ends at its cap (`None`: there is none), and its last complete day
+/// before that, with whether that day's log ended at its cap (`None`: there is none, or it
+/// can't be read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessDays {
+    pub process: String,
+    pub today: Option<bool>,
+    pub last_day: Option<(String, bool)>,
+}
+
+/// Each process's `<process>.<YYYY-MM-DD>.log` files in `dir` around the day `today`, by
+/// process name in name order ([`ProcessDays`]): its file of `today` and its newest file of an
+/// earlier day, each with whether it ends with its `log_capped` line. Later days' files are
+/// left out. Read only: each of those two files is opened for reading alone, never written. A
+/// file that can't be read, and a folder that can't be listed, are left out.
+pub fn log_days(dir: &Path, today: &str) -> Vec<ProcessDays> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    // Each process's newest earlier day, and whether it has a file of today.
+    let mut seen: BTreeMap<String, (Option<String>, bool)> = BTreeMap::new();
+    for name in entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+    {
+        let Some((process, date)) = name
+            .strip_suffix(".log")
+            .and_then(|stem| stem.split_once('.'))
+        else {
+            continue;
+        };
+        if process.is_empty() || !is_date(date) {
+            continue;
+        }
+        let entry = seen.entry(process.to_string()).or_default();
+        if date == today {
+            entry.1 = true;
+        } else if date < today && entry.0.as_deref().is_none_or(|d| d < date) {
+            entry.0 = Some(date.to_string());
+        }
+    }
+    let capped = |process: &str, date: &str| -> Option<bool> {
+        let file = File::open(dir.join(format!("{process}.{date}.log"))).ok()?;
+        let len = file.metadata().ok()?.len();
+        Some(ends_capped(&file, len))
+    };
+    seen.into_iter()
+        .map(|(process, (last, has_today))| ProcessDays {
+            today: has_today.then(|| capped(&process, today)).flatten(),
+            last_day: last.and_then(|d| capped(&process, &d).map(|c| (d, c))),
+            process,
+        })
+        .filter(|p| p.today.is_some() || p.last_day.is_some())
+        .collect()
+}
+
+/// The UTC date of `t`, `YYYY-MM-DD`: the date in a day's log file name.
+pub fn utc_date(t: SystemTime) -> String {
+    utc_timestamp(t)[..10].to_string()
+}
+
 /// Whether the file's last line is the `log_capped` line (a process that starts again on a
 /// capped day writes no second one).
 fn ends_capped(mut file: &File, len: u64) -> bool {
@@ -359,7 +447,7 @@ fn is_date(s: &str) -> bool {
 
 /// Today's UTC date, `YYYY-MM-DD`.
 fn utc_today() -> String {
-    utc_timestamp(SystemTime::now())[..10].to_string()
+    utc_date(SystemTime::now())
 }
 
 /// `t` as RFC 3339 UTC with microseconds, `YYYY-MM-DDTHH:MM:SS.ffffffZ`.

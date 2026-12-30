@@ -10,16 +10,17 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lil_core::backup::pin::Pin;
+use lil_core::diagnostics::State;
 use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::store::FailPoints;
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::fs::{FileIdentity, PLACEHOLDER_ATTRIBUTES, Probe, SystemProbe, VolumeInfo};
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_testkit::files::{sha256_bytes, sha256_file, write_file};
-use lil_testkit::{RawPipe, TestEnv};
+use lil_testkit::{RawPipe, TestEnv, Unlistable};
 use serde_json::{Value, json};
 
 /// The checks, in the order the tool reports them (`legacy.sealed_refs` follows
@@ -401,6 +402,18 @@ fn doctor_checks_restic_against_its_pin() {
             check(&checks, "backup.age"),
             ("warning", "last backup: none yet")
         );
+        // Run alone, as Diagnostics does by itself: a problem opens its finding.
+        let ran = pipe.tool_ok(
+            "diagnostics.check_run",
+            json!({"id": "backup.restic"}),
+            Some(&key()),
+        );
+        assert_eq!(ran["check"]["state"], state, "{ran}");
+        let code = match state {
+            "problem" => json!("check.backup.restic"),
+            _ => serde_json::Value::Null,
+        };
+        assert_eq!(ran["finding"]["code"], code, "{ran}");
         drop(pipe);
         drop(core);
     }
@@ -519,10 +532,10 @@ fn doctor_lists_orphans_and_needs_repair_without_fixing() {
     assert!(!file(&ws, &gone).exists());
 }
 
-/// The paths a `listed` check's detail names (`<n> <what>: <a>, <b> — <todo>`).
+/// The paths a `listed` check's detail names (`<n> <what> — <todo>: <a>, <b>`).
 fn listed_paths(detail: &str) -> Vec<&str> {
-    let list = detail.split_once(": ").map_or("", |(_, rest)| rest);
-    let list = list.split_once(" — ").map_or(list, |(paths, _)| paths);
+    let todo = detail.split_once(" — ").map_or("", |(_, rest)| rest);
+    let list = todo.split_once(": ").map_or("", |(_, paths)| paths);
     list.split(", ").collect()
 }
 
@@ -592,6 +605,223 @@ fn doctor_lists_what_project_status_lists_beside_the_index() {
     );
 }
 
+/// The real probe, except that no volume's facts can be read.
+#[derive(Debug)]
+struct NoVolumeFacts;
+
+impl Probe for NoVolumeFacts {
+    fn identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, _: &Path) -> io::Result<VolumeInfo> {
+        Err(io::Error::other("the drive didn't answer"))
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<std::fs::File> {
+        SystemProbe.open_read(path)
+    }
+}
+
+/// A check that couldn't look at everything, and found nothing wrong in the rest, neither passes
+/// nor warns: it is `skipped` and names what it couldn't look at.
+#[test] // spec: QA-108, QA-114, CORE-026, CORE-038
+#[allow(clippy::disallowed_methods)] // the test puts folders where files belong
+fn a_check_that_could_not_look_is_skipped_and_says_at_what() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("unread");
+    env.register_workspace(&ws, true);
+    // The asset with the sealed version has a broken manifest, and folders stand where the
+    // checks read files.
+    let manifest = format!("{CRANE}/chr_paper_crane.manifest.json");
+    write_file(&file(&ws, &manifest), b"{ not json");
+    for name in [".gitignore", ".gitattributes", ".claude/settings.json"] {
+        let path = file(&ws, name);
+        if path.is_file() {
+            outside_remove(&path);
+        }
+        std::fs::create_dir_all(&path).unwrap();
+    }
+    let probe = Arc::new(NoVolumeFacts);
+    let _core = core_with_probe(&env, FailPoints::parse("").unwrap(), probe);
+    let mut pipe = session(&env, &ws);
+    let checks = all_checks(&mut pipe, false);
+    for (id, names) in [
+        ("sealed.readonly", manifest.as_str()),
+        ("workspace.orphans", CRANE),
+        ("workspace.volume", "drive"),
+        ("gitignore.entries", ".gitignore"),
+        ("gitattributes.entries", ".gitattributes"),
+        ("lfs.baseline", ".gitattributes"),
+        ("claude.rules", "settings"),
+        ("legacy.names", manifest.as_str()),
+    ] {
+        let (state, detail) = check(&checks, id);
+        assert_eq!(state, "skipped", "{id}: {detail}");
+        assert!(detail.contains(names), "{id}: {detail}");
+    }
+    // What is known to be wrong is still a problem, and only one.
+    assert!(
+        checks.iter().all(|c| c.0 != "legacy.unreadable"),
+        "{checks:?}"
+    );
+    let (state, detail) = check(&checks, "workspace.needs_repair");
+    assert_eq!(state, "problem", "{detail}");
+    assert!(detail.contains(&manifest), "{detail}");
+}
+
+/// A folder that can't be listed: no check that walks it passes, and one that found something
+/// elsewhere names both.
+#[test] // spec: QA-108, CORE-040, ARCH-124
+fn a_folder_that_cannot_be_listed_is_named_by_the_checks_that_walk_it() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("unlisted");
+    env.register_workspace(&ws, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    pipe.fence(&ws);
+    let _locked = Unlistable::new(&file(&ws, CRANE));
+
+    let checks = all_checks(&mut pipe, false);
+    let (state, detail) = check(&checks, "legacy.names");
+    assert_eq!(state, "skipped", "{detail}");
+    let (_, detail) = check(&checks, "legacy.unreadable");
+    assert!(detail.contains(CRANE), "{detail}");
+    let (state, detail) = check(&checks, "instruction.files");
+    assert_eq!(state, "skipped", "{detail}");
+    assert!(detail.contains(CRANE), "{detail}");
+
+    write_file(&file(&ws, "notes/CLAUDE.md"), b"# a file\n");
+    let rel = "v1.0.0/manifest.snapshot.json";
+    new_asset(&ws, "sealed", rel, &with_old_ref(&env, &ws));
+    let checks = all_checks(&mut pipe, false);
+    for (id, found) in [
+        ("instruction.files", "notes/CLAUDE.md"),
+        ("legacy.sealed_refs", "assets/sealed/"),
+    ] {
+        let (state, detail) = check(&checks, id);
+        assert_eq!(state, "info", "{id}: {detail}");
+        assert!(detail.contains(found), "{id}: {detail}");
+        assert!(detail.contains(CRANE), "{id}: {detail}");
+    }
+}
+
+/// A project whose whole folder is gone is no longer in `projects/`, and its files are missing
+/// all the same.
+#[test] // spec: CORE-038, QA-108
+#[allow(clippy::disallowed_methods)] // the test is the outside program
+fn the_files_of_a_project_folder_that_is_gone_are_missing() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("gone project");
+    env.register_workspace(&ws, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    pipe.fence(&ws);
+    std::fs::rename(
+        file(&ws, "projects/sketchbook"),
+        env.root().join("taken away"),
+    )
+    .unwrap();
+    pipe.fence(&ws);
+    let checks = all_checks(&mut pipe, false);
+    let (state, detail) = check(&checks, "workspace.missing");
+    assert_eq!(state, "problem", "{detail}");
+    assert!(
+        detail.contains(&format!("{CRANE}/v1.0.0/crane_b.png")),
+        "{detail}"
+    );
+}
+
+/// The summary counts what wasn't checked.
+#[test] // spec: CORE-040, QA-108
+fn the_doctors_summary_counts_the_skipped_checks() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("summary");
+    env.register_workspace(&ws, true);
+    let _core = core_with_probe(
+        &env,
+        FailPoints::parse("").unwrap(),
+        Arc::new(NoVolumeFacts),
+    );
+    let mut pipe = session(&env, &ws);
+    let done = pipe.tool("workspace.doctor", json!({"fix": false}), Some(&key()));
+    let skipped = done["structured"]["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no checks: {done}"))
+        .iter()
+        .filter(|c| c["state"] == "skipped")
+        .count();
+    assert!(skipped > 0, "{done}");
+    let said = done.to_string();
+    assert!(said.contains(&format!("{skipped} skipped")), "{said}");
+}
+
+/// Without the index, nobody knows which files need repair, are missing or are sealed.
+#[test] // spec: QA-108, CORE-038
+fn without_the_index_its_checks_are_skipped() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("no index");
+    let id = env.workspace_id(&ws);
+    env.register_workspace(&ws, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    assert_eq!(
+        check(&doctor(&mut pipe, false), "sealed.readonly").0,
+        "problem"
+    );
+    let local = env.env.workspace_local_dir_for(&ws, &id).unwrap();
+    let index = rusqlite::Connection::open(local.join("index.db")).unwrap();
+    index
+        .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE files; DROP TABLE assets;")
+        .unwrap();
+    let checks = doctor(&mut pipe, false);
+    for id in [
+        "workspace.needs_repair",
+        "workspace.missing",
+        "sealed.readonly",
+    ] {
+        let (state, detail) = check(&checks, id);
+        assert_eq!(state, "skipped", "{id}: {detail}");
+        assert!(detail.contains("projects/"), "{id}: {detail}");
+    }
+}
+
+/// An orphan that neither fix may move is listed apart, without advice that can't work.
+#[test] // spec: CORE-026, CORE-038
+fn doctor_lists_apart_the_orphans_no_fix_moves() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("sealed orphan");
+    env.register_workspace(&ws, true);
+    let run = format!("{CRANE}/candidates/r_20260101_0000");
+    write_file(&file(&ws, &format!("{run}/stray.png")), b"stray");
+    let sealed = format!("{CRANE}/v9.0.0");
+    write_file(
+        &file(&ws, &format!("{sealed}/manifest.snapshot.json")),
+        b"{}\n",
+    );
+    let old_data = lil_platform::names::LEGACY_WORKSPACE_DIR;
+    let old_staging = format!("{old_data}/staging/sh_00000000000000bb");
+    write_file(&file(&ws, &format!("{old_staging}/half.bin")), b"half");
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "workspace.orphans");
+    assert_eq!(state, "problem", "{detail}");
+    let line = |orphan: &str| {
+        let mut lines = detail.lines().filter(|l| l.contains(orphan));
+        lines
+            .next()
+            .unwrap_or_else(|| panic!("no {orphan}: {detail}"))
+    };
+    assert!(line(&run).contains("move them to the trash"), "{detail}");
+    assert!(
+        !line(&sealed).contains("move them to the trash"),
+        "{detail}"
+    );
+    assert!(line(&sealed).contains("LILITH moves nothing"), "{detail}");
+    assert_eq!(line(&old_staging), line(&sealed), "{detail}");
+}
+
 #[test] // spec: ARCH-079, CORE-038
 fn doctor_reports_a_missing_watcher() {
     let env = TestEnv::with_label("Ünïcödé space");
@@ -606,6 +836,45 @@ fn doctor_reports_a_missing_watcher() {
     assert!(
         detail.contains("outside edits are found only by `lil notify` and at open"),
         "{detail}"
+    );
+}
+
+/// A lost folder watch is one problem, which `watch.lost` names: its check's finding is listed
+/// under it. The next core that watches the folder closes both, with no claim.
+#[test] // spec: QA-113, QA-114, QA-115
+fn a_lost_watch_is_one_problem_and_closes_once_the_folder_is_watched() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = env.make_workspace("Ünïcödé unwatched");
+    env.register_workspace(&ws, true);
+    let place = format!("workspace:{}", env.workspace_id(&ws));
+    let found = |running: &CoreThread| {
+        let d = running
+            .core()
+            .diagnostics()
+            .expect("the core's diagnostics");
+        let mut pipe = session(&env, &ws);
+        pipe.tool_ok(
+            "diagnostics.check_run",
+            json!({"id": "workspace.watcher"}),
+            Some(&key()),
+        );
+        let listed = d.findings(None, None).findings;
+        let of = |code: &str| listed.iter().find(|f| f.code == code).unwrap().clone();
+        let (lost, checked) = (of("watch.lost"), of("check.workspace.watcher"));
+        assert_eq!(lost.place, place);
+        (lost, checked, d.needs_you())
+    };
+    let unwatched = core_with(&env, FailPoints::parse("watch.start=unsupported").unwrap());
+    let (lost, checked, needs_you) = found(&unwatched);
+    assert_eq!(checked.caused_by.as_deref(), Some(lost.id.as_str()));
+    assert_eq!((lost.state, needs_you), (State::New, 1));
+    drop(unwatched);
+
+    let watched = core(&env);
+    let (lost, checked, needs_you) = found(&watched);
+    assert_eq!(
+        (lost.state, checked.state, needs_you),
+        (State::VerifiedFixed, State::VerifiedFixed, 0)
     );
 }
 
@@ -777,7 +1046,7 @@ fn doctor_restores_read_only_on_matching_sealed_files() {
     assert!(!readonly(&file(&ws, &cloud)));
     // The edited file is the only problem left.
     let differ = detail
-        .split("; ")
+        .lines()
         .find(|p| p.contains("differ from the hash"))
         .unwrap_or_else(|| panic!("{detail}"));
     assert!(
@@ -1090,6 +1359,279 @@ fn doctor_reports_plain_binaries_with_the_migrate_command_and_runs_nothing() {
     assert_eq!(git_here(&env, &ws, &["ls-files", "-s"]), index);
     assert_eq!(sha256_file(&sealed), sealed_hash);
     assert!(!ws.join(".git").join("lfs").exists());
+}
+
+/// A probe that says the workspace's drive is FAT once `fat` is set, and that the one manifest
+/// named here is only in the cloud.
+#[derive(Debug, Default)]
+struct Faulty {
+    fat: AtomicBool,
+}
+
+const IN_THE_CLOUD: &str = "in_the_cloud.manifest.json";
+
+impl Probe for Faulty {
+    fn identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        CloudOnly {
+            suffix: IN_THE_CLOUD,
+        }
+        .identity(path)
+    }
+
+    fn volume_info(&self, path: &Path) -> io::Result<VolumeInfo> {
+        let mut info = SystemProbe.volume_info(path)?;
+        if self.fat.load(Ordering::SeqCst) {
+            info.fs_name = "FAT32".to_string();
+        }
+        Ok(info)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<std::fs::File> {
+        CloudOnly {
+            suffix: IN_THE_CLOUD,
+        }
+        .open_read(path)
+    }
+}
+
+/// How a row of [`every_workspace_check_fails_on_its_fault`] makes its fault.
+enum Fault {
+    /// In a workspace whose check passes first, with the core running.
+    Made(fn(&TestEnv, &Path, &Faulty)),
+    /// By a fail point of the core's start.
+    AtStart(&'static str),
+    /// By the folder the workspace is in, below the test's root.
+    InFolder(&'static str),
+}
+
+/// Writes `text` as the only file of a new asset's folder, at `rel` in it.
+fn new_asset(ws: &Path, asset: &str, rel: &str, text: &str) -> PathBuf {
+    let path = file(ws, &format!("projects/sketchbook/assets/{asset}/{rel}"));
+    write_file(&path, text.as_bytes());
+    path
+}
+
+/// A manifest whose one input is a ref from before the rename.
+fn with_old_ref(env: &TestEnv, ws: &Path) -> String {
+    format!(
+        "{{\"inputs\": [{{\"ref\": \"{}{}/kites/kite_blue@1.0.0\"}}]}}\n",
+        lil_schema::LEGACY_SCHEME,
+        env.workspace_id(ws)
+    )
+}
+
+/// Every workspace check meets its own fault: it passes in a workspace set up as `lil doctor`
+/// leaves it, and once that one thing is wrong it opens the finding of its code (QA-122: a code
+/// no fault makes is a page nobody can meet).
+#[test] // spec: QA-108, QA-122
+#[allow(clippy::too_many_lines)] // a table
+fn every_workspace_check_fails_on_its_fault() {
+    use Fault::{AtStart, InFolder, Made};
+    let table: [(&str, &str, Fault); 19] = [
+        (
+            "check.git.repository",
+            "problem",
+            Made(|_, ws, _| write_file(&ws.join(".git").join("config"), b"[core\n")),
+        ),
+        (
+            "check.git.core_longpaths",
+            "problem",
+            Made(|env, ws, _| {
+                git_here(env, ws, &["config", "--local", "core.longpaths", "false"]);
+            }),
+        ),
+        (
+            "check.git.lfs_setlockablereadonly",
+            "problem",
+            Made(|env, ws, _| {
+                let unset = ["config", "--local", "--unset", "lfs.setlockablereadonly"];
+                git_here(env, ws, &unset);
+            }),
+        ),
+        (
+            "check.git.core_autocrlf",
+            "problem",
+            Made(|env, ws, _| {
+                git_here(env, ws, &["config", "--local", "core.autocrlf", "true"]);
+            }),
+        ),
+        (
+            "check.gitattributes.entries",
+            "problem",
+            Made(|_, ws, _| write_file(&ws.join(".gitattributes"), b"")),
+        ),
+        (
+            "check.lfs.baseline",
+            "problem",
+            Made(|_, ws, _| write_file(&ws.join(".gitattributes"), b"projects/** -text\n")),
+        ),
+        (
+            "check.git.pre_commit",
+            "problem",
+            Made(|_, ws, _| outside_remove(&ws.join(".git").join("hooks").join("pre-commit"))),
+        ),
+        (
+            "check.git.plain_binaries",
+            "info",
+            Made(|env, ws, _| {
+                // No LFS filter is set up here, so the image goes in as it is.
+                git_here(env, ws, &["add", "--force", &format!("{CRANE}/v1.0.0")]);
+            }),
+        ),
+        (
+            "check.sealed.readonly",
+            "problem",
+            Made(|_, ws, _| {
+                let sealed = file(ws, &format!("{CRANE}/v1.0.0/crane_b.png"));
+                assert!(readonly(&sealed));
+                lil_core::store::fsops::set_readonly(&sealed, false).unwrap();
+            }),
+        ),
+        (
+            "check.workspace.volume",
+            "problem",
+            Made(|_, _, probe| probe.fat.store(true, Ordering::SeqCst)),
+        ),
+        (
+            "check.workspace.watcher",
+            "problem",
+            AtStart("watch.start=unsupported"),
+        ),
+        (
+            "check.workspace.needs_repair",
+            "problem",
+            Made(|_, ws, _| {
+                let manifest = format!("{CRANE}/chr_paper_crane.manifest.json");
+                write_file(&file(ws, &manifest), b"{ not json");
+            }),
+        ),
+        (
+            "check.workspace.missing",
+            "problem",
+            Made(|_, ws, _| {
+                let sealed = file(ws, &format!("{CRANE}/v1.0.0/crane_b.png"));
+                lil_core::store::fsops::set_readonly(&sealed, false).unwrap();
+                outside_remove(&sealed);
+            }),
+        ),
+        (
+            "check.legacy.names",
+            "problem",
+            Made(|env, ws, _| {
+                new_asset(ws, "old", "old.manifest.json", &with_old_ref(env, ws));
+            }),
+        ),
+        (
+            "check.legacy.unreadable",
+            "info",
+            Made(|_, ws, _| {
+                new_asset(ws, "in_the_cloud", IN_THE_CLOUD, "{}\n");
+            }),
+        ),
+        (
+            "check.legacy.stray_file",
+            "info",
+            Made(|_, ws, _| {
+                let old = lil_platform::names::LEGACY_WORKSPACE_FILE;
+                write_file(&ws.join(old), b"name: old\n");
+            }),
+        ),
+        (
+            "check.legacy.sealed_refs",
+            "info",
+            Made(|env, ws, _| {
+                let rel = "v1.0.0/manifest.snapshot.json";
+                let sealed = new_asset(ws, "sealed", rel, &with_old_ref(env, ws));
+                lil_core::store::fsops::set_readonly(&sealed, true).unwrap();
+            }),
+        ),
+        (
+            "check.claude.rules",
+            "problem",
+            Made(|_, ws, _| write_file(&ws.join(".claude").join("settings.json"), b"[]\n")),
+        ),
+        (
+            "check.instruction.workspace_folder",
+            "problem",
+            InFolder(".claude/rules"),
+        ),
+    ];
+    for (code, state, fault) in table {
+        let id = code.strip_prefix("check.").unwrap();
+        let env = TestEnv::new();
+        let ws = match &fault {
+            InFolder(rel) => {
+                let ws = file(env.root(), rel);
+                write_file(&ws.join("lilith.yaml"), b"name: rules\n");
+                ws
+            }
+            _ => env.copy_fixture_workspace("faults"),
+        };
+        env.register_workspace(&ws, true);
+        write_file(&env.git_profile().join(".gitconfig"), b"");
+        git_here(&env, &ws, &["init", "--quiet", "--initial-branch=main"]);
+        let probe = Arc::new(Faulty::default());
+        let fail_points = match &fault {
+            AtStart(spec) => spec,
+            _ => "",
+        };
+        let _core = core_with_probe(&env, FailPoints::parse(fail_points).unwrap(), probe.clone());
+        let mut pipe = session(&env, &ws);
+        let mut run = || {
+            pipe.fence(&ws);
+            pipe.tool_ok("diagnostics.check_run", json!({"id": id}), Some(&key()))
+        };
+        if let Made(make) = &fault {
+            let mut person = session(&env, &ws);
+            doctor_offers(&mut person, &["lfs_baseline", "pre_commit", "claude_rules"]);
+            let healthy = run();
+            assert_eq!(healthy["check"]["state"], "ok", "{code}: {healthy}");
+            make(&env, &ws, &probe);
+        }
+        let failed = run();
+        assert_eq!(failed["check"]["state"], state, "{code}: {failed}");
+        assert_eq!(failed["finding"]["code"], code, "{failed}");
+        assert_eq!(failed["finding"]["state"], "new", "{code}: {failed}");
+    }
+}
+
+/// What clears a finding from the person's list, or marks it as seen, is recorded as theirs, so
+/// neither an agent nor a `--non-interactive` run can do it.
+#[test] // spec: QA-113, QA-114
+fn an_agent_cannot_clear_a_finding() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("agent");
+    env.register_workspace(&ws, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let ran = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "gitignore.entries"}),
+        Some(&key()),
+    );
+    let id = &ran["finding"]["id"];
+    let agent = session_as(&env, &ws, "mcp");
+    let mut script = RawPipe::connect(&env);
+    let hello = script.hello(json!({
+        "workspace": env.workspace_id(&ws), "caller_kind": "cli", "non_interactive": true,
+    }));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    for mut caller in [agent, script] {
+        for (tool, args) in [
+            ("diagnostics.mark_fixed", json!({"id": id})),
+            ("diagnostics.dismiss", json!({"id": id})),
+            (
+                "diagnostics.snooze",
+                json!({"id": id, "until": "2999-01-01T00:00:00Z"}),
+            ),
+            ("diagnostics.seen", json!({"ids": [id]})),
+        ] {
+            let refused = caller.tool(tool, args, Some(&key()));
+            assert_eq!(refused["error"]["code"], "caller.not_allowed", "{refused}");
+            let detail = caller.tool_ok("diagnostics.finding", json!({"id": id}), None);
+            assert_eq!(detail["finding"]["state"], "new", "{tool}: {detail}");
+        }
+    }
 }
 
 #[test] // spec: ARCH-086 (P4b-R31)

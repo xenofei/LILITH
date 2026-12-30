@@ -1,6 +1,8 @@
 //! `lil doctor` (CORE-004, CORE-040, ARCH-085, QA-060; owner decision 5): one line per check on
 //! stdout, `ok: …`, `fixed: …` or `problem: … — <what to do>`; questions and explanations go to
-//! stderr. Exit code 0 when no problem remains, 1 when one does, 2 when it couldn't run.
+//! stderr. Exit code 0 when no problem remains, 1 when one does, 2 when it couldn't run. A check
+//! may take minutes on a slow PC: the doctor says that it checks, again every 15 s, and waits as
+//! long as the core answers `core/ping` ([`STILL_CHECKING`]).
 //!
 //! In order:
 //! 1. The suite `state.db` ([`inspect_suite_state`]). A damaged or newer one is explained and
@@ -12,7 +14,8 @@
 //!    core can't start, so step 3 is skipped (`problem: workspace checks skipped — the core
 //!    can't start`).
 //! 2. `suite.toml` ([`inspect_suite_toml`]), never through the `cli` workspace chain, so a stale
-//!    default is reported, not refused. Without a default workspace step 3 is skipped.
+//!    default is reported, not refused. Without a default workspace step 3 is skipped, and so
+//!    it is when its folder can't be found or can't be listed, which is a `problem:`.
 //!
 //!    Step 2b: the default workspace's `state.db` in its local folder ([`workspace_state_db`];
 //!    plan-2b Minor 7), checked and set aside exactly as in step 1. While a problem remains the
@@ -36,6 +39,9 @@
 //!    on a stale lock `unlock` and `snapshots` once more): when `suite.toml` lists a backup drive
 //!    ([`lists_backup_drives`], which touches no drive), [`backup_checks_line`] goes to stderr
 //!    before every call, an offer's included, so a wait there is explained.
+//!    Beside `workspace.doctor`'s checks, the diagnostics check `git_floor` (OPS-006: Git 2.38
+//!    and Git LFS 3.8 or later) runs over the same connection as `--check git_floor` runs it,
+//!    printing `<state>: <detail>`; it only reports.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at
 //!    1.3.1 in the default profile (the folder `CLAUDE_CONFIG_DIR` names, else Claude Code's
@@ -61,6 +67,11 @@
 //!    started for it, and one step 3 started isn't read yet): a `warning:` for each
 //!    `engines.environment` change, dated and with the rollback hint; the asset catalogue
 //!    line; and the `models.report` counts as `info:`.
+//!
+//! The diagnostics checks (QA-108; Appendix M "Diagnostics checks"): `lil doctor --list` prints
+//! each check's id, code, when it runs by itself, severity and fixes (`diagnostics.checks`), and
+//! `lil doctor --check <id>` runs that one alone (`diagnostics.check_run`), which changes nothing, printing
+//! `<state>: <detail>`; an unknown id can't run (exit 2).
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -94,6 +105,9 @@ use super::{EXIT_ERROR_RESULT, EXIT_OK, Exit, GlobalArgs, cannot_run, config, pr
 
 /// The check whose fix only the person may confirm.
 const AUTOCRLF_CHECK: &str = "git.core_autocrlf";
+/// The diagnostics check of the Git and Git LFS versions (OPS-006), run beside
+/// `workspace.doctor`'s checks.
+const GIT_FLOOR_CHECK: &str = "git_floor";
 /// The check whose rename runs only as an offer, after the person's `y` (owner question 1).
 const LEGACY_CHECK: &str = "legacy.names";
 /// The checks the legacy-name offer reports on.
@@ -110,7 +124,7 @@ impl Report {
         if state == "problem" {
             self.problems += 1;
         }
-        let _ = print_line(&format!("{state}: {detail}"));
+        let _ = print_line(&format!("{state}: {}", one_line(detail)));
     }
 
     fn ok(&mut self, detail: &str) {
@@ -129,6 +143,19 @@ impl Report {
     fn warning(&mut self, detail: &str) {
         self.line("warning", detail);
     }
+}
+
+/// `detail` on one line: `lil doctor` prints one line per check (Appendix D), while a check's
+/// detail puts each of its paths or reasons on its own line (Appendix M "App reports").
+fn one_line(detail: &str) -> String {
+    let mut out = String::new();
+    for part in detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            out.push_str(if out.ends_with([':', '.']) { " " } else { "; " });
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// `lil doctor`.
@@ -164,16 +191,28 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
         }
         SuiteTomlState::DefaultMissing(path) => {
             report.problem(&format!(
-                "the default workspace {} no longer exists — run lil workspace use \"<path>\" \
-                 with the workspace to use",
+                "the default workspace {} can't be found — if it is on a drive that isn't \
+                 connected, connect the drive; else choose the workspace to use with lil \
+                 workspace use \"<path>\"",
                 path.display()
             ));
             None
         }
-        SuiteTomlState::Ok { default, id } => {
-            report.ok(&format!("default workspace: {}", default.display()));
-            Some((default, id))
-        }
+        // The workspace checks can look at nothing then, and each is `skipped`.
+        SuiteTomlState::Ok { default, id } => match std::fs::read_dir(&default) {
+            Ok(_) => {
+                report.ok(&format!("default workspace: {}", default.display()));
+                Some((default, id))
+            }
+            Err(e) => {
+                report.problem(&format!(
+                    "the default workspace {} can't be read: {e} — check that your Windows \
+                     account may open the folder, then run lil doctor again",
+                    default.display()
+                ));
+                None
+            }
+        },
     };
     if let Some(skipped) = blocked {
         report.problem(&skipped);
@@ -351,11 +390,12 @@ fn state_db(
 /// Waits until the running core's open of the workspace `id` (at `default`) is over, or isn't
 /// happening: one light read in it (`projects.list`), never starting a core. A call in the
 /// workspace joins its open when one runs, and an open that fails answers an error; either
-/// answer, or the core going away, ends the wait. The connect and the read together have the
-/// client's start limit (`start_timeout`).
+/// answer, or the core going away, ends the wait. A first open can take long, so the read is
+/// waited for as [`STILL_CHECKING`] says, in words of its own.
 ///
 /// # Errors
-/// The client's words for a core that doesn't answer in time ([`ClientError::Timeout`]).
+/// The client's words for a core that doesn't answer in time ([`ClientError::Timeout`]): not
+/// its connect within the client's start limit, or not its pings while the read waits.
 fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(), Exit> {
     let mut cfg = config(global, StartPolicy::NoStart)?;
     cfg.start = StartPolicy::NoStart;
@@ -364,24 +404,16 @@ fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(),
         path: default.to_path_buf(),
         source: WorkspaceSource::Default,
     });
-    let limit = cfg.start_timeout;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let timed_out = match BlockingClient::connect(&cfg) {
-            Ok(client) => matches!(
-                client.call_tool("projects.list", Map::new(), None),
-                Err(ClientError::Timeout)
-            ),
-            Err(e) => matches!(e, ClientError::Timeout),
-        };
-        let _ = tx.send(timed_out);
-    });
-    match rx.recv_timeout(limit) {
-        Ok(true) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(cannot_run(ClientError::Timeout))
-        }
+    say("Waiting for LILITH to open the workspace\u{2026}");
+    let still = &mut || say("Still waiting for LILITH to open the workspace\u{2026}");
+    let answer = match BlockingClient::connect(&cfg) {
+        Ok(client) => client.call_tool_while_answering("projects.list", Map::new(), still),
+        Err(e) => Err(e),
+    };
+    match answer {
+        Err(e @ ClientError::Timeout) => Err(cannot_run(e)),
         // Answered (an error answer included), or the core went away: the open is over.
-        Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -678,23 +710,30 @@ fn backup_checks_line() -> String {
     format!("Checking the backup drives\u{2026} (up to {minutes} minutes each)")
 }
 
-/// `workspace.doctor` with `args`. Every call runs the backup checks, so
-/// [`backup_checks_line`] goes before each one when a backup drive is listed (`backup_drives`).
+/// `workspace.doctor` with `args`, waited for as [`STILL_CHECKING`] says. Every call runs the
+/// backup checks, so [`backup_checks_line`] goes before each one when a backup drive is listed
+/// (`backup_drives`).
 fn call_doctor(
     client: &BlockingClient,
     args: Map<String, Value>,
     backup_drives: bool,
 ) -> Result<Outcome<ToolOutput>, Exit> {
+    say("Checking the workspace\u{2026}");
     if backup_drives {
         say(&backup_checks_line());
     }
     client
-        .call_tool("workspace.doctor", args, None)
+        .call_tool_while_answering("workspace.doctor", args, &mut || say(STILL_CHECKING))
         .map_err(cannot_run)
 }
 
-/// Step 3: `workspace.doctor {fix: true}` in the default workspace, then the `core.autocrlf`,
-/// legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
+/// Said every 15 s ([`lil_client::waiting::STILL_EVERY`]) while a check runs, which on a slow PC
+/// can take long: it is waited for as long as the core answers `core/ping`, and only a core that
+/// stops answering ends the doctor (exit 2).
+const STILL_CHECKING: &str = "Still checking\u{2026}";
+
+/// Step 3: `workspace.doctor {fix: true}` in the default workspace and the `git_floor` check,
+/// then the `core.autocrlf`, legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
 /// Claude Code isn't here (`claude_here`).
 fn workspace_checks(
     global: &GlobalArgs,
@@ -756,6 +795,7 @@ fn workspace_checks(
         }
         report.line(state, detail);
     }
+    run_check(&client, GIT_FLOOR_CHECK, report)?;
     if autocrlf_problem && interactive {
         say(
             "Git converts line endings of text files outside projects/ because core.autocrlf \
@@ -995,7 +1035,8 @@ fn comfy_pass_env(env: &Env, report: &mut Report) {
     }
     for (entry, why) in comfy_pass_env_warnings(env) {
         report.warning(&format!(
-            "[engines.comfyui] pass_env entry {entry:?} is let through, but {why} — keep it only              if a node needs it"
+            "[engines.comfyui] pass_env entry {entry:?} is let through, but {why} — keep it only \
+             if a node needs it"
         ));
     }
 }
@@ -1886,6 +1927,92 @@ fn comfyui_engine(
     Ok(())
 }
 
+/// A client of the core for the diagnostics checks, starting it if needed (unless
+/// `--no-start`).
+fn checks_client(global: &GlobalArgs) -> Result<BlockingClient, Exit> {
+    let cfg = config(global, StartPolicy::StartIfNeeded)?;
+    match BlockingClient::connect(&cfg) {
+        Ok(client) => Ok(client),
+        Err(ClientError::NotRunning) => Err(cannot_run(
+            "no core runs, and --no-start forbids starting one",
+        )),
+        Err(e) => Err(cannot_run(e)),
+    }
+}
+
+/// The structured result of `tool` called with `args`, waited for as [`STILL_CHECKING`] says; an
+/// error result can't run the command.
+fn checks_call(
+    client: &BlockingClient,
+    tool: &str,
+    args: Map<String, Value>,
+) -> Result<Value, Exit> {
+    let answer = client.call_tool_while_answering(tool, args, &mut || say(STILL_CHECKING));
+    match answer.map_err(cannot_run)? {
+        Outcome::Ok(output) => Ok(output.structured),
+        Outcome::Error { error } => Err(cannot_run(error.message)),
+        Outcome::PendingConfirmation(_) => Err(cannot_run(format!(
+            "{tool} is waiting for a confirmation in the LILITH app."
+        ))),
+    }
+}
+
+/// `lil doctor --list` (QA-108): every diagnostics check, one line each: its id, its code, when
+/// it runs by itself, its severity and its fixes' ids, comma-separated (`-` for none).
+pub(super) fn list(global: &GlobalArgs) -> Result<i32, Exit> {
+    let client = checks_client(global)?;
+    let listed = checks_call(&client, "diagnostics.checks", Map::new())?;
+    for check in listed["checks"].as_array().into_iter().flatten() {
+        let field = |name: &str| check[name].as_str().unwrap_or_default().to_string();
+        let fixes: Vec<&str> = check["fixes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let _ = print_line(&format!(
+            "{} {} {} {} {}",
+            field("id"),
+            field("code"),
+            field("runs"),
+            field("severity"),
+            if fixes.is_empty() {
+                "-".to_string()
+            } else {
+                fixes.join(",")
+            }
+        ));
+    }
+    Ok(EXIT_OK)
+}
+
+/// `lil doctor --check <id>` (QA-108): runs that diagnostics check alone, which changes
+/// nothing, and prints `<state>: <detail>`; a `problem` exits 1, as `lil doctor` does.
+pub(super) fn check(global: &GlobalArgs, id: &str) -> Result<i32, Exit> {
+    let client = checks_client(global)?;
+    say("Checking\u{2026}");
+    let mut report = Report::default();
+    run_check(&client, id, &mut report)?;
+    Ok(if report.problems > 0 {
+        EXIT_ERROR_RESULT
+    } else {
+        EXIT_OK
+    })
+}
+
+/// Runs diagnostics check `id` through `client` (`diagnostics.check_run`), which changes
+/// nothing, and reports `<state>: <detail>`.
+fn run_check(client: &BlockingClient, id: &str, report: &mut Report) -> Result<(), Exit> {
+    let mut args = Map::new();
+    args.insert("id".into(), Value::String(id.to_string()));
+    let ran = checks_call(client, "diagnostics.check_run", args)?;
+    report.line(
+        ran["check"]["state"].as_str().unwrap_or("problem"),
+        ran["check"]["detail"].as_str().unwrap_or_default(),
+    );
+    Ok(())
+}
+
 /// Whether `suite.toml` has an `[engines.comfyui]` table; `None` when it can't be read or
 /// parsed (step 2 reports that).
 fn comfyui_configured(env: &Env) -> Option<bool> {
@@ -2048,6 +2175,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A check's detail of several lines is still one line of `lil doctor`'s output.
+    #[test] // spec: ARCH-086
+    fn a_detail_of_several_lines_prints_on_one() {
+        for (detail, printed) in [
+            ("no orphans", "no orphans"),
+            (
+                "legacy names renamed:\na folder: .old\na ref: a.yaml",
+                "legacy names renamed: a folder: .old; a ref: a.yaml",
+            ),
+            (
+                "it never runs it.\r\nthe files: a.png",
+                "it never runs it. the files: a.png",
+            ),
+        ] {
+            assert_eq!(one_line(detail), printed);
+        }
+    }
 
     #[test] // spec: CORE-130
     fn each_kind_of_change_is_one_warning_with_the_hint() {

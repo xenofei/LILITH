@@ -13,6 +13,7 @@ pub mod doctor_tools;
 pub mod integrity_tools;
 pub mod job_tools;
 pub mod note_tools;
+pub mod orphan_tools;
 pub mod paging;
 pub mod pick_log;
 pub mod project_tools;
@@ -39,9 +40,16 @@ pub use asset_tools::register_asset_tools;
 pub use collection_tools::register_collection_tools;
 pub use desktop_tools::register_desktop_tools;
 pub use dispatcher::{CallObserver, Dispatcher, ErrorSink, KeyRelease, Redispatch};
-pub use doctor_tools::{DoctorArgs, DoctorCheck, register_doctor_tools};
+pub use doctor_tools::{
+    DoctorArgs, DoctorCheck, DoctorChecks, DoctorOffer, DoctorResults, DoctorResultsSlot,
+    SharedReads, claude_rules_will, offers_allowed, register_doctor_tools,
+};
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;
+pub use orphan_tools::{
+    ORPHAN_TRASH_REASON, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, put_backs_of,
+    recovery_undo, register_orphan_tools,
+};
 pub use paging::{offset_of, offset_page};
 pub use project_tools::{DIAGNOSTICS_MODULE, register_project_tools};
 pub use record_stage::WorkspaceRecord;
@@ -78,6 +86,7 @@ pub use workspace_tools::{WORKSPACE_MODULE, register_workspace_tools};
 use lil_platform::Env;
 use lil_platform::fs::Probe;
 
+use crate::events::{CORE_PROCESS, PlaceComponent};
 use crate::state::StateRegistry;
 use crate::store::Personal;
 use crate::workspace::WorkspaceHub;
@@ -108,14 +117,27 @@ pub fn core_registry(
         probe.clone(),
         git_env.clone(),
     );
-    register_doctor_tools(&mut reg, probe.clone(), git_env);
-    let personal = Arc::new(Personal::new(
-        env.data_dir().join("resources"),
-        hub.clock().clone(),
-        hub.ids().clone(),
+    register_doctor_tools(
+        &mut reg,
         probe.clone(),
-    ));
+        git_env,
+        services.doctor_results.clone(),
+    );
+    let personal = Arc::new(
+        Personal::new(
+            env.data_dir().join("resources"),
+            hub.clock().clone(),
+            hub.ids().clone(),
+            probe.clone(),
+        )
+        .with_diagnostics(
+            hub.events()
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        ),
+    );
     register_trash_tools(&mut reg, &personal, services);
+    register_orphan_tools(&mut reg, services);
     register_asset_read_tools(&mut reg);
     register_asset_tools(&mut reg, services);
     register_note_tools(&mut reg, services);

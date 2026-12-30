@@ -23,6 +23,10 @@
 //! With a `fake-silent` file in the working folder it writes `<cwd>ake-comfyui.json` and then
 //! waits forever without listening, as a ComfyUI that hangs while it starts.
 //!
+//! With a `fake-exit` file in the working folder, once it has answered [`EXIT_AFTER`] requests
+//! it prints [`EXIT_LINES`] on stderr (a traceback naming a file under a fake profile, as
+//! ComfyUI's would) and exits with [`EXIT_CODE`], as a ComfyUI that dies while it runs.
+//!
 //! Once listening, the listening process prints `To see the GUI go to: http://<ip>:<port>` on
 //! stdout, as ComfyUI does, and keeps the requests it received in
 //! `<cwd>\fake-comfyui-requests.json`: a JSON array of `{method, path, body}`, rewritten whole
@@ -37,6 +41,17 @@ use serde_json::{Map, Value, json};
 
 /// Set in the child's environment by the launcher.
 const ROLE_VAR: &str = "FAKE_COMFYUI_ROLE";
+
+/// In `fake-exit` mode: the requests answered before it exits.
+const EXIT_AFTER: usize = 3;
+/// In `fake-exit` mode: its exit code.
+const EXIT_CODE: i32 = 3;
+/// In `fake-exit` mode: the lines it prints on stderr before it exits.
+const EXIT_LINES: &[&str] = &[
+    "Traceback (most recent call last):",
+    r#"  File "C:\Users\Fake\ComfyUI\execution.py", line 12, in execute"#,
+    "RuntimeError: the fake ComfyUI stops here",
+];
 
 fn fail(message: &str) -> ! {
     eprintln!("lil-fake-comfyui: {message}");
@@ -159,11 +174,13 @@ fn main() {
         &cwd.join(file),
         &[("listen", json!(ip.to_string())), ("port", json!(port))],
     );
-    keep_requests(&fake, &cwd.join("fake-comfyui-requests.json"));
+    let exits = cwd.join("fake-exit").exists();
+    keep_requests(&fake, &cwd.join("fake-comfyui-requests.json"), exits);
 }
 
-/// Rewrites `file` with every request `fake` received whenever one arrives; never returns.
-fn keep_requests(fake: &lil_testkit::FakeComfy, file: &Path) -> ! {
+/// Rewrites `file` with every request `fake` received whenever one arrives; never returns, but
+/// with `exits` (`fake-exit` mode) it exits once it has answered [`EXIT_AFTER`].
+fn keep_requests(fake: &lil_testkit::FakeComfy, file: &Path, exits: bool) -> ! {
     let tmp = file.with_extension("json.tmp");
     let mut written = 0;
     loop {
@@ -179,6 +196,16 @@ fn keep_requests(fake: &lil_testkit::FakeComfy, file: &Path) -> ! {
                 fail(&format!("cannot write {}: {e}", file.display()));
             }
             written = requests.len();
+        }
+        if exits && written >= EXIT_AFTER {
+            let mut err = std::io::stderr().lock();
+            for line in EXIT_LINES {
+                let _ = writeln!(err, "{line}");
+            }
+            let _ = err.flush();
+            drop(err);
+            // At once: the core reads the pipe to its end before it takes the exit's lines.
+            std::process::exit(EXIT_CODE);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

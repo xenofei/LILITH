@@ -4,8 +4,8 @@
 //! server's session id, as the call's idempotency key (a fresh token otherwise), so two Claude
 //! Code sessions that pick the same token never meet (CORE-016); a `pending_confirmation`
 //! gives the token back without the prefix. Results are lowered as Appendix F says, and an
-//! `open_in` or `ui.show` that started a stopped app says so in one more text block
-//! ([`crate::launch`]). On an incompatible or unreachable core only `lil_status` is listed
+//! `open_in` or `ui.show` that started a stopped app, or refused to start it, says so in one
+//! more text block ([`crate::launch`]). On an incompatible or unreachable core only `lil_status` is listed
 //! (ARCH-014).
 
 use std::collections::BTreeMap;

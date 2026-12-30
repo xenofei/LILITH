@@ -368,7 +368,7 @@ impl Rig {
             ..
         } = self;
         drop((jobs, scheduler));
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.expect("telemetry.db closes");
         drop(telemetry);
         hub.close_all().await;
         tokio::task::spawn_blocking(move || states.close())

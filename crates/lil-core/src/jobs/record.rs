@@ -167,6 +167,16 @@ fn time_of(secs: i64) -> String {
 }
 
 impl JobRow {
+    /// When a `queue_paused` row became so (Unix seconds): its last status step, which a later
+    /// write that changes no state (a `job.move`) leaves as it is.
+    pub fn paused_utc(&self) -> Option<i64> {
+        if self.substatus != Some(Substatus::QueuePaused) {
+            return None;
+        }
+        let step = self.status_seq.last()?;
+        Some(crate::telemetry::parse_ts(&step.at).map_or(self.updated_utc, |ms| ms / 1000))
+    }
+
     /// The row's summary, with what a job this core runs shows on top of it, as any caller
     /// gets it: without [`OWNER_ONLY`]'s keys.
     pub fn summary(&self, live: Option<&LiveView>) -> JobSummary {
@@ -362,7 +372,7 @@ fn json_col<T: serde::de::DeserializeOwned>(r: &Row<'_>, i: usize) -> rusqlite::
     let text: Option<String> = r.get(i)?;
     Ok(text.and_then(|t| {
         serde_json::from_str(&t)
-            .map_err(|e| tracing::error!(column = i, error = %e, "a jobs column doesn't parse"))
+            .map_err(|e| tracing::info!(column = i, error = %e, "a jobs column doesn't parse"))
             .ok()
     }))
 }

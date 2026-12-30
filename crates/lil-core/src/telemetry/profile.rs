@@ -12,11 +12,13 @@
 use std::sync::Arc;
 
 use lil_platform::names::WORKSPACE_FILE;
-use lil_protocol::ErrorBody;
+use lil_protocol::{ErrorBody, codes};
 use lil_schema::workspace_yaml::{HardwareYaml, read_hardware};
 use lil_schema::{YamlEdit, YamlValue};
+use serde_json::json;
 
 use super::{Snapshot, Telemetry, parse_ts};
+use crate::events::Op;
 use crate::store::{StoreError, Writer, WsPath};
 use crate::workspace::{Access, OpenWorkspace};
 
@@ -159,7 +161,7 @@ pub fn spawn_check(telemetry: Arc<Telemetry>, open: &Arc<OpenWorkspace>) {
             settled = settled => settled,
         };
         if verdict == Verdict::Skip {
-            tracing::warn!(
+            tracing::info!(
                 "the GPU has not answered; the workspace's hardware profile is left as it is"
             );
             return;
@@ -168,10 +170,23 @@ pub fn spawn_check(telemetry: Arc<Telemetry>, open: &Arc<OpenWorkspace>) {
             return;
         };
         match profile_check(&open, &snap).await {
-            Ok(true) => tracing::info!("the workspace's hardware profile was updated"),
-            Ok(false) => {}
+            Ok(updated) => {
+                if updated {
+                    tracing::info!("the workspace's hardware profile was updated");
+                }
+                open.store.diagnostics().passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("telemetry.profile_check"),
+                );
+            }
             Err(e) => {
                 tracing::warn!(code = %e.code, error = %e.message, "the hardware profile could not be checked");
+                let diagnostics = open.store.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED, Op::of("telemetry.profile_check"),
+                    &format!("The workspace file's hardware profile could not be checked; the next start checks it again: {}", e.message),
+                    json!({"code": e.code}),
+                );
             }
         }
     });

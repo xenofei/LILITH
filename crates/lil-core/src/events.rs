@@ -24,6 +24,16 @@
 //!   or else one `resync_required`. No cursor means live events only. A topic the client
 //!   already subscribes to ignores its cursor, and a replay that overflows the queue stops
 //!   (the resyncs cover it).
+//! - **Every topic** (`*`, [`ALL_TOPICS`]; QA-106, since `lil_protocol::ALL_TOPICS_SINCE`). A
+//!   client subscribed to `*` gets every event published from then on, on whatever topic, except
+//!   APP-134's leave-outs (`events_registry::left_out_of_event_log`), so what the diagnostics store
+//!   keeps: the event log follows it. It is answered at seq 0, takes no cursor (one given is
+//!   ignored: no replay, snapshot or resync), and nothing is published on it. A client that also
+//!   follows an event's own topic gets the event once, in that topic's order, as without `*`. A
+//!   full queue gives it `resync_required` on `*` (seq 0) beside its other topics'. An unsubscribe
+//!   drops the queued events no topic still followed covers: `*` covers the published events it
+//!   got. Publishing asks one more set lookup per client, and only while the event isn't a
+//!   leave-out.
 //! - **Snapshots** are computed outside every lock ([`EventBus::subscribe`]):
 //!   1. under the bus lock, the topics are recorded, the replays the history covers are
 //!      queued, and each topic that needs a snapshot is marked *pending* for the client with
@@ -69,6 +79,43 @@
 //!   asset is announced on `workspace` like any other change (`change: "created"`). Its
 //!   publishers are the Record stage (`pipeline::apply_record`, for a copy-mode `asset.import`
 //!   and so `inbox.keep`) and a link-mode `asset.import` (`tools::asset_tools`).
+//! - **The event registry** (QA-107, PDF-R4). Every event is looked up in
+//!   `lil_protocol::events_registry` by its topic and its data's string `kind` (none is
+//!   `NO_KIND`) before it is recorded. One the registry doesn't declare (or has retired) is
+//!   counted ([`EventBus::unknown_count`], QA-117); then a test or dev build panics
+//!   (`debug_assert!`), while a stable build (`LIL_BUILD_CHANNEL=stable`) delivers it.
+//! - **Version and span** (QA-107, PDF-R5). Each event a publish records carries `v`, the
+//!   registry's version ([`events_registry::REGISTRY_VERSION`]), and, when it is published in a
+//!   span ([`span`]), that span's fields as they are at the publish; an `asset_changed`
+//!   announcement carries its event's. A snapshot and a `resync_required` carry neither.
+//! - **Dropped events** (QA-117). The bus counts the events it drops, by reason
+//!   ([`EventBus::dropped`]): [`DROP_CLIENT_QUEUE_FULL`], the events a full client queue lost
+//!   when it overflowed (the events it held and the one that didn't fit; the snapshots and
+//!   `resync_required` lines it held are not counted, nor the rest of a replay the overflow
+//!   stopped: the `resync_required` it queues covers those), and
+//!   [`DROP_PAYLOAD_TOO_LARGE`], each event whose line passed the 4 MiB cap and was replaced
+//!   by `resync_required` (once, when it was published or its snapshot taken), and
+//!   [`DROP_STORE_QUEUE_FULL`], each event the sink (below) didn't take: its queue was full, or
+//!   its store closed. `diagnostics.health` reports them, and the test kit fails a core test
+//!   that dropped one.
+//! - **The sink** (QA-106, PDF-R6). One [`EventSink`] may be set ([`EventBus::set_sink`]): each
+//!   event a publish records (an `asset_changed` announcement too) is handed to it with its seq,
+//!   its data's string `kind` and its line, under the bus lock, so in the order of the publishes
+//!   (per topic, in seq order). A sink never waits: the
+//!   diagnostics store's only queues the event for its writer, so `publish` never waits on the
+//!   disk, and an event it doesn't take is counted as dropped. Snapshots and the
+//!   `resync_required` of a full queue are not handed to it; an event too large to send is, as
+//!   the `resync_required` line that replaced it.
+//! - **Seqs** ([`EventBus::seqs`]): every topic's seq at one moment, as a subscribe would read
+//!   it, so a reader of the diagnostics store can tell the events published before that moment
+//!   from those after it (`diagnostics.events`).
+//! - **The reporting route** (QA-106, QA-113; [`report`]). Every module reports a coded
+//!   problem to Diagnostics through the bus's [`DiagnosticsSink`]
+//!   ([`EventBus::diagnostics_sink`]), which the server routes to Diagnostics once it is
+//!   built ([`EventBus::set_reporter`]), so no module but the server names `diagnostics`.
+//! - **Apps' heartbeats** (QA-117; [`heartbeats`]). The last `{heartbeat}` report of each
+//!   app's detector ([`EventBus::app_heartbeats`]), which the router records and Diagnostics
+//!   reads.
 //!
 //! **Locks.** One `std` mutex guards the topics and the clients; each client's queue has its
 //! own, taken after the bus lock when both are needed. Nothing is awaited while either is
@@ -82,15 +129,30 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use lil_platform::Clock;
+use lil_platform::{BUILD_CHANNEL, Clock};
+use lil_protocol::events_registry;
 use lil_protocol::{
-    CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, HISTORY_MAX_EVENTS, HISTORY_SECS,
-    TopicState, encode_notification, fits_line, method,
+    ALL_TOPICS, CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, HISTORY_MAX_EVENTS,
+    HISTORY_SECS, SpanFields, TopicState, encode_notification, fits_line, method,
 };
 use lil_schema::SCHEME;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
+
+pub mod heartbeats;
+pub mod panics;
+pub mod report;
+pub mod span;
+pub mod watched;
+
+pub use heartbeats::{AppHeartbeat, AppHeartbeats};
+pub use watched::spawn_watched;
+
+pub use report::{
+    CORE_PROCESS, DiagnosticsSink, FailureLatch, Op, PlaceComponent, PlacedSink, Reporter,
+};
+pub(crate) use report::{app_op, app_op_subject};
 
 /// The history a `preview:` topic keeps (Appendix G "Events").
 pub const PREVIEW_HISTORY: usize = 1;
@@ -102,6 +164,35 @@ pub const TOMBSTONES: usize = 4096;
 /// A client of the bus: the connection's `ConnCtx::conn_id`.
 pub type ClientId = u64;
 
+/// The reason a full client queue drops events (module docs, QA-117).
+pub const DROP_CLIENT_QUEUE_FULL: &str = "client_queue_full";
+/// The reason an event whose line would pass 4 MiB is dropped (module docs, QA-117).
+pub const DROP_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+/// The reason an event the sink didn't take is dropped from the store (module docs, QA-117).
+pub const DROP_STORE_QUEUE_FULL: &str = "store_queue_full";
+
+/// The events the bus dropped since it was made, by reason (module docs, QA-117).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// [`DROP_CLIENT_QUEUE_FULL`]: each client's lost events count.
+    pub client_queue_full: u64,
+    /// [`DROP_PAYLOAD_TOO_LARGE`].
+    pub payload_too_large: u64,
+    /// [`DROP_STORE_QUEUE_FULL`].
+    pub store_queue_full: u64,
+}
+
+impl Dropped {
+    /// Every reason with its count, in a fixed order.
+    pub fn by_reason(&self) -> [(&'static str, u64); 3] {
+        [
+            (DROP_CLIENT_QUEUE_FULL, self.client_queue_full),
+            (DROP_PAYLOAD_TOO_LARGE, self.payload_too_large),
+            (DROP_STORE_QUEUE_FULL, self.store_queue_full),
+        ]
+    }
+}
+
 /// A client's own form of an event line ([`EventBus::attach_shaped`]): given its topic and
 /// line, the line to send instead, or `None` for the line as it is.
 pub type LineShape = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
@@ -112,10 +203,59 @@ pub trait SnapshotProvider: Send + Sync {
     fn snapshot<'a>(&'a self, topic: &'a str) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
 }
 
+/// Hears every event the bus publishes (module docs, "The sink"). Called under the bus lock:
+/// it must not wait, and must not call the bus.
+pub trait EventSink: Send + Sync {
+    /// `kind` is the event's data's string `kind`, if it has one; `left_out` says the event is
+    /// one of APP-134's leave-outs (module docs, "Every topic"); `line` is the event's
+    /// `lil/event` line, as subscribers get it. `false` when the sink didn't take it, which the
+    /// bus counts as [`DROP_STORE_QUEUE_FULL`].
+    fn published(
+        &self,
+        topic: &Arc<str>,
+        seq: u64,
+        kind: Option<&str>,
+        left_out: bool,
+        line: &Arc<str>,
+    ) -> bool;
+}
+
+/// Every topic's seq at one moment ([`EventBus::seqs`]; module docs, "Seqs").
+#[derive(Debug, Clone, Default)]
+pub struct Seqs {
+    live: HashMap<String, u64>,
+    forgotten: HashMap<String, u64>,
+    base: u64,
+}
+
+impl Seqs {
+    /// `topic`'s seq then, as a subscribe read it: its live entry's, else its tombstone's,
+    /// else the base a topic with neither starts above. An event of `topic` published since
+    /// has a higher seq.
+    pub fn of(&self, topic: &str) -> u64 {
+        self.live
+            .get(topic)
+            .or_else(|| self.forgotten.get(topic))
+            .copied()
+            .unwrap_or(self.base)
+    }
+
+    /// The topics with a live entry then, with their seqs.
+    pub fn live(&self) -> &HashMap<String, u64> {
+        &self.live
+    }
+}
+
 /// The core's event bus (module docs).
 pub struct EventBus {
     clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
+    /// The open spans whose kind has a slow-operation budget ([`span`]).
+    budgeted: span::Budgeted,
+    /// The core's reporting route ([`report`]).
+    diagnostics: DiagnosticsSink,
+    /// Apps' heartbeats ([`heartbeats`]).
+    app_heartbeats: AppHeartbeats,
 }
 
 #[derive(Default)]
@@ -130,6 +270,14 @@ struct Inner {
     swept: Duration,
     /// The seqs of the per-job topics the sweep forgot.
     forgotten: Forgotten,
+    /// The events published that the registry doesn't declare (QA-117).
+    unknown: u64,
+    /// The events dropped, by reason (QA-117).
+    dropped: Dropped,
+    /// Whether an undeclared event is only counted, as in a stable build (module docs).
+    stable: bool,
+    /// Hears every published event (module docs, "The sink").
+    sink: Option<Arc<dyn EventSink>>,
 }
 
 /// The seqs of forgotten per-job topics, as tombstones (re-review fix I-1): a topic published
@@ -226,6 +374,8 @@ struct Retained {
     seq: u64,
     /// The event's `lil/event` line, shared with every queue it is in.
     line: Arc<str>,
+    /// `*` covers it: it isn't one of APP-134's leave-outs ([`Queued::everyone`]).
+    everyone: bool,
 }
 
 /// A snapshot [`EventBus::subscribe`] computes outside the lock.
@@ -243,6 +393,11 @@ struct Wanted {
 struct Queued {
     topic: Arc<str>,
     line: Arc<str>,
+    /// An event (published or replayed from the history), which a full queue counts as lost;
+    /// not a snapshot or a `resync_required` (module docs).
+    event: bool,
+    /// A published event a subscriber of every topic gets (module docs, "Every topic").
+    everyone: bool,
 }
 
 struct Client {
@@ -351,8 +506,19 @@ impl EventBus {
     pub fn new(clock: Arc<dyn Clock>) -> EventBus {
         EventBus {
             clock,
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                stable: BUILD_CHANNEL == "stable",
+                ..Inner::default()
+            }),
+            budgeted: span::Budgeted::default(),
+            diagnostics: DiagnosticsSink::default(),
+            app_heartbeats: AppHeartbeats::default(),
         }
+    }
+
+    /// Apps' heartbeats ([`heartbeats`]): the router records them, Diagnostics reads them.
+    pub fn app_heartbeats(&self) -> &AppHeartbeats {
+        &self.app_heartbeats
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -366,13 +532,34 @@ impl EventBus {
     /// an asset's topic is followed by its `asset_changed` on `workspace`, under the same hold
     /// of the bus lock ([`asset_changed`]).
     pub fn publish(&self, topic: &str, data: Value) -> u64 {
+        self.publish_announced(topic, data, Check::Registry)
+    }
+
+    /// Tests only: [`EventBus::publish`] of a marker a test reads back to know that every
+    /// event published before it was delivered (a fence), or of filler for a queue. Its kind
+    /// is no event's, so the registry isn't asked (module docs); its `asset_changed`
+    /// announcement is.
+    #[doc(hidden)]
+    pub fn publish_marker(&self, topic: &str, data: Value) -> u64 {
+        self.publish_announced(topic, data, Check::Skip)
+    }
+
+    fn publish_announced(&self, topic: &str, data: Value, check: Check) -> u64 {
         debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
         let announcement = asset_changed(topic, &data);
+        let span = span::current().map(|s| s.fields());
         let now = self.clock.monotonic();
         let mut guard = self.lock();
-        let seq = publish_locked(&mut guard, now, topic, data);
+        let seq = publish_locked(&mut guard, now, topic, data, check, span.as_ref());
         if let Some(announcement) = announcement {
-            publish_locked(&mut guard, now, WORKSPACE_TOPIC, announcement);
+            publish_locked(
+                &mut guard,
+                now,
+                WORKSPACE_TOPIC,
+                announcement,
+                Check::Registry,
+                span.as_ref(),
+            );
         }
         seq
     }
@@ -382,9 +569,52 @@ impl EventBus {
     /// `workspace` hears of the move once, for the new name.
     pub fn publish_unannounced(&self, topic: &str, data: Value) -> u64 {
         debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
+        let span = span::current().map(|s| s.fields());
         let now = self.clock.monotonic();
         let mut guard = self.lock();
-        publish_locked(&mut guard, now, topic, data)
+        publish_locked(&mut guard, now, topic, data, Check::Registry, span.as_ref())
+    }
+
+    /// How many events published so far the registry doesn't declare (QA-117; module docs).
+    pub fn unknown_count(&self) -> u64 {
+        self.lock().unknown
+    }
+
+    /// The events dropped so far, by reason (QA-117; module docs).
+    pub fn dropped(&self) -> Dropped {
+        self.lock().dropped
+    }
+
+    /// Every topic's seq now (module docs, "Seqs").
+    pub fn seqs(&self) -> Seqs {
+        let inner = self.lock();
+        Seqs {
+            live: inner
+                .topics
+                .iter()
+                .map(|(name, t)| (name.clone(), t.seq))
+                .collect(),
+            forgotten: inner
+                .forgotten
+                .seqs
+                .iter()
+                .map(|(name, (seq, _))| (name.clone(), *seq))
+                .collect(),
+            base: inner.forgotten.base,
+        }
+    }
+
+    /// Hands every event published from now on to `sink` (module docs, "The sink"), in place
+    /// of any sink set before.
+    pub fn set_sink(&self, sink: Arc<dyn EventSink>) {
+        self.lock().sink = Some(sink);
+    }
+
+    /// Tests only: this bus treats an undeclared event as a stable build does, delivering
+    /// and counting it, never panicking (module docs). A stable build already does.
+    #[doc(hidden)]
+    pub fn behave_as_stable(&self) {
+        self.lock().stable = true;
     }
 
     /// Starts `client`'s forwarder, which sends its queued events into `outbound` as
@@ -466,7 +696,16 @@ impl EventBus {
             let shared: Arc<str> = Arc::from(want.topic.as_str());
             let mut items = vec![Queued {
                 topic: shared.clone(),
-                line: event_line(&want.topic, want.s0, EventKind::Snapshot, data),
+                line: event_line(
+                    &want.topic,
+                    want.s0,
+                    EventKind::Snapshot,
+                    data,
+                    None,
+                    &mut inner.dropped,
+                ),
+                event: false,
+                everyone: false,
             }];
             let log = inner.topics.get(&want.topic);
             let current = seq_of(&inner.topics, &inner.forgotten, &want.topic);
@@ -476,19 +715,20 @@ impl EventBus {
                     .is_some_and(|first| first.seq <= want.s0 + 1);
                 if covered {
                     let history = log.map(|l| &l.history).into_iter().flatten();
+                    // While the snapshot was pending, `*` got none of the topic's events
+                    // either: those it covers stay its own when the topic is unsubscribed.
                     items.extend(history.filter(|r| r.seq > want.s0).map(|r| Queued {
                         topic: shared.clone(),
                         line: r.line.clone(),
+                        event: true,
+                        everyone: r.everyone,
                     }));
                 } else {
                     items.push(Queued {
                         topic: shared.clone(),
-                        line: event_line(
-                            &want.topic,
-                            current,
-                            EventKind::ResyncRequired,
-                            Value::Null,
-                        ),
+                        line: resync_line(&want.topic, current),
+                        event: false,
+                        everyone: false,
                     });
                 }
             }
@@ -499,6 +739,7 @@ impl EventBus {
                     &entry.topics,
                     &inner.topics,
                     &inner.forgotten,
+                    &mut inner.dropped,
                 ) {
                     tracing::info!(
                         client,
@@ -538,6 +779,7 @@ impl EventBus {
             // cursor is judged against its real seq (re-review fix I-1); no entry is made for
             // it (re-review 2 fix M-1).
             let current = match inner.topics.get_mut(topic) {
+                _ if topic == ALL_TOPICS => 0,
                 Some(log) => {
                     prune(&mut log.history, now, history_max(topic));
                     log.seq
@@ -560,6 +802,9 @@ impl EventBus {
             let Some(&cursor) = since.get(topic) else {
                 continue; // live events only
             };
+            if topic == ALL_TOPICS {
+                continue; // it takes no cursor
+            }
             let log = inner.topics.get(topic);
             let current = seq_of(&inner.topics, &inner.forgotten, topic);
             if cursor == current {
@@ -577,6 +822,8 @@ impl EventBus {
                     items.push(Queued {
                         topic: shared_topic.clone(),
                         line: retained.line.clone(),
+                        event: true,
+                        everyone: false,
                     });
                 }
             } else {
@@ -598,7 +845,9 @@ impl EventBus {
                     }
                     None => items.push(Queued {
                         topic: shared_topic,
-                        line: event_line(topic, current, EventKind::ResyncRequired, Value::Null),
+                        line: resync_line(topic, current),
+                        event: false,
+                        everyone: false,
                     }),
                 }
             }
@@ -609,6 +858,7 @@ impl EventBus {
                     &entry.topics,
                     &inner.topics,
                     &inner.forgotten,
+                    &mut inner.dropped,
                 ) {
                     tracing::info!(
                         client,
@@ -641,10 +891,13 @@ impl EventBus {
             entry.snapshots.remove(topic);
         }
         if !removed.is_empty() {
+            // What a topic still followed covers stays: `*` covers what it got (module docs).
+            let all = entry.topics.contains(ALL_TOPICS);
+            let topics = &entry.topics;
             entry
                 .pending
                 .lock()
-                .retain(|q| !removed.iter().any(|t| t.as_str() == &*q.topic));
+                .retain(|q| topics.contains(&*q.topic) || (all && q.everyone));
         }
         removed
     }
@@ -752,18 +1005,49 @@ fn asset_changed(topic: &str, data: &Value) -> Option<Value> {
     }))
 }
 
+/// Whether a publish asks the registry (module docs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Registry,
+    /// A test's marker, which the registry isn't asked about.
+    Skip,
+}
+
 /// [`EventBus::publish`]'s body, with the bus lock held by the caller (`inner` is its state):
-/// records `data` as `topic`'s next event, prunes, and queues it for each subscriber. Returns
-/// the new seq. It takes each client's queue lock after the bus lock, never the bus lock.
-fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) -> u64 {
+/// checks `data` against the registry (`check`), records it as `topic`'s next event (with the
+/// registry version and `span`, module docs), prunes, and queues it for each subscriber.
+/// Returns the new seq. It takes each client's queue lock after the bus lock, never the bus
+/// lock.
+fn publish_locked(
+    inner: &mut Inner,
+    now: Duration,
+    topic: &str,
+    data: Value,
+    check: Check,
+    span: Option<&SpanFields>,
+) -> u64 {
+    if check == Check::Registry {
+        check_declared(inner, topic, &data);
+    }
+    // Taken before the data goes into the line (module docs, "Every topic"), once for `*`
+    // and the sink.
+    let kind = data.get("kind").and_then(Value::as_str).map(str::to_owned);
+    let left_out = events_registry::left_out_of_event_log(topic, kind.as_deref());
     let log = live(&mut inner.topics, &mut inner.forgotten, topic);
     log.seq += 1;
     let seq = log.seq;
-    let line = event_line(topic, seq, EventKind::Event, data);
+    let line = event_line(topic, seq, EventKind::Event, data, span, &mut inner.dropped);
+    let topic_name: Arc<str> = Arc::from(topic);
+    if let Some(sink) = &inner.sink
+        && !sink.published(&topic_name, seq, kind.as_deref(), left_out, &line)
+    {
+        inner.dropped.store_queue_full = inner.dropped.store_queue_full.saturating_add(1);
+    }
     log.history.push_back(Retained {
         at: now,
         seq,
         line: line.clone(),
+        everyone: !left_out,
     });
     prune(&mut log.history, now, history_max(topic));
     if now.saturating_sub(inner.swept) >= SWEEP_EVERY {
@@ -787,11 +1071,15 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) ->
     }
 
     let item = Queued {
-        topic: Arc::from(topic),
+        topic: topic_name,
         line,
+        event: true,
+        everyone: !left_out,
     };
     for (id, client) in &inner.clients {
-        if client.topics.contains(topic) && !client.snapshots.contains_key(topic) {
+        let follows =
+            client.topics.contains(topic) || (!left_out && client.topics.contains(ALL_TOPICS));
+        if follows && !client.snapshots.contains_key(topic) {
             let overflowed = {
                 let mut queue = client.pending.lock();
                 enqueue(
@@ -800,6 +1088,7 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) ->
                     &client.topics,
                     &inner.topics,
                     &inner.forgotten,
+                    &mut inner.dropped,
                 )
             };
             if overflowed {
@@ -815,26 +1104,63 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) ->
     seq
 }
 
+/// Counts an event the registry doesn't declare, or has retired, on `topic` (QA-117); a test
+/// or dev build then panics (module docs). The panic leaves the bus as it was: nothing of the
+/// event is recorded yet, and the poisoned lock stays usable ([`EventBus::lock`]).
+fn check_declared(inner: &mut Inner, topic: &str, data: &Value) {
+    let kind = data
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or(events_registry::NO_KIND);
+    if events_registry::lookup(topic, kind).is_some_and(|k| k.retired.is_none()) {
+        return;
+    }
+    inner.unknown += 1;
+    debug_assert!(
+        inner.stable,
+        "an event the registry doesn't declare: topic {topic:?}, kind {kind:?} \
+         (declare it in lil-protocol's events_registry.rs, PDF-R4)"
+    );
+}
+
 /// Queues `item` unless the queue is full ([`CLIENT_QUEUE`] events, or `item` would take it
-/// past [`CLIENT_QUEUE_BYTES`]); a full queue is cleared and gets one `resync_required` per
-/// topic in `subscribed`, at its current seq in `logs`. Returns whether it overflowed.
+/// past [`CLIENT_QUEUE_BYTES`]); a full queue is cleared, the events it held and `item` (each
+/// one that is an event, not a snapshot or a `resync_required`) are counted in `dropped`, and it
+/// gets one `resync_required` per topic in `subscribed`, at its current seq in `logs`. Returns
+/// whether it overflowed.
 fn enqueue(
     queue: &mut EventQueue,
     item: Queued,
     subscribed: &BTreeSet<String>,
     logs: &HashMap<String, Topic>,
     forgotten: &Forgotten,
+    dropped: &mut Dropped,
 ) -> bool {
     if queue.len() < CLIENT_QUEUE && queue.bytes + item.line.len() <= CLIENT_QUEUE_BYTES {
         queue.push_back(item);
         return false;
     }
+    let lost = queue
+        .items
+        .iter()
+        .chain([&item])
+        .filter(|q| q.event)
+        .count();
+    let lost = u64::try_from(lost).unwrap_or(u64::MAX);
+    dropped.client_queue_full = dropped.client_queue_full.saturating_add(lost);
     queue.clear();
     for topic in subscribed {
-        let seq = seq_of(logs, forgotten, topic);
+        // Every topic's has no seq of its own.
+        let seq = if topic == ALL_TOPICS {
+            0
+        } else {
+            seq_of(logs, forgotten, topic)
+        };
         queue.push_back(Queued {
             topic: Arc::from(topic.as_str()),
-            line: event_line(topic, seq, EventKind::ResyncRequired, Value::Null),
+            line: resync_line(topic, seq),
+            event: false,
+            everyone: false,
         });
     }
     true
@@ -866,30 +1192,62 @@ fn prune(history: &mut VecDeque<Retained>, now: Duration, max: usize) {
 }
 
 /// The `lil/event` notification line of one event. A line that would pass the 4 MiB cap
-/// (ARCH-025) is never sent: it is logged and replaced by `resync_required` for the same topic
-/// and seq, so the subscriber knows it missed something.
-fn event_line(topic: &str, seq: u64, kind: EventKind, data: Value) -> Arc<str> {
-    let encode = |kind: EventKind, data: Value| {
-        let params = EventParams {
-            topic: topic.to_string(),
-            seq,
-            kind,
-            data,
-        };
-        let params = serde_json::to_value(&params).expect("EventParams serialise");
-        encode_notification(method::EVENT, &params)
-    };
-    let line = encode(kind, data);
+/// (ARCH-025) is never sent: it is logged, counted in `dropped` and replaced by
+/// `resync_required` for the same topic and seq, so the subscriber knows it missed something.
+/// An event (`kind` [`EventKind::Event`]) carries the registry version and `span`.
+fn event_line(
+    topic: &str,
+    seq: u64,
+    kind: EventKind,
+    data: Value,
+    span: Option<&SpanFields>,
+    dropped: &mut Dropped,
+) -> Arc<str> {
+    let line = encode_event(topic, seq, kind, data, span);
     if fits_line(&line) {
         return Arc::from(line);
     }
+    dropped.payload_too_large = dropped.payload_too_large.saturating_add(1);
     tracing::warn!(
         topic,
         seq,
         bytes = line.len(),
         "an event was too large to send; subscribers get resync_required instead"
     );
-    Arc::from(encode(EventKind::ResyncRequired, Value::Null))
+    resync_line(topic, seq)
+}
+
+/// The `lil/event` line of a `resync_required` for `topic` at `seq` (it always fits).
+fn resync_line(topic: &str, seq: u64) -> Arc<str> {
+    Arc::from(encode_event(
+        topic,
+        seq,
+        EventKind::ResyncRequired,
+        Value::Null,
+        None,
+    ))
+}
+
+/// The `lil/event` line of `data`; an event (`kind` [`EventKind::Event`]) carries `v` and
+/// `span` (module docs), a snapshot and a `resync_required` neither.
+fn encode_event(
+    topic: &str,
+    seq: u64,
+    kind: EventKind,
+    data: Value,
+    span: Option<&SpanFields>,
+) -> String {
+    let is_event = kind == EventKind::Event;
+    let params = EventParams {
+        topic: topic.to_string(),
+        seq,
+        kind,
+        data,
+        v: is_event.then_some(events_registry::REGISTRY_VERSION),
+        span: span.filter(|_| is_event).cloned(),
+    };
+    let params = serde_json::to_value(&params).expect("EventParams serialise");
+    encode_notification(method::EVENT, &params)
 }
 
 /// A client's forwarder: moves its queued events into `outbound`, in order, until `stop` is
@@ -946,9 +1304,12 @@ mod tests {
     /// A failure deadline only, never a measurement (QA-031).
     const DEADLINE: Duration = Duration::from_secs(30);
 
+    /// A bus for the tests of the bus itself, which publish any data on any topic: an
+    /// undeclared event is counted, not fatal (module docs).
     fn bus() -> (Arc<FakeClock>, EventBus) {
         let clock = FakeClock::new();
         let bus = EventBus::new(clock.clone());
+        bus.behave_as_stable();
         (clock, bus)
     }
 
@@ -967,12 +1328,16 @@ mod tests {
         }
     }
 
+    /// An event as the bus sends it outside any span: an event (not a snapshot or a
+    /// `resync_required`) carries the registry version.
     fn event(topic: &str, seq: u64, kind: EventKind, data: Value) -> EventParams {
         EventParams {
             topic: topic.into(),
             seq,
             kind,
             data,
+            v: (kind == EventKind::Event).then_some(events_registry::REGISTRY_VERSION),
+            span: None,
         }
     }
 
@@ -1199,6 +1564,26 @@ mod tests {
         // Later events queue normally behind them.
         bus.publish("test:b", json!("after"));
         assert_eq!(bus.queued(7), 3);
+        // The events the full queue held and the one that didn't fit are counted (QA-117).
+        assert_eq!(
+            bus.dropped(),
+            Dropped {
+                client_queue_full: u64::try_from(CLIENT_QUEUE).unwrap() + 1,
+                payload_too_large: 0,
+                store_queue_full: 0,
+            }
+        );
+        // A second overflow counts only the events it loses, not the two resyncs it held.
+        for n in 0..CLIENT_QUEUE - 3 {
+            bus.publish("test:a", json!(n));
+        }
+        assert_eq!(bus.queued(7), CLIENT_QUEUE);
+        bus.publish("test:a", json!("overflow again"));
+        let events_lost = u64::try_from(CLIENT_QUEUE - 2).unwrap() + 1;
+        assert_eq!(
+            bus.dropped().client_queue_full,
+            u64::try_from(CLIENT_QUEUE).unwrap() + 1 + events_lost
+        );
     }
 
     /// The queue is bounded in bytes as well as in events: large events overflow it long
@@ -1314,6 +1699,7 @@ mod tests {
         // An event whose line would pass the 4 MiB cap is never sent: the subscriber gets
         // resync_required for its topic and seq instead, and later events flow as usual.
         let seq = bus.publish("test:a", json!("x".repeat(lil_protocol::MAX_LINE_BYTES)));
+        assert_eq!(bus.dropped().payload_too_large, 1, "counted (QA-117)");
         let line = next_line(&mut rx).await.unwrap();
         assert!(lil_protocol::fits_line(&line), "{} bytes", line.len());
         assert_eq!(
@@ -1335,6 +1721,15 @@ mod tests {
                 event("test:a", seq, EventKind::ResyncRequired, Value::Null),
                 event("test:a", seq + 1, EventKind::Event, json!("small")),
             ]
+        );
+        // The replay reuses the replaced line: still one event dropped, none by a full queue.
+        assert_eq!(
+            bus.dropped(),
+            Dropped {
+                client_queue_full: 0,
+                payload_too_large: 1,
+                store_queue_full: 0,
+            }
         );
     }
 
@@ -1927,5 +2322,110 @@ mod tests {
                 "{own:?} is followed by its own announcement"
             );
         }
+    }
+
+    /// A snapshot provider that waits for `release` after telling `started`.
+    struct Gated {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl SnapshotProvider for Gated {
+        fn snapshot<'a>(
+            &'a self,
+            topic: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                json!({"topic": topic})
+            })
+        }
+    }
+
+    /// `*` and a per-job topic by name: the job's `progress`, which `*` leaves out, still
+    /// comes through the name, and an event both cover comes once (module docs, "Every topic").
+    #[tokio::test] // spec: APP-134, ARCH-032
+    async fn every_topic_and_a_named_job_topic_bring_its_progress_once() {
+        let (_clock, bus) = bus();
+        bus.subscribe(1, &names(&[ALL_TOPICS, "job:j_1"]), &cursors(&[]))
+            .await;
+        bus.publish("job:j_1", json!({"kind": "progress", "value": 1, "max": 2}));
+        bus.publish(
+            "job:j_1",
+            json!({"kind": "watchdog", "watchdog": "stalled"}),
+        );
+        let seqs: Vec<(String, u64)> = bus
+            .queued_events(1)
+            .into_iter()
+            .map(|e| (e.topic, e.seq))
+            .collect();
+        assert_eq!(
+            seqs,
+            [("job:j_1".to_string(), 1), ("job:j_1".to_string(), 2)]
+        );
+    }
+
+    /// A full queue gives `*` its own `resync_required`, at seq 0 (it has none of its own).
+    #[tokio::test] // spec: APP-134, ARCH-032
+    async fn every_topic_overflows_to_one_resync_required_on_every_topic() {
+        let (_clock, bus) = bus();
+        let (tx, _rx) = mpsc::channel(1);
+        bus.attach(7, tx);
+        bus.subscribe(7, &names(&[ALL_TOPICS]), &cursors(&[])).await;
+        bus.publish("test:a", json!(1));
+        bus.publish("test:b", json!(1));
+        drained(&bus, 7).await;
+        for n in 0..=CLIENT_QUEUE {
+            bus.publish(if n % 2 == 0 { "test:a" } else { "test:b" }, json!(n));
+        }
+        assert_eq!(
+            bus.queued_events(7),
+            [event(ALL_TOPICS, 0, EventKind::ResyncRequired, Value::Null)]
+        );
+    }
+
+    /// While a topic's snapshot is pending, `*` gets none of its events either; the catch-up
+    /// queued behind the snapshot holds them, and stays `*`'s when the topic is unsubscribed
+    /// before it is sent.
+    #[tokio::test] // spec: APP-134, ARCH-032, CORE-012
+    async fn a_snapshot_catch_up_stays_with_every_topic_past_an_unsubscribe() {
+        let (clock, bus) = bus();
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        bus.register_snapshot(
+            "test:a",
+            Arc::new(Gated {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        );
+        bus.publish("test:a", json!(1));
+        bus.publish("test:a", json!(2));
+        clock.advance(Duration::from_secs(601));
+        bus.subscribe(1, &names(&[ALL_TOPICS]), &cursors(&[])).await;
+        let named = names(&["test:a"]);
+        let since = cursors(&[("test:a", 1)]);
+        tokio::join!(bus.subscribe(1, &named, &since), async {
+            started.notified().await;
+            bus.publish("test:a", json!(3));
+            bus.publish("test:a", json!(4));
+            release.notify_one();
+        });
+        assert_eq!(
+            bus.queued_events(1),
+            [
+                event("test:a", 2, EventKind::Snapshot, json!({"topic": "test:a"})),
+                event("test:a", 3, EventKind::Event, json!(3)),
+                event("test:a", 4, EventKind::Event, json!(4)),
+            ]
+        );
+        bus.unsubscribe(1, &named);
+        assert_eq!(
+            bus.queued_events(1),
+            [
+                event("test:a", 3, EventKind::Event, json!(3)),
+                event("test:a", 4, EventKind::Event, json!(4)),
+            ]
+        );
     }
 }

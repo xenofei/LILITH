@@ -10,7 +10,11 @@
 //!   points at (if any), and its commits: `remote..local` for an existing ref, and for a new
 //!   ref the commits that nothing the remote currently has reaches (`git ls-remote <push URL>`,
 //!   never the possibly stale remote-tracking refs). Each such commit's added lines, paths,
-//!   message and identities are scanned. Deletions publish nothing and aren't scanned. A
+//!   message and identities are scanned. The private-id check (the privacy module's item 5)
+//!   reads each pushed commit's own added lines, new file names and message, a pushed tag's
+//!   message and the pushed ref's name, leaving out what any remote tip or this clone's
+//!   `origin/main` holds; so `ls-remote` is asked for every push that publishes anything.
+//!   Deletions publish nothing and aren't scanned. A
 //!   finding, a missing denylist, a failed `ls-remote` or a scan that can't run refuses the
 //!   push. Until a denylist exists (`%USERPROFILE%\.lilith\privacy-denylist.txt`, the same file
 //!   in the legacy home folder, or one of the two variables; [`privacy::real_denylist`]), every
@@ -241,9 +245,12 @@ pub fn pre_push(
 ///   Remote-tracking refs are never trusted: a deleted remote branch leaves a stale one;
 /// - an existing remote ref is [`PushScan::Range`] `remote..local`, unless `have_commit` says
 ///   the remote's old commit isn't in this repository (someone else pushed it, or this is a
-///   force-push over history this clone never had); then it is scanned as a new branch.
+///   force-push over history this clone never had); then it is scanned as a new branch. It
+///   carries the remote's tips too: the private-id check leaves out what they hold (another
+///   pushed branch merged in), while the other rules read all of `remote..local`.
 ///
-/// If `remote_tips` fails, the push is refused. Blank and malformed lines are skipped here:
+/// So `remote_tips` is asked once for every push that publishes anything. If it fails, the
+/// push is refused. Blank and malformed lines are skipped here:
 /// [`pre_push`] refuses a malformed line.
 pub fn privacy_scans(
     stdin_lines: &str,
@@ -256,16 +263,16 @@ pub fn privacy_scans(
         if is_all_zero(p.local_sha) {
             continue;
         }
+        if tips.is_none() {
+            let listed = remote_tips().map_err(|e| {
+                format!(
+                    "{PRIVACY_HEAD} Couldn't ask the remote what it already has (git ls-remote), so the push is refused: {}",
+                    one_line(&format!("{e:#}"))
+                )
+            })?;
+            tips = Some(listed.into_iter().filter(|t| have_commit(t)).collect());
+        }
         if is_all_zero(p.remote_sha) || !have_commit(p.remote_sha) {
-            if tips.is_none() {
-                let listed = remote_tips().map_err(|e| {
-                    format!(
-                        "{PRIVACY_HEAD} Couldn't ask the remote what it already has (git ls-remote), so the push is refused: {}",
-                        one_line(&format!("{e:#}"))
-                    )
-                })?;
-                tips = Some(listed.into_iter().filter(|t| have_commit(t)).collect());
-            }
             out.push(PushScan::NewBranch {
                 remote_ref: p.remote_ref.to_string(),
                 head: p.local_sha.to_string(),
@@ -276,6 +283,7 @@ pub fn privacy_scans(
                 remote_ref: p.remote_ref.to_string(),
                 base: p.remote_sha.to_string(),
                 head: p.local_sha.to_string(),
+                tips: tips.clone().unwrap_or_default(),
             });
         }
     }
@@ -513,13 +521,29 @@ pub fn ls_remote_target<'a>(remote: Option<&'a str>, url: Option<&'a str>) -> Op
 }
 
 /// The privacy scan for every pushed ref, with the real denylist. The only network call is
-/// `git ls-remote <push URL>`, made only when a ref is new to the remote.
+/// `git ls-remote <push URL>`, asked once for every push that publishes something. Which of
+/// the remote's tips this repository holds is asked of git once for all of them; a pushed
+/// ref's old commit that isn't among them is asked on its own.
 fn privacy_real(repo: &Path, remote: Option<&str>, stdin: &str) -> Result<(), String> {
+    // The tips asked of git together, and which of them are held.
+    let known: std::cell::RefCell<(Vec<String>, std::collections::HashSet<String>)> =
+        std::cell::RefCell::default();
     let tips = || -> Result<Vec<String>> {
         let remote = remote.ok_or_else(|| anyhow::anyhow!("git passed no remote or URL"))?;
-        privacy::remote_tips(repo, remote)
+        let listed = privacy::remote_tips(repo, remote)?;
+        let held = privacy::held_commits(repo, &listed);
+        *known.borrow_mut() = (listed.clone(), held);
+        Ok(listed)
     };
-    let scans = privacy_scans(stdin, &|sha| privacy::has_commit(repo, sha), &tips)?;
+    let have = |sha: &str| {
+        let (asked, held) = &*known.borrow();
+        if asked.iter().any(|a| a == sha) {
+            held.contains(sha)
+        } else {
+            privacy::has_commit(repo, sha)
+        }
+    };
+    let scans = privacy_scans(stdin, &have, &tips)?;
     if scans.is_empty() {
         return Ok(());
     }
@@ -811,6 +835,7 @@ mod tests {
             remote_ref: r.into(),
             base: REMOTE.into(),
             head: LOCAL.into(),
+            tips: vec![],
         };
         assert_eq!(
             scans,
@@ -825,11 +850,24 @@ mod tests {
             ],
             "deletions and malformed lines need no scan here"
         );
-        // Existing refs whose old commit is here never ask the remote.
+        // An existing ref gets the remote's tips too, for the private-id check; a push that
+        // publishes nothing never asks the remote.
+        let known = "a".repeat(40);
+        let tips = || -> Result<Vec<String>> { Ok(vec![known.clone()]) };
         let one = push_line("refs/heads/feature/x", LOCAL, REMOTE);
         assert_eq!(
-            privacy_scans(&one, &have_all, &tips_never_asked).unwrap(),
-            vec![range("refs/heads/feature/x")]
+            privacy_scans(&one, &have_all, &tips).unwrap(),
+            vec![PushScan::Range {
+                remote_ref: "refs/heads/feature/x".into(),
+                base: REMOTE.into(),
+                head: LOCAL.into(),
+                tips: vec![known.clone()],
+            }]
+        );
+        let gone = push_line("refs/heads/gone", ZERO, REMOTE);
+        assert_eq!(
+            privacy_scans(&gone, &have_all, &tips_never_asked).unwrap(),
+            vec![]
         );
     }
 
@@ -882,6 +920,7 @@ mod tests {
                 remote_ref: "refs/heads/a".into(),
                 base: REMOTE.into(),
                 head: LOCAL.into(),
+                tips: vec![],
             },
             PushScan::NewBranch {
                 remote_ref: "refs/heads/b".into(),

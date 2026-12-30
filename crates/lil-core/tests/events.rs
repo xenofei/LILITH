@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use lil_core::events::{EventBus, SnapshotProvider};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
-use lil_protocol::{EventKind, EventParams, rpc_code};
+use lil_protocol::events_registry::REGISTRY_VERSION;
+use lil_protocol::{EventKind, EventParams, SpanKind, SpanStatus, rpc_code};
 use lil_testkit::{FakeClock, RawPipe, SeqIds, TestEnv};
 use serde_json::{Value, json};
 
@@ -80,13 +81,17 @@ fn events_arrive_as_lil_event_notifications() {
         json!({"topic": "test:x", "seq": 1}),
         "{outcome}"
     );
+    let first = next_event(&mut pipe);
     assert_eq!(
-        next_event(&mut pipe),
+        first,
         EventParams {
             topic: "test:x".into(),
             seq: 1,
             kind: EventKind::Event,
             data: json!({"n": 1, "label": "Ünïcödé space"}),
+            v: Some(REGISTRY_VERSION),
+            // The call's span (every_event_carries_registry_version_and_span).
+            span: first.span.clone(),
         }
     );
 
@@ -115,6 +120,89 @@ fn events_arrive_as_lil_event_notifications() {
     // The other connection still gets `test:x`.
     let next = next_event(&mut other);
     assert_eq!((next.topic.as_str(), next.seq), ("test:x", 2));
+}
+
+/// Whether `id` is a span id: 16 lowercase hex digits.
+fn is_span_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Every event carries the registry version it was written under, and the events a tool call
+/// publishes carry its span: a `server` span of its own per call, still `unset` while it runs
+/// (QA-107, PDF-R5). The error a failed call records carries the call's span too. An event
+/// published in no span carries only the version.
+#[test] // spec: QA-107
+fn every_event_carries_registry_version_and_span() {
+    let env = TestEnv::new();
+    let _core = core(&env);
+    let mut pipe = connect(&env);
+    let response = pipe.call(
+        "lil/subscribe",
+        json!({"topics": ["test:x", "diagnostics"]}),
+    );
+    assert_eq!(response["result"]["status"], "ok", "{response}");
+
+    emit(&mut pipe, "x", json!(1));
+    emit(&mut pipe, "x", json!(2));
+    let (one, two) = (next_event(&mut pipe), next_event(&mut pipe));
+    let mut ids = Vec::new();
+    for event in [&one, &two] {
+        assert_eq!(event.v, Some(REGISTRY_VERSION), "{event:?}");
+        let span = event
+            .span
+            .as_ref()
+            .expect("a tool call's event has its span");
+        assert!(is_span_id(&span.id), "{span:?}");
+        assert_eq!(span.kind, SpanKind::Server, "{span:?}");
+        assert_eq!(
+            span.status,
+            SpanStatus::Unset,
+            "published while the call ran"
+        );
+        assert_eq!(span.parent, None, "a call is a root span: {span:?}");
+        assert!(span.links.is_empty(), "{span:?}");
+        ids.push(span.id.clone());
+    }
+    assert_ne!(ids[0], ids[1], "each call has its own span");
+
+    // A failed call's recorded error is published in the call's span.
+    let failed = pipe.tool("no.such_tool", json!({}), None);
+    assert_eq!(failed["error"]["code"], "tool.unknown", "{failed}");
+    let error = next_event(&mut pipe);
+    assert_eq!(
+        (error.topic.as_str(), &error.data["kind"]),
+        ("diagnostics", &json!("error")),
+        "{error:?}"
+    );
+    assert_eq!(error.v, Some(REGISTRY_VERSION), "{error:?}");
+    let span = error.span.expect("the error's span");
+    assert_eq!(span.kind, SpanKind::Server);
+    assert!(!ids.contains(&span.id), "a third call, a third span");
+
+    // Outside any span: the version, and no span.
+    let bus = EventBus::new(FakeClock::new());
+    let line = Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct Keep(Arc<std::sync::Mutex<Vec<String>>>);
+    impl lil_core::events::EventSink for Keep {
+        fn published(
+            &self,
+            _topic: &Arc<str>,
+            _seq: u64,
+            _kind: Option<&str>,
+            _left_out: bool,
+            line: &Arc<str>,
+        ) -> bool {
+            self.0.lock().unwrap().push(line.to_string());
+            true
+        }
+    }
+    bus.set_sink(Arc::new(Keep(line.clone())));
+    bus.publish("jobs", json!({"kind": "queue", "state": {}}));
+    let kept = line.lock().unwrap().clone();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let message: Value = serde_json::from_str(&kept[0]).unwrap();
+    assert_eq!(message["params"]["v"], json!(REGISTRY_VERSION), "{message}");
+    assert!(message["params"].get("span").is_none(), "{message}");
 }
 
 #[test] // spec: ARCH-032, QA-010
@@ -487,4 +575,42 @@ fn asset_and_project_topics_carry_kinds_and_snapshots() {
     let status = &snapshots["project:sketchbook"];
     assert_eq!(status["project"], "sketchbook", "{status}");
     assert_eq!(status["assets_by_status"]["approved"], 1, "{status}");
+}
+
+/// Overflows the queue of a subscriber of `test:flood` that never reads, publishing on the
+/// in-process core's bus until it counts a `client_queue_full` drop. Returns the subscriber.
+fn overflow(env: &TestEnv, core: &CoreThread) -> RawPipe {
+    let mut stuck = connect(env);
+    let subscribed = stuck.call("lil/subscribe", json!({"topics": ["test:flood"]}));
+    assert_eq!(subscribed["result"]["status"], "ok", "{subscribed}");
+    let bus = core.core().events();
+    let data = "x".repeat(16 * 1024);
+    for _ in 0..20_000 {
+        bus.publish("test:flood", json!(data));
+        if bus.dropped().client_queue_full > 0 {
+            return stuck;
+        }
+    }
+    panic!("20,000 events never overflowed a subscriber that doesn't read");
+}
+
+/// Build check 5 for in-process cores (QA-122, QA-117): a test whose `CoreThread` dropped an
+/// event fails when the core stops, unless it declared the reason with `expect_drops`.
+#[test] // spec: QA-122, QA-117
+fn core_thread_fails_a_test_that_dropped_an_event_unless_it_expects_drops() {
+    let env = TestEnv::new();
+    let first = core(&env);
+    drop(overflow(&env, &first));
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(first)));
+    let payload = failed.expect_err("the check failed the test");
+    let text = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(text.contains("client_queue_full"), "{text}");
+
+    let mut second = core(&env);
+    second.expect_drops("client_queue_full");
+    drop(overflow(&env, &second));
+    drop(second);
 }

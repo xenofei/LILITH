@@ -19,5 +19,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # Every test of the group runs, so the summary lists each one.
 fail-fast = false
 
+# This one keeps the real app open for the 5 minutes after which a session counts (QA-114), and
+# starts it twice more: more than the 300 s the other tests have. A run whose waits all reach
+# their ends takes about 14 minutes and then says what it waited for.
+[[profile.desktop.overrides]]
+filter = 'test(=desktop_a_used_session_counts_at_the_next_start)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 [profile.desktop.junit]
 path = "junit.xml"

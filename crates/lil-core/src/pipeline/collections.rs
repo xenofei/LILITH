@@ -66,15 +66,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lil_protocol::ErrorBody;
 use lil_protocol::codes::{
-    ASSET_TRASHED, ASSET_UNKNOWN, COLLECTION_NAME_TAKEN, COLLECTION_UNKNOWN, PARAMS_INVALID,
+    self, ASSET_TRASHED, ASSET_UNKNOWN, COLLECTION_NAME_TAKEN, COLLECTION_UNKNOWN, PARAMS_INVALID,
     REF_REDIRECT_BROKEN, TRASH_RESTORE_CONFLICT,
 };
 use lil_schema::workspace_yaml::read_yaml_mapping;
 use lil_schema::{YamlEdit, YamlValue, yaml_edit};
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
+use crate::events::Op;
 use crate::projects::Resolver;
 use crate::projects::redirects::parse_name;
 use crate::store::trash::parse_rfc3339;
@@ -222,10 +223,12 @@ fn parse_entry(entry: &Value) -> Result<Collection, String> {
         (Some(Value::Object(rule)), None) => Body::Rule(rule.clone()),
         (None, Some(Value::Array(refs))) => Body::Refs(
             refs.iter()
-                .map(|r| match r.as_str() {
+                .enumerate()
+                .map(|(i, r)| match r.as_str() {
                     Some(s) if parse_name(s).is_some() => Ok(s.to_string()),
                     _ => Err(format!(
-                        "`refs` holds {r}, not a `<project>/<asset_id>` name"
+                        "name {} of `refs` is not a project and asset id",
+                        i + 1
                     )),
                 })
                 .collect::<Result<_, _>>()?,
@@ -250,9 +253,9 @@ fn parse_entry(entry: &Value) -> Result<Collection, String> {
 }
 
 /// The error of a collections file that doesn't parse.
-fn unreadable(why: &str) -> StoreError {
+pub(crate) fn unreadable(why: &str) -> StoreError {
     StoreError::YamlUnsupported(format!(
-        "{COLLECTIONS_YAML} doesn't parse ({why}); fix it by hand first"
+        "The collections file doesn't parse; fix it by hand first: {COLLECTIONS_YAML}\n{why}"
     ))
 }
 
@@ -299,26 +302,22 @@ pub async fn find(store: &Store, id: &str) -> Result<Collection, ErrorBody> {
 
 /// `collection.unknown` for `id`.
 pub fn unknown(id: &str) -> ErrorBody {
-    let mut e = ErrorBody::new(
+    ErrorBody::new(
         &COLLECTION_UNKNOWN,
-        format!(
-            "There is no saved search or collection with the id {id}; collections.list lists them."
-        ),
+        "There is no saved search or collection with this id; collections.list lists them.",
         "",
-    );
-    e.data = Some(serde_json::json!({ "id": id }));
-    e
+    )
+    .about(serde_json::json!({ "id": id }))
 }
 
 /// `collection.name_taken` for `name`.
 fn name_taken(name: &str) -> ErrorBody {
-    let mut e = ErrorBody::new(
+    ErrorBody::new(
         &COLLECTION_NAME_TAKEN,
-        format!("A saved search or collection is already called {name}."),
+        "A saved search or collection has this name already.",
         "",
-    );
-    e.data = Some(serde_json::json!({ "name": name }));
-    e
+    )
+    .about(serde_json::json!({ "name": name, "collection": name }))
 }
 
 fn invalid(why: String) -> ErrorBody {
@@ -346,8 +345,8 @@ fn yaml_value(key: &str, v: &Value) -> Result<YamlValue, StoreError> {
         Value::Number(n) if n.is_f64() => YamlValue::Float(n.to_string()),
         Value::Number(_) => {
             return Err(StoreError::YamlUnsupported(format!(
-                "`{key}` holds {v}, which the entry's rewrite can't keep; edit \
-                 {COLLECTIONS_YAML} by hand"
+                "`{key}` holds {v}, which the entry's rewrite can't keep; edit the collections \
+                 file by hand: {COLLECTIONS_YAML}"
             )));
         }
     })
@@ -500,6 +499,17 @@ async fn drop_copy(store: &Store, copy: &TrashCopy) {
             .await
     {
         tracing::warn!(entry = %copy.record.entry_id, error = %e, "a refused replace's trash entry stays");
+        let diagnostics = store.diagnostics();
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED, Op::of("collections.drop_trash_copy"),
+            &format!("The trash copy a refused collection change made could not be dropped; it stays in the trash until the trash is emptied: {e}"),
+            json!({"entry": copy.record.entry_id}),
+        );
+    } else if copy.made_now {
+        store.diagnostics().passed(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::of("collections.drop_trash_copy"),
+        );
     }
 }
 
@@ -810,11 +820,25 @@ pub async fn delete(
     // (or the edit itself refused it).
     match read_collections(store).await {
         Ok(now) if now.iter().any(|c| c.id == id) => {
-            if made_now
-                && (refused.load(Ordering::SeqCst) || now.contains(&entry))
-                && let Err(dropped) = store.trash_drop_merged(&record.entry_id, &sha256).await
-            {
+            let dropped = if made_now && (refused.load(Ordering::SeqCst) || now.contains(&entry)) {
+                Some(store.trash_drop_merged(&record.entry_id, &sha256).await)
+            } else {
+                None
+            };
+            if let Some(Ok(_)) = dropped {
+                store.diagnostics().passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("collections.drop_trash_copy"),
+                );
+            }
+            if let Some(Err(dropped)) = dropped {
                 tracing::warn!(entry = %record.entry_id, error = %dropped, "a refused delete's trash entry stays");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED, Op::of("collections.drop_trash_copy"),
+                    &format!("The trash copy a refused collection delete made could not be dropped; it stays in the trash until the trash is emptied: {dropped}"),
+                    json!({"entry": record.entry_id}),
+                );
             }
             Err(error(e))
         }
@@ -864,9 +888,10 @@ fn name_in_use(file: &[Collection], back: &Collection) -> Option<ErrorBody> {
     Some(restore_conflict(
         &back.id,
         format!(
-            "A saved search or collection is already called {}, so {} wasn't restored; \
-             rename that one first (collection.save {{id: {}, name}}), then restore again.",
-            c.name, back.name, c.id
+            "Another saved search or collection has this name already, so this one wasn't \
+             restored; rename that one first (collection.save {{id: {}, name}}), then restore \
+             again.",
+            c.id
         ),
     ))
 }
@@ -966,8 +991,9 @@ pub async fn restore(store: &Store, entry_id: &str) -> Result<Restored, ErrorBod
             return Err(refuse(restore_conflict(
                 &back.id,
                 format!(
-                    "A saved search or collection with the id {} is in {COLLECTIONS_YAML} \
-                     already, so the entry wasn't restored; nothing was replaced.",
+                    "A saved search or collection with the id {} is in the collections file \
+                     already, so the entry wasn't restored; nothing was replaced. The file: \
+                     {COLLECTIONS_YAML}",
                     back.id
                 ),
             )));

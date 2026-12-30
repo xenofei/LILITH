@@ -76,7 +76,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use serde_json::Value;
+use lil_protocol::codes;
+use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use lil_platform::fs::{FileIdentity, Probe, RetryClass, classify};
@@ -93,6 +94,7 @@ use super::staging::SEAL_PREFIX;
 use super::write::{
     PathLock, Seen, Store, StoreError, blocking, exists, link_refused, lock, remove_if_hash, see,
 };
+use crate::events::Op;
 
 /// `FILE_ATTRIBUTE_READONLY`.
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -504,11 +506,11 @@ impl Store {
                 Seen::Missing | Seen::Folder if is_chosen => {
                     return Err(StoreError::Io {
                         path: rel.as_str().to_string(),
-                        why: format!("run {} has no file {name} to sign off", req.run_id),
+                        why: format!("run {} has no such file to sign off", req.run_id),
                     });
                 }
                 Seen::Missing | Seen::Folder => {
-                    tracing::warn!(path = %rel, "a derived file of the run isn't there; it isn't sealed");
+                    tracing::info!(path = %rel, "a derived file of the run isn't there; it isn't sealed");
                 }
             }
         }
@@ -612,9 +614,17 @@ impl Store {
             Err(e) => Err(e),
         };
         if let Err(e) = placed {
-            self.undo_seal(&done, &sealing).await;
+            let stays = self.undo_seal(&done, &sealing).await;
             self.forget_handle(&handle);
-            return Err(e);
+            if stays.is_empty() {
+                return Err(e);
+            }
+            let folder = self.rel_of(&sealing);
+            tracing::warn!(answered = true, folder = %folder, ?stays, "a failed seal's folder stays as an orphan");
+            return Err(StoreError::LeftOrphan {
+                error: Box::new(e),
+                folder,
+            });
         }
         self.forget_handle(&handle);
 
@@ -657,7 +667,7 @@ impl Store {
                 }
             };
             if found != expected {
-                tracing::warn!(path = %rel, "a file changed outside the suite during its seal; it goes back to the run");
+                tracing::warn!(answered = true, path = %rel, "a file changed outside the suite during its seal; it goes back to the run");
                 return Err(StoreError::Changed {
                     path: rel,
                     expected,
@@ -798,14 +808,16 @@ impl Store {
     /// Undoes what a failed seal did in `sealing`, newest first: moved files go back to the
     /// run, writable again; copies and the snapshot are removed only while they still hold the
     /// bytes the seal put there. The folder is removed once it is empty; whatever stays in it
-    /// is an orphan, and nothing is lost.
+    /// is an orphan, and nothing is lost. Returns what stays, each with why (none when the
+    /// folder went).
     ///
     /// CORE-110: removing a copy or the snapshot is a hard delete, of the core's own bytes
     /// that this call wrote moments before (a copy whose original is still in the run, or the
     /// snapshot of a manifest that is still on disk). It goes through the store's
     /// `remove_if_hash`, which hashes and deletes through one unshared handle, so a file that
     /// changed since is never deleted.
-    async fn undo_seal(&self, done: &[Done], sealing: &Path) {
+    async fn undo_seal(&self, done: &[Done], sealing: &Path) -> Vec<String> {
+        let mut stays = Vec::new();
         for step in done.iter().rev() {
             match step {
                 Done::Moved { sealing: at, run } => {
@@ -817,7 +829,7 @@ impl Store {
                         })
                         .await;
                     if let Err(e) = back {
-                        tracing::warn!(path = %step_path(step).display(), error = %e, "a file of a failed seal stays in its sealing folder");
+                        stays.push(format!("{} ({e})", self.rel_of(step_path(step))));
                     }
                 }
                 Done::Made { path, sha256 } => {
@@ -828,10 +840,10 @@ impl Store {
                     {
                         Ok(true) => {}
                         Ok(false) => {
-                            tracing::warn!(path = %step_path(step).display(), "a copy of a failed seal changed; it stays in its sealing folder");
+                            stays.push(format!("{} (changed since)", self.rel_of(step_path(step))));
                         }
                         Err(e) => {
-                            tracing::warn!(path = %step_path(step).display(), error = %e, "a copy of a failed seal stays in its sealing folder");
+                            stays.push(format!("{} ({e})", self.rel_of(step_path(step))));
                         }
                     }
                 }
@@ -839,8 +851,9 @@ impl Store {
         }
         let dir = sealing.to_path_buf();
         if let Err(e) = blocking(move || fsops::remove_empty_dir(&dir)).await {
-            tracing::warn!(dir = %sealing.display(), error = %e, "a failed seal's folder stays as an orphan");
+            stays.push(format!("{} ({e})", self.rel_of(sealing)));
         }
+        stays
     }
 
     /// Step 7: every file of the sealed `version` folder hashed (its hash recorded as the
@@ -909,12 +922,27 @@ impl Store {
         for top in tops {
             let rel = WsPath::from_disk(format!("{run}/{top}"));
             match self.exists_now(&rel.abs(self.root())).await {
-                Ok(true) => {}
-                Ok(false) => gone.push(rel),
+                Ok(true) => self.diagnostics().passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("versions.check_run_file"),
+                ),
+                Ok(false) => {
+                    self.diagnostics().passed(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::of("versions.check_run_file"),
+                    );
+                    gone.push(rel);
+                }
                 // Not reported as gone: the index keeps it until the watcher or the next
                 // reconcile looks again.
                 Err(e) => {
                     tracing::warn!(path = %rel, error = %e, "whether a sealed run file left the run can't be checked");
+                    let diagnostics = self.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED, Op::of("versions.check_run_file"),
+                        &format!("Whether a sealed candidate run's file left the run can't be checked; the index looks again later: {e}"),
+                        json!({"path": rel.as_str()}),
+                    );
                 }
             }
         }
@@ -933,7 +961,7 @@ impl Store {
     ) -> Result<Option<Sealed>, StoreError> {
         let version_rel = found.version;
         let refuse = |why: &str| {
-            tracing::warn!(version = %version_rel, why, "an existing version folder isn't this sign-off's; it is left as it is");
+            tracing::info!(version = %version_rel, why, "an existing version folder isn't this sign-off's; it is left as it is");
             Ok(None)
         };
         // Recorded in the manifest: a real collision.
@@ -1129,14 +1157,25 @@ impl Store {
         let asset = WsPath::parse(&format!("projects/{project}/assets/{asset_id}"))?;
         let manifest = asset.join(&format!("{asset_id}.manifest.json"))?;
         // Only a manifest that parsed can leave a sealed folder unrecorded (review M-1).
+        let read_manifest = Op::new("versions.read_manifest", manifest.as_str());
         let (view, parsed) = match self.read(&manifest).await {
-            Ok(Some(bytes)) => std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|t| Manifest::parse(t).ok())
-                .map_or((ManifestView::default(), false), |(m, _)| (m.view(), true)),
+            Ok(Some(bytes)) => {
+                self.diagnostics()
+                    .passed(&codes::MANIFEST_NEEDS_REPAIR, read_manifest);
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|t| Manifest::parse(t).ok())
+                    .map_or((ManifestView::default(), false), |(m, _)| (m.view(), true))
+            }
             Ok(None) => (ManifestView::default(), false),
             Err(e) => {
                 tracing::warn!(manifest = %manifest, error = %e, "a manifest can't be read; its versions are read without it");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::MANIFEST_NEEDS_REPAIR, read_manifest,
+                    &format!("A manifest can't be read, so its asset's versions are listed without it: {e}"),
+                    json!({"manifest": manifest.as_str()}),
+                );
                 (ManifestView::default(), false)
             }
         };

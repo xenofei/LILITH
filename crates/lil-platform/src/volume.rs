@@ -1,6 +1,7 @@
 //! Volume lookup behind a trait so tests can inject a fake (`GetVolumePathNameW` in production),
-//! the free space of a volume (`GetDiskFreeSpaceExW`), and the mounted volumes with their GUIDs
-//! and physical disks, which find a backup drive by identity, never by letter (OPS-051).
+//! the free space of a volume (`GetDiskFreeSpaceExW`), its GUID
+//! (`GetVolumeNameForVolumeMountPointW`), and the mounted volumes with their GUIDs and physical
+//! disks, which find a backup drive by identity, never by letter (OPS-051).
 
 use std::ffi::OsString;
 use std::fmt::Debug;
@@ -61,6 +62,39 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
     unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&raw mut free), None, None) }
         .map_err(|e| io::Error::from_raw_os_error(win32_code(&e)))?;
     Ok(free)
+}
+
+/// The GUID of the volume that holds `path` (or would hold it, as [`volume_root`] resolves it),
+/// lower case, as `\\?\Volume{<GUID>}\` names it: the volume's own id, the same whatever
+/// letter or folder it is mounted at. Read only. A network share has none (an error).
+pub fn volume_guid(path: &Path) -> io::Result<String> {
+    let root = volume_root(path)?;
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    // A volume name is `\\?\Volume{GUID}\`: 49 UTF-16 units and its NUL; MAX_PATH is ample.
+    let mut buf = vec![0u16; 261];
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `buf` is a valid writable slice.
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(wide.as_ptr()), &mut buf) }
+        .map_err(|e| io::Error::from_raw_os_error(win32_code(&e)))?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..len]);
+    bare_guid_of(&name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the volume's name {name:?} holds no GUID"),
+        )
+    })
+}
+
+/// The GUID in a volume name `\\?\Volume{<GUID>}\`, lower case and without its braces ([`guid_of`]
+/// gives it as Windows writes it, which identifies a backup drive).
+fn bare_guid_of(name: &str) -> Option<String> {
+    let guid = name.split_once('{')?.1.split_once('}')?.0;
+    let shaped = guid.len() == 36
+        && guid.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    shaped.then(|| guid.to_ascii_lowercase())
 }
 
 /// A mounted volume, as the backup drive list sees it (OPS-051; Appendix L "Drives that could
@@ -436,6 +470,26 @@ mod tests {
         let tmp = std::env::temp_dir();
         assert!(free_bytes(&tmp).unwrap() > 0);
         assert!(free_bytes(&tmp.join("lil-platform-no-such-dir").join("child")).unwrap() > 0);
+    }
+
+    /// Read-only: the temp directory's volume has a GUID, the same for a missing child of it.
+    #[test] // spec: QA-109
+    fn volume_guid_reads_the_volume_of_a_missing_path() {
+        let tmp = std::env::temp_dir();
+        let guid = volume_guid(&tmp).unwrap();
+        assert_eq!(
+            bare_guid_of(&format!("\\\\?\\Volume{{{guid}}}\\")),
+            Some(guid.clone())
+        );
+        assert_eq!(
+            volume_guid(&tmp.join("lil-platform-no-such-dir").join("child")).unwrap(),
+            guid
+        );
+        assert_eq!(
+            bare_guid_of(r"\\?\Volume{1B2C3D4E-0000-1111-2222-333344445555}\").as_deref(),
+            Some("1b2c3d4e-0000-1111-2222-333344445555")
+        );
+        assert_eq!(bare_guid_of(r"\\?\Volume{not-a-guid}\"), None);
     }
 
     /// Read-only: the temp folder's volume is listed by its GUID, with its current root, as a

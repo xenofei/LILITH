@@ -389,6 +389,7 @@ async fn staged(
     let started = Instant::now();
     let Ok(paused) = gate.pause(drain_within).await else {
         tracing::warn!(
+            answered = true,
             waited_ms = millis(started.elapsed()),
             "suite writes didn't end in time for the backup stage; the writes resumed"
         );

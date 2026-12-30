@@ -31,8 +31,11 @@ use std::time::Duration;
 
 use lil_client::ClientConfig;
 use lil_platform::Env;
+use lil_protocol::codes::{APP_LAUNCH_FAILED, APP_WORKER_FAILED};
+use serde_json::json;
 
 use crate::args::{BootPlan, Mode, deny_notice_json, launch_json};
+use crate::diagnostics::{self, At};
 use crate::single_instance::{
     Forwarded, InstanceServer, Routed, Start, restart_untaken, route_then, start,
 };
@@ -203,10 +206,20 @@ fn boot_from(raw_cmdline: &str) -> ffi::QtBoot {
 /// The connection a toast's deny goes on: this app's verified `ui:image`, never starting a core.
 fn deny_cfg(env: &Env) -> Option<ClientConfig> {
     let caller = format!("ui:{}", crate::APP).parse().ok()?;
+    let at = At::process("launch.deny_connection");
     match ClientConfig::for_env(env.clone(), caller) {
-        Ok(cfg) => Some(cfg),
+        Ok(cfg) => {
+            diagnostics::passed(&APP_LAUNCH_FAILED, &at);
+            Some(cfg)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no connection for a notification's deny");
+            diagnostics::report(
+                &APP_LAUNCH_FAILED,
+                &at,
+                "A notification's deny had no connection to go on.",
+                json!({}),
+            );
             None
         }
     }
@@ -243,12 +256,24 @@ fn claim_instance() -> i32 {
         let server = Arc::new(server);
         *lock(&INSTANCE) = Some(server.clone());
         ROUTER_STOP.store(false, Ordering::SeqCst);
+        let at = At::process("launch.router");
         match std::thread::Builder::new()
             .name("lil-launches".into())
             .spawn(move || route_launches(&server, &env))
         {
-            Ok(router) => *lock(&ROUTER) = Some(router),
-            Err(e) => tracing::error!(error = %e, "the launches' router couldn't start"),
+            Ok(router) => {
+                *lock(&ROUTER) = Some(router);
+                diagnostics::passed(&APP_WORKER_FAILED, &at);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "the launches' router couldn't start");
+                diagnostics::report(
+                    &APP_WORKER_FAILED,
+                    &at,
+                    "The task that takes second starts didn't start, so they wait unseen.",
+                    diagnostics::io_data(&e),
+                );
+            }
         }
     }
     -1
@@ -291,8 +316,25 @@ fn deliver(json: String, args: Option<Vec<String>>) {
     }
     if !launches.ready {
         launches.waiting.push((seq, json));
-    } else if !ffi::launch_arrived(seq, &json) {
+    } else {
+        arrive(seq, &json);
+    }
+}
+
+/// Hands launch `seq` to the window; one with no window to go to is logged and reported
+/// (`app.launch_failed`, Appendix M "App reports"), one it took passes.
+fn arrive(seq: u64, json: &str) {
+    let at = At::process("launch.deliver");
+    if ffi::launch_arrived(seq, json) {
+        diagnostics::passed(&APP_LAUNCH_FAILED, &at);
+    } else {
         tracing::warn!("a launch had no window to go to");
+        diagnostics::report(
+            &APP_LAUNCH_FAILED,
+            &at,
+            "A launch had no window to go to.",
+            json!({}),
+        );
     }
 }
 
@@ -300,9 +342,7 @@ fn launches_ready() {
     let mut launches = lock(&LAUNCHES);
     launches.ready = true;
     for (seq, json) in std::mem::take(&mut launches.waiting) {
-        if !ffi::launch_arrived(seq, &json) {
-            tracing::warn!("a launch had no window to go to");
-        }
+        arrive(seq, &json);
     }
 }
 
@@ -344,7 +384,15 @@ fn release_instance() {
                     lil_platform::process::spawn_no_activate_verbatim,
                 );
             }
-            Err(e) => tracing::error!(error = %e, "launches the window never took were lost"),
+            Err(e) => {
+                tracing::error!(error = %e, "launches the window never took were lost");
+                diagnostics::report(
+                    &APP_LAUNCH_FAILED,
+                    &crate::single_instance::restart_at(),
+                    "Launches the window never took couldn't start again, so they were lost.",
+                    json!({"lost": open.len()}),
+                );
+            }
         }
     }
     for deny in std::mem::take(&mut *lock(&DENIES)) {

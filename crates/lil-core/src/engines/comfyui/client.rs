@@ -1,5 +1,6 @@
 //! The ComfyUI HTTP client (Appendix F "ComfyUI client"): loopback URLs only (ARCH-068):
-//! `GET /system_stats` (attached detection and readiness), `POST /free` (the idle free, the
+//! `GET /system_stats` (attached detection and readiness; the PyTorch build the diagnostics
+//! check `torch_build` reads, [`TorchBuild`]), `POST /free` (the idle free, the
 //! scheduler's unload, an out-of-memory retry), and for the `comfy.prompt` jobs `POST /prompt`
 //! with the channel's stable `client_id` ([`ComfyClient::with_client_id`]), the per-job cancel
 //! `POST /api/jobs/{id}/cancel` (never a bare `/interrupt`, ARCH-021), where a prompt is
@@ -112,6 +113,66 @@ pub struct QueueView {
     pub pending: Vec<QueueEntry>,
 }
 
+/// The PyTorch build a `/system_stats` answer names (`system.pytorch_version`, IMG-116). The
+/// version carries its build after the `+`: `2.11.0+cu130` is built for CUDA 13.0, `+cu128`
+/// for CUDA 12.8 (the last digit is the minor version), `+cpu` for no CUDA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TorchBuild {
+    /// Built for CUDA `major.minor`.
+    Cuda {
+        version: String,
+        major: u32,
+        minor: u32,
+    },
+    /// A CPU-only build (`+cpu`).
+    Cpu { version: String },
+    /// A build that names no CUDA version: no `+`, or another one (`+rocm6.2`, `+xpu`).
+    NoCuda { version: String },
+    /// The answer names no PyTorch version.
+    Missing,
+}
+
+impl TorchBuild {
+    /// The build `stats` (a `/system_stats` answer) names.
+    pub fn of(stats: &Value) -> TorchBuild {
+        let Some(version) = stats["system"]["pytorch_version"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            return TorchBuild::Missing;
+        };
+        let owned = version.to_string();
+        let tag = version
+            .split_once('+')
+            .map(|(_, tag)| tag.to_ascii_lowercase());
+        match tag.as_deref() {
+            Some("cpu") => TorchBuild::Cpu { version: owned },
+            Some(tag) => match tag
+                .strip_prefix("cu")
+                .filter(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()))
+            {
+                Some(digits) => {
+                    // The last digit is the minor version, as every CUDA tag PyTorch has
+                    // published uses (cu92, cu118, cu128, cu130); a two-digit minor would be
+                    // read wrongly.
+                    let (major, minor) = digits.split_at(digits.len() - 1);
+                    match (major.parse(), minor.parse()) {
+                        (Ok(major), Ok(minor)) => TorchBuild::Cuda {
+                            version: owned,
+                            major,
+                            minor,
+                        },
+                        _ => TorchBuild::NoCuda { version: owned },
+                    }
+                }
+                None => TorchBuild::NoCuda { version: owned },
+            },
+            None => TorchBuild::NoCuda { version: owned },
+        }
+    }
+}
+
 /// One entry of `GET /api/jobs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteJob {
@@ -131,6 +192,27 @@ pub struct ComfyClient {
     client_id: Option<String>,
 }
 
+/// What the configured ComfyUI address's errors call one they can't show.
+const UNSHOWN_URL: &str = "the configured ComfyUI address";
+
+/// `url`, the configured ComfyUI address, as an error names it: [`UNSHOWN_URL`] when it holds
+/// an `@` anywhere (where user info ends is anyone's guess once it holds a raw `@`, `/`, `?`
+/// or `#`) or doesn't parse as a URL with a host; else its scheme, host (an IPv6 one in
+/// brackets), port and path, quoted, built from the parsed parts (no query or fragment).
+fn shown_url(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) if !url.contains('@') && parsed.host_str().is_some() => {
+            let host = parsed.host_str().unwrap_or_default();
+            let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!(
+                "{:?}",
+                format!("{}://{host}{port}{}", parsed.scheme(), parsed.path())
+            )
+        }
+        _ => UNSHOWN_URL.to_string(),
+    }
+}
+
 impl ComfyClient {
     /// A client of the ComfyUI at `url` (`http://127.0.0.1:8188`).
     ///
@@ -142,14 +224,17 @@ impl ComfyClient {
         let base = Url::parse(url).map_err(|e| {
             ErrorBody::new(
                 &codes::PARAMS_INVALID,
-                format!("{url:?} is not a URL: {e}"),
+                format!("{} is not a URL: {e}", shown_url(url)),
                 "",
             )
         })?;
         if base.scheme() != "http" {
             return Err(ErrorBody::new(
                 &codes::PARAMS_INVALID,
-                format!("{url:?}: ComfyUI is reached over http on loopback"),
+                format!(
+                    "{}: ComfyUI is reached over http on loopback",
+                    shown_url(url)
+                ),
                 "",
             ));
         }
@@ -161,8 +246,9 @@ impl ComfyClient {
             return Err(ErrorBody::new(
                 &codes::COMFYUI_NOT_LOOPBACK,
                 format!(
-                    "{url:?} is not on this machine's loopback: the suite talks to ComfyUI on \
-                     127.0.0.1, ::1 or localhost only (ARCH-068)."
+                    "{} is not on this machine's loopback: the suite talks to ComfyUI on \
+                     127.0.0.1, ::1 or localhost only (ARCH-068).",
+                    shown_url(url)
                 ),
                 "",
             ));
@@ -208,7 +294,7 @@ impl ComfyClient {
     fn endpoint(&self, path: &str) -> Result<Url, ComfyError> {
         self.base
             .join(path)
-            .map_err(|e| ComfyError::Protocol(format!("{path}: {e}")))
+            .map_err(|e| ComfyError::Protocol(format!("{e}: {path}")))
     }
 
     /// The websocket URL, `ws://<host>:<port>/ws?clientId=<id>`, on the client's own (checked)
@@ -235,7 +321,7 @@ impl ComfyClient {
             .await?
             .json()
             .await
-            .map_err(|e| ComfyError::Protocol(format!("/{path}: {e}")))
+            .map_err(|e| ComfyError::Protocol(format!("{e}: /{path}")))
     }
 
     /// `GET <path>` as JSON whose parts may come from an outside client (its `extra_data`,
@@ -250,7 +336,7 @@ impl ComfyClient {
             .map_err(unreachable)?;
         let text = checked(response).await?.text().await.map_err(unreachable)?;
         serde_json::from_str(&cap_depth(&text, MAX_OUTSIDE_DEPTH))
-            .map_err(|e| ComfyError::Protocol(format!("/{path}: {e}")))
+            .map_err(|e| ComfyError::Protocol(format!("{e}: /{path}")))
     }
 
     /// `GET /system_stats`: ComfyUI's version, Python, devices.
@@ -265,6 +351,14 @@ impl ComfyClient {
             ));
         }
         Ok(stats)
+    }
+
+    /// The PyTorch build ComfyUI runs, read now from `GET /system_stats` (IMG-116).
+    ///
+    /// # Errors
+    /// [`ComfyError`].
+    pub async fn torch_build(&self) -> Result<TorchBuild, ComfyError> {
+        Ok(TorchBuild::of(&self.system_stats().await?))
     }
 
     /// `POST /free {unload_models, free_memory}`.
@@ -434,7 +528,7 @@ impl ComfyClient {
             .await
             .map_err(unreachable)?;
         let mut response = checked(response).await?;
-        let io = |e: std::io::Error| ComfyError::Io(format!("{}: {e}", dest.display()));
+        let io = |e: std::io::Error| ComfyError::Io(format!("{e}: {}", dest.display()));
         // The file calls run on blocking threads, never a runtime worker (QA1 M4); the bytes
         // are written in batches of up to WRITE_BATCH. A file dropped unfinished is removed.
         let path = dest.to_path_buf();
@@ -474,7 +568,7 @@ impl ComfyClient {
         let path = src.to_path_buf();
         let bytes = off_runtime(move || std::fs::read(&path))
             .await
-            .map_err(|e| ComfyError::Io(format!("{}: {e}", src.display())))?;
+            .map_err(|e| ComfyError::Io(format!("{e}: {}", src.display())))?;
         self.upload_bytes(name, &bytes).await
     }
 
@@ -828,6 +922,66 @@ mod tests {
         );
         assert_eq!(path_segment("a/b?c#d e%"), "a%2Fb%3Fc%23d%20e%25");
         assert_eq!(path_segment("..\\x"), "..%5Cx");
+    }
+
+    /// The client's errors never show a configured URL's user info, however it is written: an
+    /// address holding an `@` is named by the setting, as one that doesn't parse is; any other
+    /// shows the parsed scheme, host, port and path.
+    #[test] // spec: ARCH-068
+    fn an_error_shows_the_url_without_its_user_info() {
+        let unshown = UNSHOWN_URL;
+        let rows = [
+            ("http://127.0.0.1:8188", "\"http://127.0.0.1:8188/\""),
+            ("http://[::1]:8188/x?q#f", "\"http://[::1]:8188/x\""),
+            ("http://user:pw@127.0.0.1:8188/x", unshown),
+            ("http://Sample%20Name:p/ss@127.0.0.1:8188/x", unshown),
+            ("http://Sample Name:p@h", unshown),
+            ("no url", unshown),
+            // With no `://`, or not quite `://`.
+            ("user:pw@127.0.0.1:8188", unshown),
+            ("user:pw@[::1]:8188", unshown),
+            ("//user:pw@h:8188", unshown),
+            ("http:/user:pw@h:8188", unshown),
+            ("http:\\\\user:pw@h:8188", unshown),
+            ("http:user:pw@h:8188", unshown),
+            ("http://user:pw@[::1]:8188/x", unshown),
+            // A raw `/` in the user info: the parser takes its start for the host and port.
+            ("http://Sample:1234/Other@127.0.0.1:8188", unshown),
+            ("http://Sample:8188/Other@127.0.0.1:8188", unshown),
+            ("http://Other/Sample@127.0.0.1:8188", unshown),
+            // A raw `@` as well: the parser ends the user info at the first one.
+            ("http://Other:p@ss/word@127.0.0.1:8188", unshown),
+            ("http://Other:x@Sample:1234/s?t@127.0.0.1", unshown),
+            ("http://Other@Sample/x@127.0.0.1", unshown),
+            // An `@` in the query.
+            ("http://u:p@127.0.0.1:8188/x?a=b@c", unshown),
+        ];
+        for (url, shown) in rows {
+            assert_eq!(shown_url(url), shown, "{url}");
+        }
+        let refused = rows
+            .iter()
+            .map(|(url, _)| *url)
+            .filter(|url| url.contains('@'))
+            .chain([
+                "http://Sample%20Name:p/ss@example.com/x",
+                "https://Sample:p/ss@127.0.0.1/x",
+                "http://Sample:p@[::1",
+                "http://Sample Name:p@example.com",
+            ]);
+        // The user info's words; none is in the messages' fixed text (`invalid ...` included).
+        let words = [
+            "Sample", "Other", "user", "pw", "u:p", "1234", "word", "s?t",
+        ];
+        for url in refused {
+            let Err(refused) = ComfyClient::new(url) else {
+                panic!("{url} was taken");
+            };
+            let message = refused.message;
+            for word in words {
+                assert!(!message.contains(word), "{url}: {message}");
+            }
+        }
     }
 
     #[test] // spec: ARCH-069

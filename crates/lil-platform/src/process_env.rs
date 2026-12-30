@@ -9,6 +9,7 @@
 //! | `LIL_TEST_PARENT_PID` | test channels only |
 //! | `LIL_TEST_IDLE_SECS` | test channels only |
 //! | `LIL_TEST_DOCTOR_STDIN` | test channels only: `1` lets `lil doctor` read answers from a pipe |
+//! | `LIL_TEST_GIT_VERSIONS` | test channels only: `<git>\|<lfs>`, the versions the diagnostics check `git_floor` takes instead of running git (`missing` for one that isn't there) |
 
 /// Runtime channel request.
 pub const ENV_CHANNEL: &str = "LIL_CHANNEL";
@@ -20,6 +21,11 @@ pub const ENV_TEST_PARENT_PID: &str = "LIL_TEST_PARENT_PID";
 pub const ENV_TEST_IDLE_SECS: &str = "LIL_TEST_IDLE_SECS";
 /// Test channels only: `1` lets `lil doctor` take its answers from a pipe (ruling P3-R28).
 pub const ENV_TEST_DOCTOR_STDIN: &str = "LIL_TEST_DOCTOR_STDIN";
+/// Test channels only: `<git>|<lfs>`, the Git and Git LFS versions the diagnostics check
+/// `git_floor` (OPS-006) takes instead of running git, each as git prints it after
+/// `git version ` and `git-lfs/`, or `missing`. Test envs set a passing pair, so no test
+/// depends on the machine's Git.
+pub const ENV_TEST_GIT_VERSIONS: &str = "LIL_TEST_GIT_VERSIONS";
 
 /// The channel this binary was built for: `stable` in release packaging, else `dev`.
 pub const BUILD_CHANNEL: &str = match option_env!("LIL_BUILD_CHANNEL") {

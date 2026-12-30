@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
+use lil_platform::ENV_TEST_GIT_VERSIONS;
+use lil_testkit::files::write_file;
 use lil_testkit::{LilOutput, TestEnv, sha256_file};
 
 /// `y` to every question: the one a test is about, the LFS baseline block's and the
@@ -440,4 +442,247 @@ fn doctor_adds_the_lfs_block_and_the_hook_only_after_yes() {
     assert!(!again.stderr.contains(lfs_question), "{again:?}");
     assert!(!again.stderr.contains(hook_question), "{again:?}");
     assert_eq!(std::fs::read_to_string(&hook).unwrap(), installed);
+}
+
+/// The diagnostics checks, in `workspace.doctor`'s order (QA-108; Appendix M "Diagnostics
+/// checks").
+const CHECK_IDS: [&str; 22] = [
+    "git.repository",
+    "git.core_longpaths",
+    "git.lfs_setlockablereadonly",
+    "git.core_autocrlf",
+    "gitignore.entries",
+    "gitattributes.entries",
+    "lfs.baseline",
+    "git.pre_commit",
+    "git.plain_binaries",
+    "sealed.readonly",
+    "workspace.volume",
+    "workspace.watcher",
+    "workspace.orphans",
+    "workspace.needs_repair",
+    "workspace.missing",
+    "legacy.names",
+    "legacy.unreadable",
+    "legacy.stray_file",
+    "legacy.sealed_refs",
+    "claude.rules",
+    "instruction.workspace_folder",
+    "instruction.files",
+];
+
+#[test] // spec: QA-108
+fn doctor_list_names_every_check() {
+    let env = TestEnv::new();
+    let out = env.lil(&["doctor", "--list"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines = printed(&out);
+    let want: Vec<String> = CHECK_IDS
+        .iter()
+        .map(|id| {
+            let runs = if [
+                "git.plain_binaries",
+                "sealed.readonly",
+                "workspace.orphans",
+                "workspace.needs_repair",
+                "workspace.missing",
+                "legacy.names",
+                "legacy.unreadable",
+                "legacy.stray_file",
+                "legacy.sealed_refs",
+                "instruction.files",
+            ]
+            .contains(id)
+            {
+                "idle"
+            } else {
+                "start"
+            };
+            format!("{id} check.{id} {runs}")
+        })
+        .chain(
+            // No drive's, as there is none.
+            ["backup.restic", "backup.destinations", "backup.age"]
+                .map(|id| format!("{id} check.{id} start")),
+        )
+        .chain(["git_floor", "torch_build"].map(|id| format!("{id} check.{id} start")))
+        .collect();
+    let first_three = |line: &&str| {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 5, "{line}");
+        words[..3].join(" ")
+    };
+    assert_eq!(lines.iter().map(first_three).collect::<Vec<_>>(), want);
+    // Then each check's severity and what fixes it.
+    for line in [
+        "lfs.baseline check.lfs.baseline start problem lfs_baseline,run_check_again",
+        "legacy.sealed_refs check.legacy.sealed_refs idle info run_check_again",
+    ] {
+        assert!(lines.contains(&line), "{line}: {lines:#?}");
+    }
+}
+
+#[test] // spec: QA-108
+fn doctor_check_runs_one() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("checked");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+    let config = || std::fs::read(ws.join(".git").join("config")).unwrap();
+    let before = config();
+
+    // One check, its one line; a problem exits 1, and nothing is changed.
+    let out = env.lil(&["doctor", "--check", "git.core_longpaths"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(
+        printed(&out),
+        [
+            "problem: core.longpaths isn't true in this repository's config — run lil doctor to set it"
+        ],
+        "{out:?}"
+    );
+    assert_eq!(config(), before, "the check set nothing");
+
+    let ok = env.lil(&["doctor", "--check", "git.repository"]);
+    assert_eq!(ok.code, 0, "{ok:?}");
+    assert_eq!(printed(&ok), ["ok: the workspace is a git repository"]);
+
+    // An unknown check can't run.
+    let unknown = env.lil(&["doctor", "--check", "no.such"]);
+    assert_eq!(unknown.code, 2, "{unknown:?}");
+    assert!(unknown.stderr.contains("no check no.such"), "{unknown:?}");
+}
+
+/// A backup check alone: with no default workspace too, and only a problem exits 1.
+#[test] // spec: QA-108, OPS-103
+fn doctor_check_runs_a_backup_check() {
+    let env = TestEnv::new();
+    let run = |id: &str| {
+        let out = env.lil(&["doctor", "--check", id]);
+        assert_eq!(out.code, 0, "{out:?}");
+        printed(&out).join("\n")
+    };
+    assert_eq!(run("backup.age"), "skipped: no default workspace; skipped");
+    assert_eq!(
+        run("backup.destinations"),
+        "warning: backups: no backup drive yet; add one in the Backups panel"
+    );
+    // The next core has a default workspace.
+    let stop = env.lil(&["core", "stop"]);
+    assert_eq!(stop.code, 0, "{stop:?}");
+    let ws = env.make_workspace("backed up");
+    env.register_workspace(&ws, true);
+    assert_eq!(run("backup.age"), "warning: last backup: none yet");
+}
+
+#[test] // spec: OPS-006, QA-108
+fn doctor_runs_the_git_floor_check() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("floored");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+
+    // Plain `lil doctor` prints the same line as `--check git_floor`, beside the workspace
+    // checks. The test env gives passing versions, not the machine's.
+    let one = env.lil(&["doctor", "--check", "git_floor"]);
+    let line = printed(&one);
+    assert_eq!(
+        line,
+        ["ok: Git 2.47.1.windows.1 and Git LFS 3.8.0 meet the floor (Git 2.38, Git LFS 3.8)"],
+        "{one:?}"
+    );
+    let out = env.lil(&["--non-interactive", "doctor"]);
+    let lines = printed(&out);
+    assert_eq!(
+        lines.iter().filter(|l| **l == line[0]).count(),
+        1,
+        "{out:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("workspace is a git repository")),
+        "{out:?}"
+    );
+}
+
+#[test] // spec: OPS-006, QA-108
+fn doctor_shows_git_lfs_below_the_floor_as_a_problem() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("old lfs");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+    // With the test env's passing versions, every other problem is fixed with `y`s.
+    let fixed = env.lil_with_stdin(&["doctor"], YES);
+    assert_eq!(fixed.code, 0, "{fixed:?}");
+    let stop = env.lil(&["core", "stop"]);
+    assert_eq!(stop.code, 0, "{stop:?}");
+
+    // Git LFS below 3.8: the one problem left is `git_floor`'s, and `lil doctor` exits 1.
+    let out = env.lil_in_with(
+        env.root(),
+        &["doctor"],
+        &[(ENV_TEST_GIT_VERSIONS, "2.47.1.windows.1|3.6.1".into())],
+        Some(YES),
+    );
+    assert_eq!(out.code, 1, "{out:?}");
+    let problems: Vec<&str> = printed(&out)
+        .into_iter()
+        .filter(|l| l.starts_with("problem:"))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            "problem: Git LFS 3.6.1 is older than 3.8. The check installs nothing: update Git for \
+             Windows, which includes Git LFS"
+        ],
+        "{out:?}"
+    );
+}
+
+/// Git that isn't there, or that Windows can't start, is one problem: `git_floor`'s, which
+/// alone makes `lil doctor` exit 1. Every check that needed git says so itself, and is skipped.
+#[test] // spec: OPS-006, QA-108
+fn doctor_shows_a_git_that_does_not_run_as_one_problem() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("no git");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+    let fixed = env.lil_with_stdin(&["doctor"], YES);
+    assert_eq!(fixed.code, 0, "{fixed:?}");
+
+    let broken = env.root().join("broken git");
+    write_file(&broken.join("git.exe"), b"no program");
+    for (path, problem, says) in [
+        (
+            env.root().join("no programs"),
+            "Git isn't installed (no git on PATH)",
+            "git isn't on PATH",
+        ),
+        (broken, "Git couldn't be started", "git couldn't be started"),
+    ] {
+        assert_eq!(env.lil(&["core", "stop"]).code, 0);
+        let out = env.lil_in_with(
+            env.root(),
+            &["doctor"],
+            &[
+                // Git itself is asked, not the test env's versions.
+                (ENV_TEST_GIT_VERSIONS, "".into()),
+                ("PATH", path.into_os_string()),
+            ],
+            Some(YES),
+        );
+        assert_eq!(out.code, 1, "{out:?}");
+        let lines = printed(&out);
+        let problems: Vec<&&str> = lines.iter().filter(|l| l.starts_with("problem:")).collect();
+        assert_eq!(problems.len(), 1, "{out:?}");
+        assert!(problems[0].contains(problem), "{out:?}");
+        // The repository, core.longpaths, lfs.setlockablereadonly, core.autocrlf, the hook and
+        // the binaries.
+        let skipped = lines
+            .iter()
+            .filter(|l| l.starts_with("skipped:") && l.contains(says) && l.contains(" — "))
+            .count();
+        assert_eq!(skipped, 6, "{out:?}");
+    }
 }

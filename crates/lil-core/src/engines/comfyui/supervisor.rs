@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use lil_platform::engine_spawn::{EngineSpawn, OnLine, pid_listening_on, spawn_engine};
 use lil_platform::job_object::{KillOnCloseJob, descendants};
+use lil_platform::path_text::Profile;
 use lil_platform::process::ProcessHandle;
 use lil_platform::sockets::SocketTable;
 use lil_platform::{Clock, Env};
@@ -35,7 +36,7 @@ use crate::engines::{
     COMFYUI_ROLE, Catalogue, EngineClass, EngineState, EngineStatus, InventoryStatus,
     LaunchProfileStatus, Listen, OutsideJobs, TOPIC,
 };
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent};
 use crate::jobs::{EngineKind, Jobs};
 use crate::meter::UsageSink;
 use crate::state::StateDb;
@@ -64,6 +65,13 @@ const RESTART_CLEARS_AFTER: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The output lines a failed start shows.
 const OUTPUT_TAIL: usize = 40;
+/// The last lines of an owned engine's error output its exit keeps, paths removed, for the
+/// `engine_exited` detector's finding (QA-109).
+pub const ERROR_TAIL: usize = 20;
+
+/// How long an exit waits for the output readers to reach the end of the pipes before it takes
+/// the error output's tail.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(1);
 /// How long the scheduler's unload (`/free`) may take: it waits for the unload before an
 /// oversized job starts, so one that never ends must not hold that job forever.
 pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,10 +90,21 @@ pub struct ComfyEndpoint {
     pub root: Option<PathBuf>,
 }
 
+/// The kinds of event the supervisor publishes on [`TOPIC`].
+#[derive(Debug, Clone, Copy)]
+enum Announce {
+    Status,
+    OutsideJob,
+    RestartNeeded,
+}
+
 /// An engine the core started.
 struct Owned {
     job: KillOnCloseJob,
     launcher: ProcessHandle,
+    /// Closed once both output readers have ended (the pipes' end of file): an exit's error
+    /// lines are all in the tail by then ([`OUTPUT_DRAIN`]).
+    output_done: tokio::sync::watch::Receiver<()>,
 }
 
 impl Owned {
@@ -118,6 +137,28 @@ const STOPPED: View = View {
 struct AttachedSeen {
     listener: Option<u32>,
     unreachable_since: Option<Duration>,
+}
+
+/// An engine that went when the suite didn't stop it (QA-109; the `engine_exited` detector
+/// reads the newest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineExit {
+    /// Counts the exits of this core run from 1: a newer exit has a higher one.
+    pub seq: u64,
+    pub how: ExitKind,
+}
+
+/// How an engine went ([`EngineExit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitKind {
+    /// An owned engine's process exited: its exit code (when it could be read) and the last
+    /// [`ERROR_TAIL`] lines of its error output, paths removed ([`without_paths`]).
+    Owned {
+        code: Option<u32>,
+        lines: Vec<String>,
+    },
+    /// An attached engine that had answered stopped answering for [`RESTART_CLEARS_AFTER`].
+    Attached,
 }
 
 /// When a suite job last used the engine, and whether it was freed since.
@@ -158,6 +199,10 @@ pub(crate) struct Comfy {
     ops: tokio::sync::Mutex<Option<Owned>>,
     idle: Mutex<Idle>,
     output: Arc<Mutex<VecDeque<String>>>,
+    /// The last [`ERROR_TAIL`] lines of the owned engine's error output, paths removed.
+    errors: Arc<Mutex<VecDeque<String>>>,
+    /// The newest exit the suite didn't cause ([`EngineExit`]).
+    exit: Mutex<Option<EngineExit>>,
     /// Cancelled by the `StopEngines` step: the supervisor task ends, a start gives up.
     stopped: CancellationToken,
     /// Cancelled (and replaced) by `stop` and `restart`: every start begun before gives up,
@@ -187,6 +232,14 @@ pub(crate) struct Comfy {
     inventory: Mutex<Option<(u64, Arc<Inventory>)>>,
     /// The newest inventory of this core run, whatever its epoch (`models.report`).
     last_inventory: Mutex<Option<Arc<Inventory>>>,
+    /// The newest environment capture of this core run (the inventory job's), which the
+    /// environment record shares ([`super::environment::record_part`]).
+    capture: Mutex<Option<Arc<Value>>>,
+    /// The newest capture the suite `state.db` keeps, read once per core run, and the model
+    /// files and hashes it keeps, read once per core run when a graph first asks
+    /// ([`super::environment::record_part`]).
+    stored_capture: tokio::sync::OnceCell<Option<Value>>,
+    stored_files: tokio::sync::OnceCell<Arc<Vec<super::inventory::ModelFile>>>,
     /// The asset catalogue as probed in a readiness epoch (ARCH-065).
     catalogue: Mutex<Option<CatalogueProbe>>,
 }
@@ -244,6 +297,30 @@ pub(crate) struct GraphInfo {
     pub replacements: Value,
 }
 
+impl GraphInfo {
+    /// A copy of `graph` as ComfyUI runs it: its node replacements applied for the classes
+    /// ComfyUI doesn't have, each only to a class it has (review M9), as ComfyUI applies them;
+    /// with each `(old, new)` class pair applied, in node order.
+    pub(crate) fn replaced(&self, graph: &Value) -> (Value, Vec<(String, String)>) {
+        let missing_classes: serde_json::Map<String, Value> = self
+            .replacements
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(class, _)| self.object_info.get(class.as_str()).is_none())
+            .filter(|(_, entry)| {
+                super::graph::replacement_class(entry)
+                    .is_some_and(|new| self.object_info.get(new).is_some())
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut replaced = graph.clone();
+        let applied =
+            super::graph::apply_node_replacements(&mut replaced, &Value::Object(missing_classes));
+        (replaced, applied)
+    }
+}
+
 impl Comfy {
     pub(crate) fn new(
         env: &Env,
@@ -290,6 +367,8 @@ impl Comfy {
                 freed: false,
             }),
             output: Arc::default(),
+            errors: Arc::default(),
+            exit: Mutex::new(None),
             start_cancel: Mutex::new(stopped.child_token()),
             stopped,
             suite,
@@ -303,6 +382,9 @@ impl Comfy {
             graph_info: tokio::sync::Mutex::new(None),
             inventory: Mutex::new(None),
             last_inventory: Mutex::new(None),
+            capture: Mutex::new(None),
+            stored_capture: tokio::sync::OnceCell::new(),
+            stored_files: tokio::sync::OnceCell::new(),
             catalogue: Mutex::new(None),
         })
     }
@@ -424,6 +506,10 @@ impl Comfy {
         });
     }
 
+    pub(crate) fn config_unread(&self) -> bool {
+        self.config_error.is_some()
+    }
+
     pub(crate) fn config(&self) -> Option<&ComfyConfig> {
         self.config.as_ref()
     }
@@ -508,7 +594,7 @@ impl Comfy {
         });
         tracing::info!(catalogue = ?found, settled = answer.is_some(), "ComfyUI's asset catalogue was probed");
         if found != Catalogue::Unknown {
-            self.publish("status");
+            self.publish(Announce::Status);
         }
     }
 
@@ -522,16 +608,21 @@ impl Comfy {
         }
     }
 
-    fn publish(&self, kind: &str) {
-        let status = serde_json::to_value(self.status()).unwrap_or(Value::Null);
-        self.events
-            .publish(TOPIC, json!({"kind": kind, "engine": status}));
+    fn publish(&self, kind: Announce) {
+        let engine = serde_json::to_value(self.status()).unwrap_or(Value::Null);
+        // One literal per kind, so the event registry's scan sees each (PDF-R4).
+        let data = match kind {
+            Announce::Status => json!({"kind": "status", "engine": engine}),
+            Announce::OutsideJob => json!({"kind": "outside_job", "engine": engine}),
+            Announce::RestartNeeded => json!({"kind": "restart_needed", "engine": engine}),
+        };
+        self.events.publish(TOPIC, data);
     }
 
     /// Sets what `engines.status` shows; a change is published.
     fn set_view(&self, v: View) {
         if self.store_view(v) {
-            self.publish("status");
+            self.publish(Announce::Status);
         }
     }
 
@@ -573,7 +664,7 @@ impl Comfy {
             && old.class == EngineClass::Owned
             && self.outside.clear();
         if outside_cleared {
-            self.publish("outside_job");
+            self.publish(Announce::OutsideJob);
         }
         if session || outside_cleared {
             self.push_engine_state();
@@ -675,19 +766,42 @@ impl Comfy {
         *lock(&self.last_inventory) = Some(inventory.clone());
         if epoch == self.ready_epoch() {
             *lock(&self.inventory) = Some((epoch, inventory));
-            self.publish("status");
+            self.publish(Announce::Status);
         }
     }
 
     /// The inventory job kept an environment capture: `engines.environment` has something new,
     /// after the engine's own `ready` event.
     pub(crate) fn capture_kept(&self) {
-        self.publish("status");
+        self.publish(Announce::Status);
     }
 
     /// The newest inventory of this core run, even of an engine that has stopped since.
     pub(crate) fn last_inventory(&self) -> Option<Arc<Inventory>> {
         lock(&self.last_inventory).clone()
+    }
+
+    /// Keeps the environment capture the inventory job took (an [`super::EnvCapture`] as
+    /// JSON), whether or not it was stored: the environment record shares it.
+    pub(crate) fn set_capture(&self, capture: Value) {
+        *lock(&self.capture) = Some(Arc::new(capture));
+    }
+
+    /// The newest environment capture of this core run, if one was taken.
+    pub(crate) fn capture(&self) -> Option<Arc<Value>> {
+        lock(&self.capture).clone()
+    }
+
+    /// The newest capture the suite `state.db` keeps, read once per core run.
+    pub(crate) fn stored_capture(&self) -> &tokio::sync::OnceCell<Option<Value>> {
+        &self.stored_capture
+    }
+
+    /// The model files and hashes the suite `state.db` keeps, read once per core run.
+    pub(crate) fn stored_files(
+        &self,
+    ) -> &tokio::sync::OnceCell<Arc<Vec<super::inventory::ModelFile>>> {
+        &self.stored_files
     }
 
     /// The inventory refreshed since the engine last became ready, if any.
@@ -727,6 +841,25 @@ impl Comfy {
         });
         *cached = Some((epoch, info.clone()));
         Ok(info)
+    }
+
+    /// The [`GraphInfo`] a job's environment record applies to its graph (diagnostics,
+    /// QA-110): this readiness epoch's, read now when ComfyUI is ready and it hasn't been
+    /// (the prompt's checks then use the same), else the newest this core run read; `None`
+    /// before any.
+    pub(crate) async fn graph_info_for_record(&self) -> Option<Arc<GraphInfo>> {
+        let (_, ready) = *self.ready.borrow();
+        if ready
+            && let Some(client) = &self.client
+            && let Ok(info) = self.graph_info(client).await
+        {
+            return Some(info);
+        }
+        self.graph_info
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, info)| info.clone())
     }
 
     /// A new call id (`c_<16 hex>`) for a usage draft no tool call made.
@@ -784,7 +917,7 @@ impl Comfy {
             )
             .await;
         if changed {
-            self.publish("outside_job");
+            self.publish(Announce::OutsideJob);
             self.push_engine_state();
         }
         // The open `outside_paid` row is the write-ahead record (ruling P3-R27): the line, then
@@ -797,6 +930,12 @@ impl Comfy {
                 .await
             {
                 Ok(()) => {
+                    self.events.diagnostics_sink().passed(
+                        &codes::CORE_RECORD_FAILED,
+                        PlaceComponent::Process,
+                        CORE_PROCESS,
+                        Op::of("engines.record_outside_usage"),
+                    );
                     if let Err(e) =
                         super::outside::mark_recorded(&self.suite, &u.prompt_id, now).await
                     {
@@ -805,6 +944,14 @@ impl Comfy {
                 }
                 Err(e) => {
                     tracing::error!(code = %e.code, error = %e.message, "a paid outside prompt's usage line could not be written; the next core writes it");
+                    let sink = self.events.diagnostics_sink();
+                    sink.report(
+                        &codes::CORE_RECORD_FAILED,
+                        PlaceComponent::Process,
+                        CORE_PROCESS, Op::of("engines.record_outside_usage"),
+                        &format!("The usage of a paid prompt run outside the suite could not be written down; the next start writes it: {}", e.message),
+                        json!({"code": e.code}),
+                    );
                 }
             }
         }
@@ -840,7 +987,7 @@ impl Comfy {
 
     pub(crate) fn set_restart_needed(&self) {
         self.restart_needed.store(true, Ordering::SeqCst);
-        self.publish("restart_needed");
+        self.publish(Announce::RestartNeeded);
     }
 
     fn configured(&self) -> Result<(&ComfyConfig, &ComfyClient), ErrorBody> {
@@ -946,7 +1093,15 @@ impl Comfy {
                     v.state = EngineState::Unreachable;
                     self.set_view(v);
                 } else {
-                    tracing::warn!(error = %e, "the owned ComfyUI has exited");
+                    // The `engine_exited` detector reports it (QA-109): the finding is its
+                    // record, with the exit code and the last lines of the error output.
+                    let code = owned.launcher.exit_code().ok().flatten();
+                    // The error output's last lines are read to the pipes' end first, briefly.
+                    let mut done = owned.output_done.clone();
+                    let _ = tokio::time::timeout(OUTPUT_DRAIN, done.changed()).await;
+                    tracing::info!(error = %e, code, "the owned ComfyUI has exited");
+                    let lines = lock(&self.errors).iter().cloned().collect();
+                    self.record_exit(ExitKind::Owned { code, lines });
                     if let Some(owned) = ops.take() {
                         end(owned).await;
                     }
@@ -1004,6 +1159,7 @@ impl Comfy {
             if gone && seen.listener.is_some() {
                 *seen = AttachedSeen::default();
                 self.restart_needed.store(false, Ordering::SeqCst);
+                self.record_exit(ExitKind::Attached);
             }
             gone
         };
@@ -1019,7 +1175,7 @@ impl Comfy {
         }
         // Its outside prompts went with it (review M5: not at the first missed answer).
         if gone && self.outside.clear() {
-            self.publish("outside_job");
+            self.publish(Announce::OutsideJob);
         }
     }
 
@@ -1186,6 +1342,7 @@ impl Comfy {
                 )
             })?;
         lock(&self.output).clear();
+        lock(&self.errors).clear();
         let owned = self.launch(python, args, root, config.engine_env())?;
         let pid = owned.launcher.pid();
         tracing::info!(pid, port = config.port, "the owned ComfyUI is starting");
@@ -1247,27 +1404,65 @@ impl Comfy {
             cwd: root,
             env,
         };
-        let launcher = spawn_engine(&request, &job, self.output_sink()).map_err(|e| {
+        let (on_line, output_done) = self.output_sink();
+        let launcher = spawn_engine(&request, &job, on_line).map_err(|e| {
             start_failed(
-                format!("{} could not be started: {e}", request.exe.display()),
+                format!(
+                    "ComfyUI could not be started ({e}): {}",
+                    request.exe.display()
+                ),
                 Vec::new(),
             )
         })?;
-        Ok(Owned { job, launcher })
+        Ok(Owned {
+            job,
+            launcher,
+            output_done,
+        })
     }
 
     /// Each output line into the core's log (ARCH-119) and the last [`OUTPUT_TAIL`] into the
     /// start's tail.
-    fn output_sink(&self) -> OnLine {
+    /// The error output's last [`ERROR_TAIL`] lines too, paths removed (an exit keeps them).
+    /// The receiver is closed when the sink is dropped: both readers have ended.
+    fn output_sink(&self) -> (OnLine, tokio::sync::watch::Receiver<()>) {
         let tail = self.output.clone();
-        Box::new(move |stream: &str, line: &str| {
+        let errors = self.errors.clone();
+        let (open, output_done) = tokio::sync::watch::channel(());
+        // The profile folder's forms, worked out once for the engine's run.
+        let profile = Profile::of(Some(&self.env.user_profile().display().to_string()));
+        let sink: OnLine = Box::new(move |stream: &str, line: &str| {
+            // Held by the sink, so it drops, closing `output_done`, with the readers' last use.
+            let _open = &open;
             tracing::info!(target: "engine.comfyui", stream, "{line}");
-            let mut tail = lock(&tail);
-            if tail.len() == OUTPUT_TAIL {
-                tail.pop_front();
+            {
+                let mut tail = lock(&tail);
+                if tail.len() == OUTPUT_TAIL {
+                    tail.pop_front();
+                }
+                tail.push_back(line.to_string());
             }
-            tail.push_back(line.to_string());
-        })
+            if stream == "stderr" {
+                let mut errors = lock(&errors);
+                if errors.len() == ERROR_TAIL {
+                    errors.pop_front();
+                }
+                errors.push_back(without_paths(line, &profile));
+            }
+        });
+        (sink, output_done)
+    }
+
+    /// Records an exit the suite didn't cause, the newest ([`EngineExit`]).
+    fn record_exit(&self, how: ExitKind) {
+        let mut exit = lock(&self.exit);
+        let seq = exit.as_ref().map_or(1, |e| e.seq + 1);
+        *exit = Some(EngineExit { seq, how });
+    }
+
+    /// The newest exit the suite didn't cause, this core run (the `engine_exited` detector).
+    pub(crate) fn last_exit(&self) -> Option<EngineExit> {
+        lock(&self.exit).clone()
     }
 
     fn output_tail(&self) -> Vec<String> {
@@ -1495,6 +1690,18 @@ fn version_of(stats: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `line` with each path left out (QA-109: an exit's last lines name no folder), by the one
+/// rule the core and the apps share ([`lil_platform::path_text::without_paths`]): the
+/// user-profile folder in each of its forms (`profile`) goes whole, a profile name with spaces
+/// too, and each path, a relative one among them, becomes `<path>` up to the next clear break
+/// (the rule cuts when unsure: a quote or bracket a name may hold is no break); the words
+/// before a rooted path, the text after a `"` that ends a path, and a web address's scheme and
+/// host stay. Public for the tests that feed an engine's error line through it.
+#[doc(hidden)]
+pub fn without_paths(line: &str, profile: &Profile) -> String {
+    lil_platform::path_text::without_paths(line, profile)
+}
+
 /// Ends every process of an owned engine and waits (at most [`STOP_TIMEOUT`]) until each has
 /// exited. Termination is asynchronous, so the wait is on each process itself (handles opened
 /// before the job is ended, so no pid can be reused meanwhile), not on the job's list. Dropping
@@ -1605,6 +1812,56 @@ fn start_failed(message: String, tail: Vec<String>) -> ErrorBody {
 mod tests {
     use std::collections::BTreeMap;
 
+    /// An exit's last lines name no folder (QA-109): every path goes, in any spelling, up to
+    /// the next clear break, and the text before it and after a `"` that ends it stays; a web
+    /// address with nothing after its host stays.
+    #[test] // spec: QA-109
+    fn without_paths_leaves_out_every_path() {
+        let profile = |dir: &str| Profile::with_forms(Some(dir), |_| None, |_| None);
+        let fake = profile(r"C:\Users\Fake");
+        let without_paths = |line: &str| super::without_paths(line, &fake);
+        assert_eq!(
+            without_paths(r#"  File "C:\Users\Fake\ComfyUI\main.py", line 12, in <module>"#),
+            r#"  File "<path>", line 12, in <module>"#
+        );
+        assert_eq!(
+            without_paths("OSError: [Errno 28] No space left: C:/Users/Fake/out/a.png"),
+            "OSError: [Errno 28] No space left: <path>"
+        );
+        assert_eq!(
+            without_paths(r"--output-directory=D:\models (\\nas\share\x)"),
+            "--output-directory=<path>"
+        );
+        assert_eq!(
+            without_paths("To see the GUI go to: http://127.0.0.1:8188/"),
+            "To see the GUI go to: http://127.0.0.1:8188/"
+        );
+        assert_eq!(
+            without_paths("RuntimeError: CUDA out of memory."),
+            "RuntimeError: CUDA out of memory."
+        );
+        // A profile folder with spaces goes whole, unquoted too, in any case; a quoted path
+        // with spaces is one path, and the rest of its line goes with it (a
+        // quote a name may hold ends no path).
+        let spaced = profile(r"C:\Users\Fake User");
+        assert_eq!(
+            super::without_paths(r"C:\Users\Fake User\ComfyUI\x.py", &spaced),
+            "<path>"
+        );
+        assert_eq!(
+            super::without_paths(r"error in c:\users\fake user\ComfyUI\x.py, line 3", &spaced),
+            "error in <path>"
+        );
+        assert_eq!(
+            super::without_paths(r"cwd: C:\Users\Fake User", &spaced),
+            "cwd: <path>"
+        );
+        assert_eq!(
+            without_paths(r#"can't open 'D:\My Models\a b.safetensors' now"#),
+            "can't open '<path>"
+        );
+    }
+
     /// A new fit session starts only for another known process: a lookup that finds no
     /// listener keeps the session and the pid it knew, and a first known pid joins the session
     /// it found (audit L2).
@@ -1688,7 +1945,7 @@ mod tests {
         events: &EventBus,
         rx: &mut tokio::sync::mpsc::Receiver<String>,
     ) -> Vec<String> {
-        events.publish(TOPIC, json!({"kind": "marker"}));
+        events.publish_marker(TOPIC, json!({"kind": "marker"}));
         let mut kinds = Vec::new();
         loop {
             let line = tokio::time::timeout(Duration::from_secs(30), rx.recv())

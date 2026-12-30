@@ -3031,13 +3031,10 @@ fn land_takes_the_build_record_away() {
 
 /// A scrubber that knows the name `Hidden Name`, as one that knows a profile label does.
 fn hidden_name_scrubber() -> lil_notes::Scrubber {
-    lil_notes::Scrubber::new(
-        &lil_notes::Terms {
-            names: vec!["Hidden Name".into()],
-            ..lil_notes::Terms::default()
-        },
-        None,
-    )
+    lil_notes::Scrubber::new(&lil_notes::Terms {
+        names: vec!["Hidden Name".into()],
+        ..lil_notes::Terms::default()
+    })
 }
 
 #[test] // spec: ARCH-121

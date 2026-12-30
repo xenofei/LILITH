@@ -69,6 +69,8 @@ pub struct CapsSettings {
     /// Of those, the caps set through the app in another currency than the display one: they
     /// count as exceeded until you set them again in the app ([`CapsSettings::under`]).
     pub set_again: Vec<String>,
+    /// The keys of `[caps]` that are not caps, ignored (`Caps` reports them).
+    pub ignored: Vec<String>,
 }
 
 impl Default for CapsSettings {
@@ -81,6 +83,7 @@ impl Default for CapsSettings {
             provider_monthly: BTreeMap::new(),
             invalid: Vec::new(),
             set_again: Vec::new(),
+            ignored: Vec::new(),
         }
     }
 }
@@ -102,7 +105,7 @@ impl CapsSettings {
         let suite = match SuiteToml::parse(text) {
             Ok(suite) => suite,
             Err(e) => {
-                tracing::warn!(error = %e, "suite.toml doesn't parse; the caps fail closed");
+                tracing::info!(error = %e, "suite.toml doesn't parse; the caps fail closed");
                 return CapsSettings {
                     invalid: vec![MONTHLY.to_string(), PER_CALL_MAX.to_string()],
                     ..CapsSettings::default()
@@ -126,18 +129,19 @@ impl CapsSettings {
         // A `caps` that isn't a table can't be read: what it meant is unknown, so the caps
         // fail closed rather than read as none.
         let Some(table) = caps.as_table() else {
-            tracing::warn!("suite.toml: `caps` is not a table; the caps fail closed");
+            tracing::info!("suite.toml: `caps` is not a table; the caps fail closed");
             out.invalid = vec![MONTHLY.to_string(), PER_CALL_MAX.to_string()];
             return out;
         };
         for key in table.keys() {
             if !KNOWN_KEYS.contains(&key.as_str()) {
-                tracing::warn!(key = %key, "suite.toml: [caps] has a key that is not a cap; it is ignored");
+                tracing::debug!(key = %key, "suite.toml: [caps] has a key that is not a cap; it is ignored");
+                out.ignored.push(key.clone());
             }
         }
         let usd = out.display.as_str() == "USD";
         let invalid = |name: String, out: &mut CapsSettings| {
-            tracing::warn!(cap = %name, "a cap in suite.toml doesn't parse; it counts as exceeded");
+            tracing::info!(cap = %name, "a cap in suite.toml doesn't parse; it counts as exceeded");
             out.invalid.push(name);
         };
         for (key, legacy, name) in [
@@ -273,7 +277,7 @@ impl CapsSettings {
                 continue;
             }
             if currency != self.display.as_str() {
-                tracing::warn!(cap = %name, currency = %currency, "a cap set in another currency than the display one counts as exceeded until it is set again in the app");
+                tracing::info!(cap = %name, currency = %currency, "a cap set in another currency than the display one counts as exceeded until it is set again in the app");
                 self.invalid.push(name.clone());
                 self.set_again.push(name.clone());
                 continue;

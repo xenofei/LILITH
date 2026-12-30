@@ -88,7 +88,7 @@ use lil_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, panics};
 use crate::lifecycle::IdleBlocker;
 use crate::meter::Caps;
 use crate::session::Session;
@@ -133,6 +133,15 @@ impl Ended {
 
 /// The event topic of the confirmations.
 pub const CONFIRMATIONS_TOPIC: &str = "confirmations";
+
+/// The kinds of event [`CONFIRMATIONS_TOPIC`] carries.
+#[derive(Debug, Clone, Copy)]
+enum Announce {
+    Pending,
+    Answered,
+    Expired,
+    Cancelled,
+}
 
 /// The fail point after an answer is committed and before its `answered` event.
 pub const AFTER_ANSWER: &str = "confirm.after_answer";
@@ -420,6 +429,10 @@ pub struct Confirm {
     /// When this core's confirmations started (Unix seconds, the core's clock): an app's
     /// pending confirmation made before it belongs to an earlier core run (re-check RL-1).
     started_utc: i64,
+    /// The workspaces (their ids; the suite's is [`NO_WORKSPACE`]) whose sweep failed and
+    /// hasn't since marked every due confirmation, kept only while open. The sweep runs every
+    /// second, so only each workspace's first failure after a success is reported.
+    sweep_failing: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for Confirm {
@@ -466,6 +479,7 @@ impl Confirm {
             ended: Mutex::new(Ended::default()),
             caps: std::sync::OnceLock::new(),
             end_waiters: Mutex::new(HashMap::new()),
+            sweep_failing: Mutex::new(HashSet::new()),
         })
     }
 
@@ -503,10 +517,27 @@ impl Confirm {
             return true;
         }
         let notify = self.notify.clone();
+        let sink = self.events.diagnostics_sink();
         tokio::task::spawn_blocking(move || notify.reachable())
             .await
+            .inspect(|_| {
+                sink.passed(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("confirm.notify_reachable"),
+                );
+            })
             .unwrap_or_else(|e| {
                 tracing::error!(error = %e, "reading the notification path failed");
+                sink.report(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("confirm.notify_reachable"),
+                    &format!("Reading whether a notification can reach you failed: {e}"),
+                    panics::joined(&e, serde_json::Value::Null),
+                );
                 false
             })
     }
@@ -635,11 +666,16 @@ impl Confirm {
         }
     }
 
-    fn publish(&self, kind: &str, row: &ConfirmationRow) {
-        self.events.publish(
-            CONFIRMATIONS_TOPIC,
-            json!({"kind": kind, "confirmation": row.view()}),
-        );
+    fn publish(&self, kind: Announce, row: &ConfirmationRow) {
+        let confirmation = row.view();
+        // One literal per kind, so the event registry's scan sees each (PDF-R4).
+        let data = match kind {
+            Announce::Pending => json!({"kind": "pending", "confirmation": confirmation}),
+            Announce::Answered => json!({"kind": "answered", "confirmation": confirmation}),
+            Announce::Expired => json!({"kind": "expired", "confirmation": confirmation}),
+            Announce::Cancelled => json!({"kind": "cancelled", "confirmation": confirmation}),
+        };
+        self.events.publish(CONFIRMATIONS_TOPIC, data);
         if row.state != ConfState::Pending {
             for waiter in lock(&self.end_waiters).remove(&row.id).unwrap_or_default() {
                 let _ = waiter.send(row.state);
@@ -664,6 +700,16 @@ impl Confirm {
         };
         lock(&self.end_waiters).remove(id);
         ended
+    }
+
+    /// The reporting route at the place of the workspace `id` (`"none"`: the core's own).
+    fn placed(&self, workspace: &str) -> PlacedSink {
+        let sink = self.events.diagnostics_sink();
+        if workspace == NO_WORKSPACE {
+            sink.at(PlaceComponent::Process, CORE_PROCESS)
+        } else {
+            sink.at(PlaceComponent::Workspace, workspace)
+        }
     }
 
     /// The database of the workspace `id` (`"none"`: the suite one), if it is open.
@@ -717,7 +763,13 @@ impl Confirm {
         let requested = store::request(&db, new, self.now()).await?;
         if let Some(ended) = &requested.ended {
             self.untrack(&ended.id);
-            self.publish(ended.state.wire(), ended);
+            // `store::request` ends an earlier pending row only as expired or cancelled.
+            let kind = if ended.state == ConfState::Expired {
+                Announce::Expired
+            } else {
+                Announce::Cancelled
+            };
+            self.publish(kind, ended);
         }
         self.track(&requested.row);
         if requested.inserted {
@@ -727,7 +779,7 @@ impl Confirm {
                 caller = %requested.row.caller_kind,
                 "a call waits for your confirmation"
             );
-            self.publish("pending", &requested.row);
+            self.publish(Announce::Pending, &requested.row);
             self.notify.pending(&requested.row.view());
         }
         Ok(requested.row.pending())
@@ -775,7 +827,7 @@ impl Confirm {
             {
                 if let Some(row) = store::expire_approval(db, &row.id).await? {
                     tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
-                    self.publish("expired", &row);
+                    self.publish(Announce::Expired, &row);
                 }
                 Replay::Expired
             }
@@ -795,7 +847,7 @@ impl Confirm {
             .inspect_err(|_| self.end_failed(id))?;
         if let Some(row) = ended {
             tracing::info!(confirmation = %row.id, "a confirmation expired unanswered");
-            self.publish("expired", &row);
+            self.publish(Announce::Expired, &row);
         }
         Ok(())
     }
@@ -812,7 +864,7 @@ impl Confirm {
     ) -> Result<(), StateError> {
         let row = self.row_for(r, ConfState::Approved);
         store::insert_row(db, row.clone()).await?;
-        self.publish("answered", &row);
+        self.publish(Announce::Answered, &row);
         Ok(())
     }
 
@@ -863,7 +915,7 @@ impl Confirm {
         let fail = |spec: &CodeSpec, message: String| ErrorBody::new(spec, message, &trace_id);
         let id = p.confirmation_id.clone();
         if !can_answer(by) {
-            tracing::warn!(caller = %by.caller, session = %by.id, "a toast deny from a session that can't answer; refused");
+            tracing::warn!(answered = true, caller = %by.caller, session = %by.id, "a toast deny from a session that can't answer; refused");
             return Err(fail(
                 &codes::CALLER_NOT_ALLOWED,
                 "Only the LILITH app can answer a confirmation.".into(),
@@ -910,14 +962,15 @@ impl Confirm {
         let trace_id = self.ids.id("t");
         let fail = |spec: &CodeSpec, message: String| ErrorBody::new(spec, message, &trace_id);
         let state_error = |e: &StateError| {
-            tracing::error!(error = %e, "state.db failed while answering a confirmation");
-            fail(
+            tracing::error!(answered = true, error = %e, "state.db failed while answering a confirmation");
+            ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
-                "The core's state database is not available; answer again.".into(),
+                "The core's state database is not available; answer again.",
+                &trace_id,
             )
         };
         if !can_answer(by) {
-            tracing::warn!(caller = %by.caller, session = %by.id, "a confirmation answer from a session that can't answer; refused");
+            tracing::warn!(answered = true, caller = %by.caller, session = %by.id, "a confirmation answer from a session that can't answer; refused");
             return Err(fail(
                 &codes::CALLER_NOT_ALLOWED,
                 "Only the LILITH app can answer a confirmation.".into(),
@@ -1032,10 +1085,10 @@ impl Confirm {
         self.untrack(&id);
         tracing::info!(confirmation = %id, answer = answered.state.wire(), by = %by.caller, "a confirmation was answered");
         if let Err(e) = self.failpoints.hit(AFTER_ANSWER) {
-            tracing::warn!(error = %e, "fail point confirm.after_answer: the answered event is not published");
+            tracing::info!(error = %e, "fail point confirm.after_answer: the answered event is not published");
             return Ok(answered);
         }
-        self.publish("answered", &answered);
+        self.publish(Announce::Answered, &answered);
         Ok(answered)
     }
 
@@ -1054,7 +1107,7 @@ impl Confirm {
         limit: u32,
     ) -> Result<Vec<ConfirmationRow>, ErrorBody> {
         let state_error = |e: &StateError| {
-            tracing::error!(error = %e, "state.db failed while listing confirmations");
+            tracing::error!(answered = true, error = %e, "state.db failed while listing confirmations");
             ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
                 "The core's state database is not available; list again.",
@@ -1070,7 +1123,7 @@ impl Confirm {
                 .map_err(|e| state_error(&e))?;
             for row in &expired {
                 tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
-                self.publish("expired", row);
+                self.publish(Announce::Expired, row);
             }
             let due = store::pending_due(&db, now, self.started_utc)
                 .await
@@ -1116,7 +1169,7 @@ impl Confirm {
                 self.ids.id("t"),
             )),
             Err(e) => {
-                tracing::error!(error = %e, "state.db failed while reading a confirmation");
+                tracing::error!(answered = true, error = %e, "state.db failed while reading a confirmation");
                 Err(ErrorBody::new(
                     &codes::STATE_UNAVAILABLE,
                     "The core's state database is not available; read it again.",
@@ -1146,18 +1199,33 @@ impl Confirm {
             match store::end(&db, &id, ConfState::Cancelled, None, None, None, None).await {
                 Ok(Some(row)) => {
                     tracing::info!(confirmation = %id, "an app's confirmation is cancelled: its app closed");
-                    self.publish("cancelled", &row);
+                    self.publish(Announce::Cancelled, &row);
+                    self.placed(&workspace).passed(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::of("confirm.cancel_for_session"),
+                    );
                 }
-                Ok(None) => {}
+                Ok(None) => self.placed(&workspace).passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("confirm.cancel_for_session"),
+                ),
                 Err(e) => {
                     self.end_failed(&id);
-                    tracing::warn!(confirmation = %id, error = %e, "an app's confirmation could not be cancelled")
+                    tracing::warn!(confirmation = %id, error = %e, "an app's confirmation could not be cancelled");
+                    let diagnostics = self.placed(&workspace);
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED, Op::of("confirm.cancel_for_session"),
+                        &format!("A confirmation of an app that closed could not be marked as cancelled; it is marked when a retry or a list finds it: {e}"),
+                        serde_json::json!({"confirmation": id}),
+                    );
                 }
             }
         }
     }
 
-    /// Marks the pending confirmations this core knows of whose time has passed as expired.
+    /// Marks the pending confirmations this core knows of whose time has passed as expired. A
+    /// workspace's failure is reported only when it is its first since a sweep marked every
+    /// due one of that workspace.
     pub async fn sweep(&self) {
         let now = self.now();
         let due: Vec<(String, String)> = self
@@ -1166,24 +1234,56 @@ impl Confirm {
             .filter(|(_, t)| t.expires_utc <= now)
             .map(|(id, t)| (id.clone(), t.workspace.clone()))
             .collect();
+        let mut marked = HashSet::new();
+        // Each workspace's first failure of this sweep: the confirmation and the error.
+        let mut failed: HashMap<String, (String, String)> = HashMap::new();
         for (id, workspace) in due {
             match self.db_of(&workspace) {
-                Some(db) => {
-                    if let Err(e) = self.expire(&db, &id).await {
-                        tracing::warn!(confirmation = %id, error = %e, "an expired confirmation could not be marked");
+                Some(db) => match self.expire(&db, &id).await {
+                    Ok(()) => {
+                        marked.insert(workspace);
                     }
-                }
+                    Err(e) => {
+                        tracing::debug!(confirmation = %id, error = %e, "an expired confirmation could not be marked");
+                        failed.entry(workspace).or_insert((id, e.to_string()));
+                    }
+                },
                 // Its workspace closed: the row is marked when a retry or a list finds it.
                 None => self.untrack(&id),
             }
+        }
+        for workspace in marked.iter().filter(|w| !failed.contains_key(*w)) {
+            self.placed(workspace)
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("confirm.sweep_expired"));
+        }
+        let report = {
+            let mut failing = lock(&self.sweep_failing);
+            let failed_in: HashSet<String> = failed.keys().cloned().collect();
+            let (report, next) =
+                sweep_transition(&failing, &marked, &failed_in, &|w| self.db_of(w).is_some());
+            *failing = next;
+            report
+        };
+        for workspace in report {
+            let Some((id, e)) = failed.remove(&workspace) else {
+                continue;
+            };
+            tracing::warn!(confirmation = %id, error = %e, "an expired confirmation could not be marked");
+            let diagnostics = self.placed(&workspace);
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, Op::of("confirm.sweep_expired"),
+                &format!("A confirmation whose time passed could not be marked as expired; it is marked when a retry or a list finds it: {e}"),
+                serde_json::json!({"confirmation": id}),
+            );
         }
     }
 
     /// Learns the pending confirmations of `db` (the suite database, or an open workspace's),
     /// as a core does at start: an agent's survive a restart (the agent retries with its
     /// token); an app's made in an earlier core run are cancelled ([`Confirm::made_in_an_earlier_run`]);
-    /// a `core/drain` of an earlier run is ended as expired (approving it would drain nothing:
-    /// its waiter ended with that run; ARCH-023). Returns how many stay pending.
+    /// a `core/drain` or `diagnostics.fix` of an earlier run is ended as expired (approving it
+    /// would do nothing: its waiter ended with that run; ARCH-023, QA-112).
+    /// Returns how many stay pending.
     ///
     /// # Errors
     /// The database failed.
@@ -1195,7 +1295,7 @@ impl Confirm {
                 self.cancel_earlier_run(db, row).await?;
                 continue;
             }
-            if row.tool == lil_protocol::method::DRAIN
+            if [lil_protocol::method::DRAIN, "diagnostics.fix"].contains(&row.tool.as_str())
                 && row.created_utc < self.started_utc
                 && !self.tracked().contains_key(&row.id)
             {
@@ -1234,7 +1334,7 @@ impl Confirm {
         lock(&self.ended).add(&row.id);
         if let Some(ended) = &ended {
             tracing::info!(confirmation = %row.id, "an app's confirmation of an earlier core run is cancelled");
-            self.publish("cancelled", ended);
+            self.publish(Announce::Cancelled, ended);
         }
         Ok(ended)
     }
@@ -1350,12 +1450,48 @@ fn raise_params(to: &RaiseTo) -> Option<CapsSetParams> {
     })
 }
 
+/// One expiry sweep's step of the per-workspace failure latch: given the workspaces whose
+/// sweep is `failing` (failed and hasn't since succeeded), those where this sweep `marked` a
+/// due confirmation, and those where it `failed` to mark one, returns the workspaces whose
+/// failure is reported now (the ones not already failing, sorted) and the new failing set. A
+/// workspace leaves the set when this sweep marked one of its confirmations and none failed,
+/// or when it is no longer `open` (it closed, so its confirmations are no longer swept).
+fn sweep_transition(
+    failing: &HashSet<String>,
+    marked: &HashSet<String>,
+    failed: &HashSet<String>,
+    open: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, HashSet<String>) {
+    let mut report: Vec<String> = failed.difference(failing).cloned().collect();
+    report.sort();
+    let next = failing
+        .union(failed)
+        .filter(|w| (failed.contains(*w) || !marked.contains(*w)) && open(w))
+        .cloned()
+        .collect();
+    (report, next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A `Confirm` over a fresh suite database, and the env it lives in.
-    fn confirm() -> (Arc<Confirm>, lil_testkit::TestEnv) {
+    /// A `Confirm` over a fresh suite database, and the env it lives in. The fields drop in
+    /// order: the `Confirm`, which holds `state.db` open, before the env removes its folder.
+    struct Fixture {
+        confirm: Arc<Confirm>,
+        env: lil_testkit::TestEnv,
+    }
+
+    impl std::ops::Deref for Fixture {
+        type Target = Arc<Confirm>;
+
+        fn deref(&self) -> &Arc<Confirm> {
+            &self.confirm
+        }
+    }
+
+    fn confirm() -> Fixture {
         let env = lil_testkit::TestEnv::new();
         let states = Arc::new(
             StateRegistry::open(&env.env, Arc::new(|what: &str| panic!("fatal: {what}"))).unwrap(),
@@ -1372,7 +1508,19 @@ mod tests {
             McpConfirmation::Core,
             FailPoints::none(),
         );
-        (confirm, env)
+        Fixture { confirm, env }
+    }
+
+    /// A test over the fixture leaves nothing of its folder: the `Confirm`, which holds the
+    /// suite's `state.db` open, goes before the env removes the folder.
+    #[test] // spec: QA-040
+    fn a_test_over_the_fixture_leaves_no_folder_behind() {
+        let root = {
+            let c = confirm();
+            assert!(c.track(&row("cf_1")));
+            c.env.root().to_path_buf()
+        };
+        assert!(!root.exists(), "{} was left behind", root.display());
     }
 
     /// ARCH-025 (the pending list's pages): the expired rows are ended before the rows are
@@ -1381,7 +1529,7 @@ mod tests {
     /// newest just expired, pages of 100: 101 rows, each once.
     #[tokio::test] // spec: ARCH-025, CORE-115
     async fn every_pending_row_left_after_an_expiry_is_reached_through_the_cursor() {
-        let (confirm, _env) = confirm();
+        let confirm = confirm();
         let now = confirm.now();
         let db = confirm.states.writable_dbs()[0].1.clone();
         let mut want = Vec::new();
@@ -1594,7 +1742,7 @@ mod tests {
     /// is put back (P4a-R9).
     #[test] // spec: APP-022, ARCH-053
     fn a_toast_token_is_taken_once_and_restored_after_a_failed_deny() {
-        let (c, _env) = confirm();
+        let c = confirm();
         c.track(&row("cf_1"));
         c.track(&row("cf_2"));
         assert!(c.bind_toast_token("cf_1", "a".repeat(32)));
@@ -1623,5 +1771,47 @@ mod tests {
         c.end_failed("cf_3");
         assert!(c.track(&row("cf_3")), "still pending");
         assert!(same_token("ab", "ab") && !same_token("ab", "ac") && !same_token("ab", "abc"));
+    }
+
+    /// The expiry sweep's latch is kept per workspace: one workspace that keeps failing
+    /// doesn't hide another's first failure, and a clean sweep that marked something lets a
+    /// workspace report again.
+    #[test] // spec: QA-106
+    fn the_sweep_reports_each_workspaces_first_failure_after_a_success() {
+        let set =
+            |ws: &[&str]| -> HashSet<String> { ws.iter().map(|w| (*w).to_string()).collect() };
+        let none = set(&[]);
+        let all_open = |_: &str| true;
+        let failing = none.clone();
+
+        // A fails twice: reported the first time only.
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A"]), &all_open);
+        assert_eq!(report, ["A"]);
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A"]), &all_open);
+        assert!(report.is_empty(), "{report:?}");
+
+        // B then fails while A still does: B is reported, A isn't again.
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A", "B"]), &all_open);
+        assert_eq!(report, ["B"]);
+        assert_eq!(failing, set(&["A", "B"]));
+
+        // A has a clean sweep that marked something: it leaves the set; B stays.
+        let (report, failing) = sweep_transition(&failing, &set(&["A"]), &none, &all_open);
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(failing, set(&["B"]));
+
+        // A sweep that marked one of B's but failed another keeps B in the set.
+        let (_, failing) = sweep_transition(&failing, &set(&["B"]), &set(&["B"]), &all_open);
+        assert_eq!(failing, set(&["B"]));
+
+        // A fails again: reported again.
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A"]), &all_open);
+        assert_eq!(report, ["A"]);
+        assert_eq!(failing, set(&["A", "B"]));
+
+        // B closes while failing: the next sweep drops it, and A stays.
+        let (report, failing) = sweep_transition(&failing, &none, &none, &|w| w != "B");
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(failing, set(&["A"]));
     }
 }

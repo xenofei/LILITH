@@ -53,9 +53,10 @@ use lil_platform::process::{
 };
 use lil_protocol::codes::{CORE_DRAINING, PROTOCOL_INCOMPATIBLE, WORKSPACE_UNKNOWN};
 use lil_protocol::{
-    CAPABILITIES, DrainResult, HelloParams, HelloResult, NO_WORKSPACE, Outcome, ProveParams,
-    RpcError, SubscribeParams, SubscribeResult, ToolCallParams, ToolDescriptor, ToolOutput,
-    ToolsListResult, UnsubscribeParams, UnsubscribeResult, method, rpc_code, schema_hash,
+    ALL_TOPICS, CAPABILITIES, DrainResult, HelloParams, HelloResult, NO_WORKSPACE, Outcome,
+    PingResult, ProveParams, RpcError, SubscribeParams, SubscribeResult, ToolCallParams,
+    ToolDescriptor, ToolOutput, ToolsListResult, UnsubscribeParams, UnsubscribeResult, method,
+    rpc_code, schema_hash, takes_all_topics,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -228,6 +229,18 @@ impl Client {
         decode(result, method)
     }
 
+    /// `core/ping` (Appendix M "`core/ping`", PDF-R16): the cheap read of "Not answering",
+    /// which the core answers on the connection's own task. Send it only to a core that shares
+    /// `diagnostics.v1`; an older one answers -32601 ([`ClientError::Protocol`]).
+    pub async fn ping(&self) -> Result<(), ClientError> {
+        let result = self.conn.call(method::PING, json!({})).await?;
+        match decode::<PingResult>(result, method::PING)? {
+            Outcome::Ok(PingResult {}) => Ok(()),
+            Outcome::Error { error } => Err(ClientError::Refused(error)),
+            Outcome::PendingConfirmation(_) => Err(unexpected_pending(method::PING)),
+        }
+    }
+
     /// `backup/password` (protocol 1.5, Appendix L): the repository password of `destination`,
     /// which the core gives only to a `cli` session whose process restic started for an
     /// operation of the core that is open. A refusal (`caller.not_allowed`) is an error
@@ -315,13 +328,28 @@ impl Client {
         &self.conn
     }
 
+    /// `topics` as this connection's core takes them: `*` only from
+    /// [`lil_protocol::ALL_TOPICS_SINCE`] (an older core would refuse the whole call).
+    fn on_the_wire(&self, mut topics: Vec<String>) -> Vec<String> {
+        if !takes_all_topics(&self.hello.protocol) {
+            topics.retain(|t| t != ALL_TOPICS);
+        }
+        topics
+    }
+
     /// `lil/subscribe` on this connection with no stream of its own: the events reach every
-    /// sink that wants them (the session's).
+    /// sink that wants them (the session's). `*` isn't sent to a core older than
+    /// [`lil_protocol::ALL_TOPICS_SINCE`] (nothing is answered for it); nothing left to send
+    /// answers at once.
     pub(crate) async fn subscribe_only(
         &self,
         topics: Vec<String>,
         since_seq: BTreeMap<String, u64>,
     ) -> Result<SubscribeResult, ClientError> {
+        let topics = self.on_the_wire(topics);
+        if topics.is_empty() {
+            return Ok(SubscribeResult { topics: Vec::new() });
+        }
         let params = SubscribeParams { topics, since_seq };
         let result = self.conn.call(method::SUBSCRIBE, to_value(&params)).await?;
         match decode::<SubscribeResult>(result, method::SUBSCRIBE)? {
@@ -331,8 +359,12 @@ impl Client {
         }
     }
 
-    /// `lil/unsubscribe` on this connection.
+    /// `lil/unsubscribe` on this connection; as [`Client::subscribe_only`] for `*`.
     pub(crate) async fn unsubscribe_only(&self, topics: Vec<String>) -> Result<(), ClientError> {
+        let topics = self.on_the_wire(topics);
+        if topics.is_empty() {
+            return Ok(());
+        }
         let params = UnsubscribeParams { topics };
         let result = self
             .conn
@@ -915,7 +947,7 @@ fn unexpected_pending(method: &str) -> ClientError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use lil_protocol::CallerKind;
@@ -1007,13 +1039,24 @@ mod tests {
 
     /// A client connected to a fake server on a pipe of its own, named after `label`.
     async fn fake_pair(label: &str) -> (Client, NamedPipeServer) {
+        fake_pair_sharing(label, fake_hello().capabilities).await
+    }
+
+    /// [`fake_pair`], the fake server sharing `capabilities`.
+    pub(crate) async fn fake_pair_sharing(
+        label: &str,
+        capabilities: Vec<String>,
+    ) -> (Client, NamedPipeServer) {
         let name = format!(r"\\.\pipe\lil-client-unit-{}-{label}", std::process::id());
         let server = lil_platform::pipe::create_instance(&name, true).expect("fake server");
         let pipe = open_client(&name).expect("open the fake server");
         server.connect().await.expect("accept");
         let client = Client {
             conn: Conn::start(pipe),
-            hello: fake_hello(),
+            hello: HelloResult {
+                capabilities,
+                ..fake_hello()
+            },
             proof_warning: None,
         };
         (client, server)

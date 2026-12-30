@@ -24,10 +24,10 @@ use lil_core::tools::workspace_tools::{
 };
 use lil_core::workspace::{Access, WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
-use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
+use lil_platform::fs::{FileIdentity, Probe, Share, SystemProbe, VolumeInfo};
 use lil_platform::{Clock, Env};
 use lil_testkit::files::{sha256_file, write_file};
-use lil_testkit::{FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
+use lil_testkit::{FakeClock, HandleHolder, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -741,6 +741,122 @@ fn set_default_closes_the_old_workspace() {
     drop(open);
     rt.block_on(hub.close_all());
     states.close();
+}
+
+/// Two switches at once are told in the order `suite.toml` took them, and the second's workspace
+/// ends open and the default. The first is held as its registration is written; the second goes
+/// back to the old default, which it would still read as the default, and say nothing, if it
+/// didn't wait for the first. A create that makes its workspace the default waits the same way.
+#[test] // spec: ARCH-032, ARCH-090
+fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
+    let env = TestEnv::new();
+    let (a, b) = (env.make_workspace("a"), env.make_workspace("b"));
+    env.register_workspace(&a, true);
+    env.register_workspace(&b, false);
+    let fp = FailPoints::none();
+    let core = core_with(&env, Arc::new(SystemProbe), fp.clone());
+    // The hub's own write of a workspace's id into `suite.toml` comes with its open: done first.
+    session(&env, &a).tool_ok("test.echo", json!({"text": "x"}), None);
+    let hub = core.core().hub().clone();
+    let mut watcher = none(&env);
+    let sub = watcher.call("lil/subscribe", json!({"topics": ["workspace"]}));
+    assert_eq!(sub["result"]["status"], "ok", "{sub}");
+    let mut told = || {
+        let event = watcher.next_event(DEADLINE).expect("a workspace event");
+        assert_eq!(event["data"]["kind"], "default_changed", "{event}");
+        event["data"]["path"].as_str().unwrap().to_string()
+    };
+    let shown = |ws: &Path| canonical(ws).display().to_string();
+    let new = env.root().join("new");
+
+    for (first, first_args) in [
+        ("workspace.set_default", json!({"path": arg(&b)})),
+        (
+            "workspace.create",
+            json!({"path": arg(&new), "default": true}),
+        ),
+    ] {
+        // Only the first write of `suite.toml` from here is held.
+        let (held, go) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        {
+            let (held, go) = (held.clone(), go.clone());
+            fp.on(
+                "store.suite_toml",
+                Box::new(move || {
+                    if held.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::task::block_in_place(|| {
+                            let until = Instant::now() + DEADLINE;
+                            while go.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        });
+                    }
+                    Ok(())
+                }),
+            );
+        }
+        let mut one = none(&env);
+        send_call(&mut one, 1, first, first_args, &key());
+        let until = Instant::now() + DEADLINE;
+        while held.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "{first}: its registration starts");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut two = none(&env);
+        send_call(
+            &mut two,
+            2,
+            "workspace.set_default",
+            json!({"path": arg(&a)}),
+            &key(),
+        );
+        // Time for the second to get as far as it can.
+        std::thread::sleep(Duration::from_millis(500));
+        go.store(1, Ordering::SeqCst);
+        for (pipe, id) in [(&mut one, 1), (&mut two, 2)] {
+            let answer = response_for(pipe, id);
+            assert_eq!(answer["status"], "ok", "{first}: {answer}");
+        }
+        let target = if first == "workspace.create" {
+            &new
+        } else {
+            &b
+        };
+        assert_eq!([told(), told()], [shown(target), shown(&a)], "{first}");
+        assert_eq!(registration(&env, &a), (true, true), "{first}");
+        assert_eq!(hub.default_id(), Some(env.workspace_id(&a)), "{first}");
+        session(&env, &a).tool_ok("test.echo", json!({"text": "x"}), None);
+        let open: Vec<String> = hub.opened().iter().map(|o| o.ws.id.clone()).collect();
+        assert_eq!(open, [env.workspace_id(&a)], "{first}: only the default");
+    }
+}
+
+/// The old default is let go of too when its folder can't be found any more, so that it counts as
+/// no default: its `core.lock` is free after the switch.
+#[test] // spec: ARCH-028, ARCH-090
+fn set_default_closes_an_old_workspace_whose_folder_is_gone() {
+    let env = TestEnv::new();
+    let (a, b) = (env.make_workspace("a"), env.make_workspace("b"));
+    env.register_workspace(&a, true);
+    let core = core(&env);
+    drop(session(&env, &a));
+    let hub = core.core().hub().clone();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + DEADLINE;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("the default opens", &|| !hub.opened().is_empty());
+    // An open workspace's folder can't be moved away here, so `suite.toml` names one that isn't.
+    env.suite_toml_set(&format!("default_workspace = '{}'", arg(&a.join("gone"))));
+
+    let mut admin = none(&env);
+    let args = json!({"path": arg(&b)});
+    admin.tool_ok("workspace.set_default", args, Some(&key()));
+    // The core's own start may still hold it for a moment.
+    until("the old workspace is let go of", &|| lock_is_free(&a));
 }
 
 /// Carry (Task 7): a workspace the hub let go of while a call held it, opened again in the
@@ -1553,6 +1669,11 @@ fn an_interrupted_legacy_rename_is_finished_by_the_next_offer() {
         .unwrap()
         .replace("\"ww://", "\"lil://");
     write_file(&era.manifest, manifest.as_bytes());
+    // An asset whose manifest nobody can check is named whatever is found and renamed.
+    let broken = era
+        .ws
+        .join("projects\\kites\\assets\\torn\\torn.manifest.json");
+    write_file(&broken, b"{ not json");
     env.register_workspace(&era.ws, true);
     let _core = core(&env);
 
@@ -1566,16 +1687,19 @@ fn an_interrupted_legacy_rename_is_finished_by_the_next_offer() {
     assert_eq!(state, "problem", "{out}");
     assert!(detail.contains("worldwright.yaml"), "{detail}");
     assert!(
-        !detail.contains("state.json") && !detail.contains("manifest"),
+        !detail.contains("state.json") && !detail.contains("kite_red"),
         "{detail}"
     );
+    assert!(detail.contains("torn/torn.manifest.json"), "{detail}");
 
     let out = s.tool_ok(
         "workspace.doctor",
         json!({"fix": false, "offers": ["legacy_names"]}),
         Some(&key()),
     );
-    assert_eq!(doctor_check(&out, "legacy.names").0, "fixed", "{out}");
+    let (state, detail) = doctor_check(&out, "legacy.names");
+    assert_eq!(state, "fixed", "{out}");
+    assert!(detail.contains("torn/torn.manifest.json"), "{detail}");
     assert!(era.ws.join(WORKSPACE_FILE).is_file() && !era.file.exists());
     assert_eq!(read_bytes(&era.manifest), manifest.as_bytes());
 }
@@ -1679,7 +1803,7 @@ fn a_cloud_only_manifest_is_skipped_and_the_rest_is_renamed() {
     );
     assert_eq!(doctor_check(&out, "legacy.names").0, "fixed", "{out}");
     let (state, detail) = doctor_check(&out, "legacy.unreadable");
-    assert_eq!(state, "skipped", "{out}");
+    assert_eq!(state, "info", "{out}");
     assert!(detail.contains("kite_cloud.manifest.json"), "{detail}");
     assert!(detail.contains("make them available offline"), "{detail}");
     assert_eq!(read_bytes(&cloud), cloud_text.as_bytes(), "never edited");
@@ -1687,6 +1811,12 @@ fn a_cloud_only_manifest_is_skipped_and_the_rest_is_renamed() {
     assert!(era.ws.join(".lilith").join("state.json").is_file());
     let manifest = String::from_utf8(read_bytes(&era.manifest)).unwrap();
     assert!(manifest.contains("\"ref\": \"lil://"), "{manifest}");
+
+    // Every other name is new now, but the old one may still be in the one nobody could read.
+    let out = s.tool_ok("workspace.doctor", json!({"fix": false}), Some(&key()));
+    let (state, detail) = doctor_check(&out, "legacy.names");
+    assert_eq!(state, "skipped", "{out}");
+    assert!(detail.contains("1 manifest"), "{detail}");
 }
 
 /// Arms `store.replace` to fail while `armed` holds and `when()` is true; the hook runs before
@@ -2659,6 +2789,59 @@ fn filling_of(local: &Path) -> PathBuf {
         "{}.filling",
         local.file_name().unwrap().to_string_lossy()
     ))
+}
+
+/// A failed fill can't remove its temporary folder: another workspace's fill tells nothing of it,
+/// and once the workspace's own next fill has removed it, the finding is verified, with no further
+/// fill.
+#[test] // spec: QA-114, OPS-087
+fn a_failed_fills_temporary_folder_is_verified_gone_by_the_next_fill() {
+    let env = TestEnv::new();
+    let (ws, _) = restored(&env, "beside");
+    let local = env.workspace_local_dir(&ws);
+    let in_use = Arc::new(Mutex::new(None));
+    let fp = FailPoints::none();
+    {
+        let (in_use, fills) = (in_use.clone(), AtomicU64::new(0));
+        let file = filling_of(&local).join("snapshots").join("s1");
+        fp.on(
+            "restore.before_fill_rename",
+            Box::new(move || {
+                if fills.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Ok(());
+                }
+                *in_use.lock().unwrap() = Some(HandleHolder::hold(&file, Share::None));
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }),
+        );
+    }
+    let _core = core_with(&env, Arc::new(SystemProbe), fp);
+    let mut pipe = none(&env);
+    let out = create(&mut pipe, json!({"path": arg(&ws), "default": false}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert!(filling_of(&local).exists(), "it is in use");
+    let listed = pipe.tool_ok("diagnostics.findings", json!({}), None);
+    let mut found = listed["findings"].as_array().unwrap().iter();
+    let id = found
+        .find(|f| f["code"] == "core.upkeep_failed")
+        .unwrap_or_else(|| panic!("{listed}"))["id"]
+        .clone();
+    pipe.tool_ok("diagnostics.mark_fixed", json!({"id": id}), Some(&key()));
+
+    let mut fill = |ws: &Path| {
+        let args = json!({"path": arg(ws)});
+        let out = pipe.tool("workspace.set_default", args, Some(&key()));
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(env.workspace_local_dir(ws).exists(), "it was filled");
+        let now = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
+        now["finding"]["state"].clone()
+    };
+    let (other, _) = restored(&env, "another");
+    assert_eq!(fill(&other), "verifying");
+    assert!(filling_of(&local).exists(), "it is still there");
+    *in_use.lock().unwrap() = None;
+    assert_eq!(fill(&ws), "verified_fixed");
+    assert!(!filling_of(&local).exists());
 }
 
 /// A restored workspace whose local data fill fails part way leaves no local data folder and

@@ -498,6 +498,198 @@ async fn purge_of_a_read_only_payload_succeeds() {
     assert!(!entry_dir(&ws, &record).exists());
 }
 
+/// The entry folders under `.trash` that have no `restore.json`: an entry left so is never
+/// listed again, so never purged.
+fn entries_without_record(ws: &Ws) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(days) = std::fs::read_dir(ws.file(".trash")) else {
+        return out;
+    };
+    for day in days {
+        for entry in std::fs::read_dir(day.unwrap().path()).unwrap() {
+            let dir = entry.unwrap().path();
+            if !dir.join("restore.json").exists() {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// CORE-110: a payload file held past the retries makes the purge fail before anything goes
+/// (the payload can't be renamed for the purge); the entry's record survives (it is removed
+/// last, as the commit marker), so the entry is still listed and the next pass purges it. No
+/// entry is ever left without its record.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_held_payload_file_keeps_the_record_until_a_later_purge() {
+    let ws = workspace();
+    write_file(&ws.file("notes/pile/a.txt"), b"a");
+    write_file(&ws.file("notes/pile/z.txt"), b"z");
+    let store = ws.store();
+    let record = store.trash(&p("notes/pile"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    let held = HandleHolder::hold(&dir.join("payload/pile/z.txt"), Share::None);
+
+    let failed = store.maintenance(ws.after_days(31)).await.unwrap();
+    assert!(failed.purged.is_empty(), "{failed:?}");
+    assert!(dir.join("restore.json").exists(), "the record went first");
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
+    assert_eq!(
+        store.trash_list().await.unwrap(),
+        std::slice::from_ref(&record),
+        "the part-purged entry is still listed"
+    );
+
+    held.release();
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
+    assert!(store.trash_list().await.unwrap().is_empty());
+}
+
+/// A purge waiting out a held payload file gives up as soon as the pass is asked to stop (a
+/// workspace closing), instead of using the whole retry budget; the entry stays whole for the
+/// next pass. The clock is tokio's paused one, so the time measured is the retries' own pauses.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_purge_retrying_a_held_file_stops_when_the_pass_is_stopped() {
+    let ws = workspace();
+    write_file(&ws.file("notes/pile/a.txt"), b"a");
+    let store = ws.store();
+    let record = store.trash(&p("notes/pile"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    let held = HandleHolder::hold(&dir.join("payload/pile/a.txt"), Share::None);
+    // The pass checks `stop` once before the entry; the close comes right after that.
+    let asked = AtomicU64::new(0);
+    let stop = move || asked.fetch_add(1, Ordering::SeqCst) > 0;
+
+    let start = tokio::time::Instant::now();
+    let report = store
+        .maintenance_until(ws.after_days(31), &stop)
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert!(report.purged.is_empty(), "{report:?}");
+    assert!(
+        took < Duration::from_secs(1),
+        "the purge kept retrying for {took:?}"
+    );
+    assert!(dir.join("payload/pile/a.txt").exists() && dir.join("restore.json").exists());
+
+    held.release();
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+}
+
+/// CORE-110: a stray file in an entry folder (a temp left by a crash) held while the purge
+/// runs keeps the record: the stray goes before the record, so the entry is still listed and
+/// the next pass purges it. The test guards that order: had the record gone first, the folder
+/// would be left with neither record nor payload, reported as unusable on every pass.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_held_stray_file_keeps_the_record_until_a_later_purge() {
+    let ws = workspace();
+    write_file(&ws.file("notes/a.txt"), b"a");
+    let store = ws.store();
+    let record = store.trash(&p("notes/a.txt"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    write_file(&dir.join(".restore.json.tmp"), b"left by a crash");
+    let held = HandleHolder::hold(&dir.join(".restore.json.tmp"), Share::None);
+
+    let failed = store.maintenance(ws.after_days(31)).await.unwrap();
+    assert!(failed.purged.is_empty(), "{failed:?}");
+    assert!(dir.join("restore.json").exists(), "the record went first");
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
+    assert_eq!(
+        store.trash_list().await.unwrap(),
+        std::slice::from_ref(&record)
+    );
+
+    held.release();
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert!(store.trash_list().await.unwrap().is_empty());
+}
+
+/// CORE-110: a junction left among an entry's strays is removed by the purge as a link, and the
+/// folder it points to is left whole.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_purge_removes_a_stray_junction_without_following_it() {
+    let ws = workspace();
+    write_file(&ws.file("notes/a.txt"), b"a");
+    write_file(&ws.file("kept/k.txt"), b"k");
+    let store = ws.store();
+    let record = store.trash(&p("notes/a.txt"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    junction(&dir.join("stray-link"), &ws.file("kept"));
+
+    let purged = store.maintenance(ws.after_days(31)).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(ws.file("kept/k.txt")).unwrap(), b"k");
+}
+
+/// CORE-110: an entry folder an earlier purge left with neither record nor payload (only a
+/// stray file) is removed by the next pass once its day is 30 days past, and never listed; one
+/// from today, which may be an entry still being made, is left alone.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn maintenance_clears_entry_folders_left_without_record_or_payload() {
+    let ws = workspace();
+    let store = ws.store();
+    let old = ws.file(".trash/2026-12-01/te_00000000000000b1");
+    write_file(&old.join(".restore.json.tmp"), b"left by a purge");
+    let today = lil_schema::time::rfc3339(ws.now());
+    let new = ws.file(&format!(".trash/{}/te_00000000000000b2", &today[..10]));
+    write_file(&new.join(".restore.json.tmp"), b"being made");
+    assert!(store.trash_list().await.unwrap().is_empty());
+
+    store.maintenance(ws.now()).await.unwrap();
+    assert!(!old.exists(), "the husk stays");
+    assert!(
+        !old.parent().unwrap().exists(),
+        "its empty day folder stays"
+    );
+    assert!(new.exists(), "today's folder went");
+}
+
+/// Leaves the entry folder `dir` as a purge that stopped part-way would: its payload renamed to
+/// `payload.purging`, and `gone` (a file in it) already deleted.
+#[allow(clippy::disallowed_methods)]
+fn stopped_purge(dir: &Path, gone: &str) {
+    let purging = dir.join("payload.purging");
+    std::fs::rename(dir.join("payload"), &purging).unwrap();
+    std::fs::remove_file(gone.split('/').fold(purging, |p, c| p.join(c))).unwrap();
+}
+
+/// CORE-110, CORE-037: an entry whose payload a purge renamed to `payload.purging` before it
+/// stopped is being purged: it isn't listed, a restore is refused (`trash.unknown`) and
+/// brings back none of its files, and the next pass finishes it.
+#[tokio::test(start_paused = true)] // spec: CORE-110, CORE-037, ARCH-058
+async fn an_entry_being_purged_is_not_restored_and_the_next_pass_finishes_it() {
+    let ws = workspace();
+    write_file(&ws.file("notes/pile/a.txt"), b"a");
+    write_file(&ws.file("notes/pile/z.txt"), b"z");
+    let store = ws.store();
+    let record = store.trash(&p("notes/pile"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    stopped_purge(&dir, "pile/a.txt");
+
+    assert!(store.trash_list().await.unwrap().is_empty());
+    let refused = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await;
+    assert_eq!(
+        refused,
+        Err(StoreError::TrashUnknown(record.entry_id.clone()))
+    );
+    assert!(!ws.exists("notes/pile"), "a part of the folder came back");
+
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
+}
+
 /// Clears the read-only bit as an outside program would.
 #[allow(clippy::disallowed_methods)]
 fn clear_read_only(path: &Path) {
@@ -677,6 +869,41 @@ async fn trash_waits_at_the_git_gate() {
     let result = trashing.await.unwrap();
     assert!(matches!(result, Err(StoreError::GitBusy)), "{result:?}");
     assert_eq!(ws.read("notes/a.txt"), b"a");
+    assert!(store.trash_list().await.unwrap().is_empty());
+}
+
+/// A folder that became a link while the trash waited for git is found before the move:
+/// nothing outside the workspace moves.
+#[tokio::test(start_paused = true)] // spec: ARCH-058, ARCH-083, CORE-038
+#[allow(clippy::disallowed_methods)] // the test swaps the folder as an outside program would
+async fn trash_looks_for_links_again_after_the_wait_for_git() {
+    let ws = workspace();
+    let store = ws.store();
+    write_file(&ws.file("notes/a.txt"), b"a");
+    let lock = ws.file(".git/index.lock");
+    write_file(&lock, b"");
+    let trashing = {
+        let store = store.clone();
+        tokio::spawn(async move { store.trash(&p("notes/a.txt"), "test").await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!trashing.is_finished(), "the trash waits while git works");
+
+    let outside = tempfile::tempdir().unwrap();
+    write_file(&outside.path().join("a.txt"), b"outside");
+    std::fs::rename(ws.file("notes"), ws.file("notes-before")).unwrap();
+    junction(&ws.file("notes"), outside.path());
+    std::fs::remove_file(&lock).unwrap();
+
+    let refused = trashing.await.unwrap();
+    assert!(
+        matches!(&refused, Err(StoreError::PathInvalid { why, .. }) if why.contains("link")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::read(outside.path().join("a.txt")).unwrap(),
+        b"outside"
+    );
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
@@ -1444,13 +1671,14 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
     rust_files(&src, &mut files);
     // Whole-file and whole-tree deletes: the purge, temps, settled backups, recovery, empty
     // staging handles, the index rebuild, the 90-day prune of the core's own copies of a
-    // `state.db` made before a migration (OPS-083), and a backup run's stage folder, the
-    // core's own copies, emptied when a run starts and removed when it fails or ends (OPS-074),
-    // the new folders of a backup drive add that failed part way (Appendix L), and the
-    // temporary folder a restored workspace's local data is copied into before it is renamed
-    // into place: the core's own copy of what the restore's side folder keeps, deleted when the
-    // fill fails or an earlier fill left it, never a live local data folder (Appendix L
-    // "Bringing work back").
+    // `state.db` made before a migration (OPS-083), a backup run's stage folder, the core's own
+    // copies, emptied when a run starts and removed when it fails or ends (OPS-074), the new
+    // folders of a backup drive add that failed part way (Appendix L), the temporary folder a
+    // restored workspace's local data is copied into before it is renamed into place: the
+    // core's own copy of what the restore's side folder keeps, deleted when the fill fails or
+    // an earlier fill left it, never a live local data folder (Appendix L "Bringing work
+    // back"), and Diagnostics' own copies in the local folder: the log lines it keeps with a
+    // finding, and a half-written copy of its database.
     let deletes = |rel: &str| {
         matches!(
             rel,
@@ -1462,6 +1690,8 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
                 | "backup/stage.rs"
                 | "backup/adding.rs"
                 | "backup/restore.rs"
+                | "diagnostics/kept_logs.rs"
+                | "diagnostics/store.rs"
         ) || rel.starts_with("index/")
     };
     // Hash-checked deletes of the core's own bytes through one unshared handle: settled
@@ -1477,11 +1707,18 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
                 | "store/staging.rs"
         )
     };
+    // Whole-tree deletes of the diagnostics bundle preview's own folders, each under
+    // `<local dir>\diagnostics\previews\` and never a link followed: a discarded preview, a
+    // half-written one, and one past its age (PDF-R17, QA-121).
+    let tree_deletes = |rel: &str| deletes(rel) || rel == "diagnostics/bundle.rs";
+    // The stale `index.lock` alone, through one unshared handle after its checks, and the open
+    // that tells whether it is held, which deletes nothing (ARCH-083, `remove_stale_lock`).
+    let lock_delete = |rel: &str| checked(rel) || rel == "store/git_gate.rs";
     type Allowed<'a> = &'a dyn Fn(&str) -> bool;
     let tokens: [(&str, Allowed); 4] = [
         ("remove_file(", &deletes),
-        ("remove_dir_all(", &deletes),
-        ("remove_if(", &checked),
+        ("remove_dir_all(", &tree_deletes),
+        ("remove_if(", &lock_delete),
         ("remove_if_hash(", &checked),
     ];
     let mut found = Vec::new();
@@ -1636,26 +1873,15 @@ async fn maintenance_runs_at_open_and_every_24_hours() {
         path: ws.clone(),
     };
     let open = hub.open(&reference).await.expect("the open");
-    // The first pass runs in the background right after the open (on the paused clock, so
-    // these waits take no real time).
-    for _ in 0..1000 {
-        if !due.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The first pass runs in the background right after the open.
+    until_purged("the due entry's purge", || !due.exists()).await;
     assert!(!due.exists(), "the first pass didn't purge the due entry");
     assert!(later.exists());
 
     // A day and a bit later (both clocks), the daily run purges the other one.
     clock.advance(Duration::from_secs(DAY + 60));
     tokio::time::sleep(Duration::from_secs(DAY + 60)).await;
-    for _ in 0..1000 {
-        if !later.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    until_purged("the daily purge", || !later.exists()).await;
     assert!(!later.exists(), "the daily maintenance didn't run");
     drop(open);
     hub.close_all().await;
@@ -1663,6 +1889,36 @@ async fn maintenance_runs_at_open_and_every_24_hours() {
 
 /// What a purged-assets hook was given: the store's root, the local data folder, the assets.
 type HookCall = (PathBuf, PathBuf, Vec<PurgedAsset>);
+
+/// Polls `done` until it holds, failing after [`DEADLINE`] of real time. Each poll sleeps a
+/// minute of the paused clock, so when a pass couldn't purge an entry (a file held for a
+/// moment, as a virus scanner may) the next daily pass comes, as it would in use; the bound is
+/// real time, which a paused clock can't run out.
+async fn until_purged(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} didn't happen within {DEADLINE:?} of real time"
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+/// Waits until `notify` is notified, failing after [`DEADLINE`] of real time: the bound is a
+/// thread's real sleep, so a paused clock can't time it out, and while the test waits the
+/// paused clock moves on to the next daily pass.
+async fn notified_within(notify: &tokio::sync::Notify, what: &str) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        std::thread::sleep(DEADLINE);
+        let _ = tx.send(());
+    });
+    tokio::select! {
+        () = notify.notified() => {}
+        _ = rx => panic!("{what} within {DEADLINE:?} of real time"),
+    }
+}
 
 #[tokio::test(start_paused = true)] // spec: CORE-176
 async fn maintenance_hands_purged_assets_to_the_hub_hook() {
@@ -1699,26 +1955,35 @@ async fn maintenance_hands_purged_assets_to_the_hub_hook() {
         lil_core::watch::WatchConfig::default(),
     );
     let calls: Arc<Mutex<Vec<HookCall>>> = Arc::default();
-    let seen = calls.clone();
+    let fired = Arc::new(tokio::sync::Notify::new());
+    let (seen, signal) = (calls.clone(), fired.clone());
     hub.set_purged_assets_hook(Arc::new(move |store, local, purged| {
-        let seen = seen.clone();
+        let (seen, signal) = (seen.clone(), signal.clone());
         Box::pin(async move {
             seen.lock()
                 .unwrap()
                 .push((store.root().to_path_buf(), local, purged));
+            signal.notify_one();
         })
     }));
     let reference = WorkspaceRef {
         id: Env::workspace_hash(&ws),
         path: ws.clone(),
     };
+    // A scanner holds the asset entry's file for a moment, so the first pass can't purge it and
+    // a later daily pass does: the test waits for the hook (and for the plain entry, which no
+    // hook announces), not for a span of the paused clock, which runs out before that pass.
+    let held = HandleHolder::hold(
+        &asset.join("payload").join("kite.manifest.json"),
+        Share::None,
+    );
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        held.release();
+    });
     let open = hub.open(&reference).await.expect("the open");
-    for _ in 0..1000 {
-        if !calls.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    notified_within(&fired, "the purged-assets hook wasn't called").await;
+    until_purged("the plain entry's purge", || !plain.exists()).await;
     assert!(
         !asset.exists() && !plain.exists(),
         "the first pass didn't purge both entries"
@@ -3253,7 +3518,9 @@ async fn a_version_read_of_a_trashed_asset_answers_asset_trashed() {
         .err("asset.get_version", version_args("chr_never_named"))
         .await;
     assert_eq!(never.code, "asset.unknown", "{never:?}");
-    assert_eq!(never.data, None, "{never:?}");
+    // The name is in the data alone, with nothing of the trash.
+    let named = json!({"project": "sketchbook", "asset_id": "chr_never_named"});
+    assert_eq!(never.data, Some(named), "{never:?}");
     fx.shutdown().await;
 }
 
@@ -3350,7 +3617,8 @@ async fn a_move_is_told_on_the_old_names_topic_too() {
             }
         }
         // A fence after the call: every event it published comes before it.
-        fx.events.publish("workspace", json!({"kind": "fence"}));
+        fx.events
+            .publish_marker("workspace", json!({"kind": "fence"}));
         let mut seen: Vec<(String, Value)> = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
@@ -3424,7 +3692,8 @@ async fn a_restore_under_another_name_tells_a_live_old_name_nothing() {
     )
     .await;
     // A fence after the call: every event it published comes before it.
-    fx.events.publish("workspace", json!({"kind": "fence"}));
+    fx.events
+        .publish_marker("workspace", json!({"kind": "fence"}));
     let mut seen: Vec<(String, Value)> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
@@ -3485,7 +3754,7 @@ async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
         json!({"entry_id": entry_id, "to": ORIGAMI}),
     )
     .await;
-    fx.events.publish(&new, json!({"kind": "fence"}));
+    fx.events.publish_marker(&new, json!({"kind": "fence"}));
     let mut seen: Vec<(String, Value)> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
@@ -3538,7 +3807,7 @@ async fn a_restore_beside_a_same_uuid_folder_writes_no_redirect() {
             json!({"entry_id": entry_id, "to": ORIGAMI}),
         )
         .await;
-    fx.events.publish(&old, json!({"kind": "fence"}));
+    fx.events.publish_marker(&old, json!({"kind": "fence"}));
     assert_eq!(fx.redirects(), before, "no redirect from the old name");
     assert_eq!(
         restored["warnings"],

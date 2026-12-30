@@ -1,6 +1,6 @@
 //! `lil:` URLs (APP-020, QA-050; Appendix G "`lil:` URLs"): `<scheme>:confirm/<id>`,
-//! `<scheme>:deny/<id>/<token>`, `<scheme>:task/<job id>`, `<scheme>:open/<base64url target>`
-//! and a raw `lil://` ref.
+//! `<scheme>:deny/<id>/<token>`, `<scheme>:task/<job id>`, `<scheme>:diagnostics/<finding id>`,
+//! `<scheme>:diagnostics/findings`, `<scheme>:open/<base64url target>` and a raw `lil://` ref.
 //!
 //! Every allocation is bounded by the argument's own length: an `open` target is decoded only
 //! after its base64url text is known to hold at most 4,096 bytes, and a raw ref is decoded into
@@ -16,6 +16,8 @@ const MAX_ARGUMENT_CHARS: usize = 8192;
 const MAX_TARGET_BYTES: usize = 4096;
 /// The longest unpadded base64url text of [`MAX_TARGET_BYTES`] bytes.
 const MAX_TARGET_BASE64: usize = MAX_TARGET_BYTES / 3 * 4 + 2;
+/// What `diagnostics/` names for the list of findings.
+const FINDINGS: &str = "findings";
 /// How many `char`s of a refused argument are shown.
 const SHOWN_CHARS: usize = 80;
 
@@ -28,6 +30,10 @@ pub enum LilUrl {
     Deny { id: String, token: String },
     /// `task/<j_ id>`.
     Task(String),
+    /// `diagnostics/<F- id>`: that finding.
+    Finding(String),
+    /// `diagnostics/findings`: the list of findings.
+    Findings,
     /// `open/<base64url>`: the decoded target.
     Open(String),
     /// A raw `lil://` ref, after one percent-decode.
@@ -83,6 +89,16 @@ pub fn task_url(channel_scheme: &str, job_id: &str) -> String {
     format!("{channel_scheme}:task/{job_id}")
 }
 
+/// `<scheme>:diagnostics/<finding id>`.
+pub fn finding_url(channel_scheme: &str, finding: &str) -> String {
+    format!("{channel_scheme}:diagnostics/{finding}")
+}
+
+/// `<scheme>:diagnostics/findings`: the list, for a notification that stands for several.
+pub fn findings_url(channel_scheme: &str) -> String {
+    format!("{channel_scheme}:diagnostics/{FINDINGS}")
+}
+
 fn classify(arg: &str, channel_scheme: &str) -> Result<LilUrl, &'static str> {
     if arg.len() > MAX_ARGUMENT_CHARS && arg.chars().count() > MAX_ARGUMENT_CHARS {
         return Err("the argument is longer than 8,192 characters");
@@ -120,6 +136,11 @@ fn classify(arg: &str, channel_scheme: &str) -> Result<LilUrl, &'static str> {
         "task" => match tail.strip_prefix("j_") {
             Some(hex) if is_lower_hex(hex, 16) => Ok(LilUrl::Task(tail.into())),
             _ => Err("the job id isn't j_ and 16 lowercase hex characters"),
+        },
+        "diagnostics" => match tail.strip_prefix("F-") {
+            Some(hex) if is_lower_hex(hex, 6) => Ok(LilUrl::Finding(tail.into())),
+            None if tail == FINDINGS => Ok(LilUrl::Findings),
+            _ => Err("a diagnostics link names a finding, F- and 6 lowercase hex, or findings"),
         },
         "open" => open_target(tail).map(LilUrl::Open),
         _ => Err("the link's action isn't one LILITH knows"),

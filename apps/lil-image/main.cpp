@@ -39,8 +39,10 @@
 // (lil_qt::app_state_dir), where it restores and saves its layout, and the shared panels' state
 // folder (lil_qt::shared_state_dir, Appendix J "Shared panels keep one state"), where the Asset
 // browser's and the Jobs panel's state live for every app. The GUI-thread stall watchdog
-// logs stalls once the window is interactive (lilshim/StallWatchdog.h), and the font database is
-// filled off the GUI thread.
+// logs stalls once the window is interactive (lilshim/StallWatchdog.h), and reports a frozen
+// interface, and the detector's heartbeat, to the core through lil_qt's session, from its own
+// thread (lil_qt::report_ui_frozen, lil_qt::report_frozen_heartbeat; Appendix M "App reports");
+// the font database is filled off the GUI thread.
 //
 // Launches (P4a-R21): this start's own and each forwarded one reach ShellWindow.handleLaunchJson
 // through lil_qt::deliverLaunchesTo once the window is loaded. Once the event loop has ended,
@@ -64,6 +66,7 @@
 #include "lilshim/LogBridge.h"
 #include "lilshim/PreviewProvider.h"
 #include "lilshim/QmlTimerWatch.h"
+#include "lilshim/SessionWatch.h"
 #include "lilshim/StallWatchdog.h"
 
 #include "lil_qt/src/qt/boot.cxxqt.h"
@@ -138,7 +141,8 @@ QString fromRust(const rust::String &s)
     return QString::fromUtf8(s.data(), qsizetype(s.size()));
 }
 
-// The log bridge's sink: each line into the app's log (lil_qt::log_line).
+// The log bridge's sink: each line into the app's log (lil_qt::log_line), which reports a Qt
+// message of warning level or above as ui.qt_warning (QA-118).
 void toAppLog(const char *line, qsizetype size)
 {
     lil_qt::log_line(rust::Str(line, size_t(size)));
@@ -149,6 +153,26 @@ QString toExport(const QString &token)
 {
     const QByteArray utf8 = token.toUtf8();
     return fromRust(lil_qt::export_file(rust::Str(utf8.constData(), size_t(utf8.size()))));
+}
+
+// The stall watchdog's reporter, on its watcher thread: the frozen interface's report, queued on
+// lil_qt's session (lil_qt::report_ui_frozen), which returns at once.
+void toFrozenReport(qint64 stalledMs)
+{
+    lil_qt::report_ui_frozen(std::uint64_t(stalledMs));
+}
+
+// The stall watchdog's heartbeat, on its watcher thread, queued the same way.
+void toFrozenHeartbeat()
+{
+    lil_qt::report_frozen_heartbeat();
+}
+
+// The QML files the engine loads, for this session's good runs (lil_qt::note_qml_file).
+void toQmlFile(const QString &url)
+{
+    const QByteArray utf8 = url.toUtf8();
+    lil_qt::note_qml_file(rust::Str(utf8.constData(), size_t(utf8.size())));
 }
 
 QString graphicsApiName(QQuickWindow *window)
@@ -248,8 +272,18 @@ int main(int, char **)
     lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
     // Copy and drag-out (APP-070): the lazy file URL's copy is made by lil_qt.
     lilshim::setExportSink(&toExport);
+    // A frozen interface (Appendix M "App reports"): the stall watchdog's report goes to the core.
+    lilshim::setStallReporter(&toFrozenReport);
+    lilshim::setStallHeartbeat(&toFrozenHeartbeat);
 
+    // The engine's warnings (QQmlEngine::warnings) reach the log bridge's handler with their file
+    // and line, as outputWarningsToStandardError (on by default) has it, so each is reported once
+    // there (QA-118) and nothing else listens for them.
     QQmlApplicationEngine engine;
+    // What this session runs, for the good runs of the app's own findings (Appendix M "App
+    // sessions"): the files it loads and, below, that its shell was shown and took input.
+    lilshim::watchQmlFiles(&engine, &toQmlFile);
+    lilshim::watchFirstInput(&lil_qt::note_first_input);
     engine.addImageProvider(QStringLiteral("lilpreview"), new lilshim::PreviewProvider);
     lilshim::logEvent(QStringLiteral("qml_import_paths"),
                       {{"paths", QJsonArray::fromStringList(engine.importPathList())}});
@@ -301,13 +335,16 @@ int main(int, char **)
 
     // first_frame: the window's first frameSwapped (render thread).
     auto *frameOnce = new QMetaObject::Connection;
-    *frameOnce = QObject::connect(window, &QQuickWindow::frameSwapped, window, [frameOnce, reached, window] {
+    const bool shell = !plan.confirm_mode;
+    *frameOnce = QObject::connect(window, &QQuickWindow::frameSwapped, window, [frameOnce, reached, window, shell] {
         QObject::disconnect(*frameOnce);
         delete frameOnce;
         const double ms = lilshim::msSinceProcessStart();
         lilshim::logEvent(QStringLiteral("first_frame"),
                           {{"ms", ms}, {"graphics_api", graphicsApiName(window)}});
         lil_qt::note_start_time("first_frame", ms);
+        if (shell)
+            lil_qt::note_window_shown();
         reached();
     }, Qt::DirectConnection);
 
@@ -341,11 +378,14 @@ int main(int, char **)
     lil_qt::release_instance();
     // The core session ends now, not with the engine: while the exports finish, the core no longer
     // counts this app as running, so an agent's open_in gets the launch command, not a window
-    // that's gone.
+    // that's gone. Its end first gives the app's queued reports a short flush.
     if (core && !QMetaObject::invokeMethod(core, "endSession", Qt::DirectConnection))
         lilshim::logEvent(QStringLiteral("error"), {{"what", "endSession not invoked"}});
     // An export under way finishes, or at the limit stops and cleans up, before the process ends.
     lil_qt::wait_for_exports();
+    // What the app couldn't report before its session ended (the exports' own reports among it)
+    // waits in its local data for the next start, this session behind it.
+    lil_qt::save_unsent_reports(rc == 0);
     lilshim::logEvent(QStringLiteral("exit"), {{"code", rc}});
     return rc;
 }

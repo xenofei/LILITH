@@ -50,12 +50,14 @@ use std::path::{Component, Path, PathBuf};
 use lil_platform::fs::SyncProvider;
 use lil_platform::paths::folder_key;
 use lil_platform::{Env, names};
+use lil_protocol::codes;
 use serde::{Deserialize, Serialize};
 
 use super::stage::{
     self, DATA, ItemKind, LOCAL, STAGE_DIR, StageError, StageMap, Tokens, WORKSPACE,
     WORKSPACE_LOCAL, Within,
 };
+use crate::events::{Op, PlacedSink};
 use crate::store::fsops;
 
 /// The side folder's parts (Appendix L "The side folder"), `/`-separated.
@@ -892,15 +894,18 @@ fn bytes_in(dir: &Path) -> io::Result<u64> {
 /// own copy of what the side folder keeps: one left by an earlier fill, and one a failed fill
 /// made, is deleted (CORE-110). Fills of one folder take turns ([`fill_lock`]), the check that
 /// `local` exists included, so a second call finds the first's folder and leaves it. The fail
-/// point `restore.before_fill_rename` is hit before the rename.
+/// point `restore.before_fill_rename` is hit before the rename. A temporary folder that stays is
+/// reported of the workspace `id`, so only its own next fill settles that.
 ///
 /// # Errors
 /// [`FillError`].
 pub fn fill_local_data(
     workspace: &Path,
+    id: &str,
     local: &Path,
     free_bytes: &super::run::FreeBytes,
     fp: &crate::store::FailPoints,
+    diagnostics: &PlacedSink,
 ) -> Result<bool, FillError> {
     let io = |e: io::Error| FillError::Io(e.kind());
     let Some(side) = side_folder_of(workspace) else {
@@ -923,7 +928,10 @@ pub fn fill_local_data(
         return Err(FillError::Io(io::ErrorKind::InvalidInput));
     };
     fsops::ensure_dir(parent).map_err(io)?;
+    let op = Op::new("backup.remove_filling", id);
     remove_filling(&filling).map_err(io)?;
+    // Gone for good, and the next fill may never come.
+    diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
     let needed = bytes_in(&from).map_err(io)?;
     if let Ok(free) = free_bytes(parent)
         && free < needed
@@ -936,6 +944,12 @@ pub fn fill_local_data(
     if let Err(e) = filled {
         if let Err(left) = remove_filling(&filling) {
             tracing::warn!(error_kind = ?left.kind(), "a failed fill's temporary folder stays");
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                op,
+                "The temporary copy of a restored workspace's local data couldn't be removed; the next try removes it.",
+                serde_json::json!({"error": left.kind().to_string()}),
+            );
         }
         return Err(io(e));
     }
@@ -1342,7 +1356,7 @@ mod tests {
         );
         let local = root.path().join("local").join("workspaces").join("new");
         // Not a restored workspace yet: no restore.json.
-        assert!(!fill_local_data(&ws, &local, &room, &none).unwrap());
+        assert!(!fill_local_data(&ws, "w", &local, &room, &none, &PlacedSink::default()).unwrap());
         assert!(!local.exists());
         let file = RestoreFile {
             version: RESTORE_VERSION,
@@ -1359,7 +1373,14 @@ mod tests {
         assert_eq!(filling, local.with_file_name("new.filling"));
         // No room for its 10 bytes.
         assert_eq!(
-            fill_local_data(&ws, &local, &|_: &Path| Ok(3), &none),
+            fill_local_data(
+                &ws,
+                "w",
+                &local,
+                &|_: &Path| Ok(3),
+                &none,
+                &PlacedSink::default()
+            ),
             Err(FillError::NoRoom {
                 free: 3,
                 needed: 10
@@ -1373,13 +1394,13 @@ mod tests {
             Box::new(|| Err(io::Error::from(io::ErrorKind::StorageFull))),
         );
         assert_eq!(
-            fill_local_data(&ws, &local, &room, &failing),
+            fill_local_data(&ws, "w", &local, &room, &failing, &PlacedSink::default()),
             Err(FillError::Io(io::ErrorKind::StorageFull))
         );
         assert!(!local.exists() && !filling.exists());
         // A temporary folder an earlier fill left is the fill's own: it goes.
         put(&filling.join("left"), b"x");
-        assert!(fill_local_data(&ws, &local, &room, &none).unwrap());
+        assert!(fill_local_data(&ws, "w", &local, &room, &none, &PlacedSink::default()).unwrap());
         assert!(!filling.exists());
         assert!(!local.join("left").exists());
         assert_eq!(std::fs::read(local.join("state.db")).unwrap(), b"staged");
@@ -1395,7 +1416,7 @@ mod tests {
         // An existing local data folder: never written.
         let live = root.path().join("local").join("workspaces").join("live");
         put(&live.join("state.db"), b"live");
-        assert!(!fill_local_data(&ws, &live, &room, &none).unwrap());
+        assert!(!fill_local_data(&ws, "w", &live, &room, &none, &PlacedSink::default()).unwrap());
         assert_eq!(std::fs::read(live.join("state.db")).unwrap(), b"live");
         assert_eq!(stage::files_in(&live).unwrap(), ["state.db"]);
     }
@@ -1465,7 +1486,14 @@ mod tests {
                 let (ws, local, fp, start) = (ws.clone(), local.clone(), fp.clone(), start.clone());
                 std::thread::spawn(move || {
                     start.wait();
-                    fill_local_data(&ws, &local, &|_: &Path| Ok(1u64 << 40), &fp)
+                    fill_local_data(
+                        &ws,
+                        "w",
+                        &local,
+                        &|_: &Path| Ok(1u64 << 40),
+                        &fp,
+                        &PlacedSink::default(),
+                    )
                 })
             })
             .collect();

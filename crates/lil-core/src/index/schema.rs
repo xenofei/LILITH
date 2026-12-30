@@ -192,13 +192,24 @@ fn create(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)
 }
 
+/// How [`open_file`] found `index.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Fresh {
+    /// The existing file is kept.
+    Kept,
+    /// New: there was none, or it was of another schema version (an upgrade, no failure).
+    New,
+    /// It was damaged (why), so it was removed and made anew.
+    Damaged(String),
+}
+
 /// Opens `index.db` at `path`, creating its folder. Returns the connection and whether it is
 /// new (or was rebuilt): then the first reconcile is a cold rebuild.
 ///
 /// # Errors
 /// [`IndexError::Io`] when the folder can't be created or a damaged file can't be removed;
 /// [`IndexError::Sql`] when the new database can't be created.
-pub(super) fn open_file(path: &Path) -> Result<(Connection, bool), IndexError> {
+pub(super) fn open_file(path: &Path) -> Result<(Connection, Fresh), IndexError> {
     if let Some(parent) = path.parent() {
         fsops::ensure_dir(parent)
             .map_err(|e| IndexError::Io(format!("cannot create {}: {e}", parent.display())))?;
@@ -206,11 +217,17 @@ pub(super) fn open_file(path: &Path) -> Result<(Connection, bool), IndexError> {
     let exists = path
         .try_exists()
         .map_err(|e| IndexError::Io(format!("cannot look at {}: {e}", path.display())))?;
+    let mut fresh = Fresh::New;
     if exists {
         match open_existing(path) {
-            Ok(conn) => return Ok((conn, false)),
-            Err(why) => {
-                tracing::warn!(path = %path.display(), why = %why, "index.db is removed and rebuilt");
+            Ok(conn) => return Ok((conn, Fresh::Kept)),
+            Err((why, damaged)) => {
+                // Reported by the index, at its workspace's place, as `index.unavailable`
+                // when it was damaged; another schema version is an upgrade.
+                tracing::info!(path = %path.display(), why = %why, damaged, "index.db is removed and rebuilt");
+                if damaged {
+                    fresh = Fresh::Damaged(why);
+                }
                 remove_db(path)?;
             }
         }
@@ -224,7 +241,7 @@ pub(super) fn open_file(path: &Path) -> Result<(Connection, bool), IndexError> {
     .map_err(|e| sql(&e))?;
     configure(&conn, true).map_err(|e| sql(&e))?;
     create(&conn).map_err(|e| sql(&e))?;
-    Ok((conn, true))
+    Ok((conn, fresh))
 }
 
 /// The same schema over SQLite `:memory:` (a read-only workspace, ARCH-028).
@@ -239,18 +256,20 @@ pub(super) fn open_memory() -> Result<Connection, IndexError> {
 /// `quick_check` must say `ok`, and every table must be there. `Err` says why not. A file of an
 /// older version is never migrated in place: it is rebuilt, since its new columns can only be
 /// filled from the manifests (P4c-R34).
-fn open_existing(path: &Path) -> Result<Connection, String> {
+fn open_existing(path: &Path) -> Result<Connection, (String, bool)> {
+    let damaged = |why: String| (why, true);
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| damaged(e.to_string()))?;
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| damaged(e.to_string()))?;
     if version != INDEX_SCHEMA_VERSION {
-        return Err(format!(
-            "user_version {version}, not {INDEX_SCHEMA_VERSION}"
+        return Err((
+            format!("user_version {version}, not {INDEX_SCHEMA_VERSION}"),
+            false,
         ));
     }
     let report = conn
@@ -259,27 +278,27 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
             stmt.query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| damaged(e.to_string()))?;
     if report != ["ok"] {
-        return Err(format!("quick_check: {}", report.join("; ")));
+        return Err(damaged(format!("quick_check: {}", report.join("; "))));
     }
     for table in TABLES {
         conn.prepare(&format!("SELECT * FROM {table} LIMIT 0"))
-            .map_err(|e| format!("table {table}: {e}"))?;
+            .map_err(|e| damaged(format!("table {table}: {e}")))?;
     }
     // A schema-2 file made before `asset_tags.pos` or the repair inputs existed (never
     // released) is rebuilt too.
     conn.prepare("SELECT pos FROM asset_tags LIMIT 0")
-        .map_err(|e| format!("asset_tags.pos: {e}"))?;
+        .map_err(|e| damaged(format!("asset_tags.pos: {e}")))?;
     conn.prepare("SELECT manifest_project, manifest_asset_id, manifest_parses FROM assets LIMIT 0")
-        .map_err(|e| format!("assets' repair inputs: {e}"))?;
+        .map_err(|e| damaged(format!("assets' repair inputs: {e}")))?;
     conn.prepare("SELECT folder_key, run_keys, versions FROM assets LIMIT 0")
-        .map_err(|e| format!("assets' recorded runs and versions: {e}"))?;
+        .map_err(|e| damaged(format!("assets' recorded runs and versions: {e}")))?;
     conn.prepare("SELECT open_notes, notes_any FROM assets LIMIT 0")
-        .map_err(|e| format!("assets' region notes: {e}"))?;
+        .map_err(|e| damaged(format!("assets' region notes: {e}")))?;
     conn.prepare("SELECT stale FROM assets LIMIT 0")
-        .map_err(|e| format!("assets' derived stale flag: {e}"))?;
-    configure(&conn, true).map_err(|e| e.to_string())?;
+        .map_err(|e| damaged(format!("assets' derived stale flag: {e}")))?;
+    configure(&conn, true).map_err(|e| damaged(e.to_string()))?;
     Ok(conn)
 }
 

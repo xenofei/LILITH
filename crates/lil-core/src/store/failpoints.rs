@@ -205,10 +205,23 @@ pub const NAMES: &[&str] = &[
     // After a rescan's check of the ComfyUI inbox's output folder, before it lists the folder
     // (plan 4b, Task 18; CORE-179).
     "inbox.before_scan",
+    // Plan DF, Task 19: before the core start's environment record is taken, in its own task
+    // (QA-110); a test holds it here to see that the pipe doesn't wait on it.
+    "diagnostics.before_env_record",
     // After `collection.save` put the entry whose `refs` or `rule` it replaces in the trash,
     // before the YAML edit; and the same in `trash.restore`'s swap of such an entry (plan 4c,
     // Task 5; CORE-155).
     "collections.after_replace_payload",
+    // At the start of the suite scope's cap repair at start, before it reads anything (plan
+    // DF, Task 10: `cap.reservations_held`'s failure mode).
+    "caps.before_repair",
+    // Before the watcher's whole-workspace rescan reconciles anything (plan DF, Task 10:
+    // `watch.rescan_failed`'s failure mode).
+    "watch.before_rescan",
+    // As the core stops, once its state databases have closed, before the pipe closes and
+    // Diagnostics' store after it (plan DF; a test holds the shutdown here; an error changes
+    // nothing).
+    "server.state_closed",
 ];
 
 /// The exit code of the `abort` action.
@@ -265,7 +278,7 @@ impl FailAction {
     fn fire(self, name: &str) -> io::Error {
         match self {
             FailAction::Abort => {
-                tracing::warn!(point = name, "fail point: abort");
+                tracing::info!(point = name, "fail point: abort");
                 lil_platform::process::terminate_self(ABORT_EXIT_CODE)
             }
             FailAction::DiskFull => io::Error::from_raw_os_error(112),
@@ -335,25 +348,34 @@ impl FailPoints {
     }
 
     /// The points `LIL_TEST_FAILPOINTS` arms, read through `var`, when [`armed`] holds for the
-    /// env's channel and this build; otherwise (and for a spec that doesn't parse, which is
-    /// logged) none.
-    pub fn from_env(env: &Env, var: &dyn Fn(&str) -> Option<String>) -> Arc<FailPoints> {
+    /// env's channel and this build; otherwise none.
+    ///
+    /// # Errors
+    /// A spec that doesn't parse, with why: the core doesn't start, so a test never runs
+    /// against fail points it didn't arm.
+    pub fn from_env(
+        env: &Env,
+        var: &dyn Fn(&str) -> Option<String>,
+    ) -> io::Result<Arc<FailPoints>> {
         if !armed(env.channel(), BUILD_CHANNEL) {
-            return FailPoints::none();
+            return Ok(FailPoints::none());
         }
         let Some(spec) = var(ENV_FAILPOINTS) else {
-            return FailPoints::none();
+            return Ok(FailPoints::none());
         };
         match FailPoints::parse(&spec) {
             Ok(points) => {
                 if !points.actions.is_empty() {
-                    tracing::warn!(spec = %spec, "fail points armed");
+                    tracing::info!(spec = %spec, "fail points armed");
                 }
-                Arc::new(points)
+                Ok(Arc::new(points))
             }
             Err(why) => {
-                tracing::error!(spec = %spec, %why, "LIL_TEST_FAILPOINTS ignored");
-                FailPoints::none()
+                tracing::error!(answered = true, spec = %spec, %why, "LIL_TEST_FAILPOINTS doesn't parse");
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{ENV_FAILPOINTS} doesn't parse: {why}"),
+                ))
             }
         }
     }

@@ -308,7 +308,7 @@ impl qobject::LiveJobsModel {
         self.as_mut().apply_ops(ops);
         self.as_mut().update_counts();
         if let Some(listed) = self.live.capped() {
-            tracing::warn!(
+            tracing::info!(
                 listed,
                 "the queue read stopped at its page cap: the queued jobs after these aren't listed"
             );

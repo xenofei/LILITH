@@ -2007,6 +2007,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2061,6 +2062,7 @@ dependencies = [
  "cxx-qt",
  "cxx-qt-build",
  "cxx-qt-lib",
+ "image",
  "lil-client",
  "lil-notes",
  "lil-parse",

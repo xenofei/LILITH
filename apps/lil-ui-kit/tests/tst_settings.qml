@@ -200,8 +200,9 @@ TestCase {
         return texts(item).some(t => t.indexOf(text) >= 0)
     }
 
-    readonly property var sixLabels: ["Job finished", "Job failed", "Confirmation waiting", "Spending alerts",
-                                      "Director-task decisions", "Claude Code and agent activity"]
+    readonly property var categoryLabels: ["Job finished", "Job failed", "Confirmation waiting", "Spending alerts",
+                                           "Director-task decisions", "Claude Code and agent activity",
+                                           "Diagnostics"]
 
     function test_toggles_show_desktop_get() { // spec: APP-146, P4a-R36
         const core = makeCore()
@@ -209,7 +210,7 @@ TestCase {
         settings.notifications.cap_alert = false
         const host = loaded(core, settings)
         const panel = host.panel
-        for (const label of sixLabels) {
+        for (const label of categoryLabels) {
             const toggle = toggleNamed(panel, label)
             verify(toggle && reallyVisible(toggle), label)
             compare(toggle.checked, label !== "Spending alerts", label)
@@ -218,13 +219,13 @@ TestCase {
         compare(toggleNamed(panel, "Pause GPU work while a game or video is fullscreen").checked, false)
         compare(toggleNamed(panel, "Keep this PC awake while GPU work runs").checked, true)
         compare(toggleNamed(panel, "Job progress"), null, "no Job progress toggle")
-        // Six categories, one quiet, in the Notifications card.
+        // Seven categories, one quiet, in the Notifications card.
         let switches = 0
         walkItems(panel.notifications, i => {
             if (typeof i.checked === "boolean")
                 ++switches
         })
-        compare(switches, 7)
+        compare(switches, 8)
         verify(shows(panel, "Jobs held after a restart"), "Job failed says what else it covers")
         compare(callArgs(core, isRead).fresh, true, "never the core's 10 s cache")
     }

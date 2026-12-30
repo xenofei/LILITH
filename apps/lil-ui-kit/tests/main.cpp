@@ -5,6 +5,8 @@
 #include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
 #include "lilshim/PreviewProvider.h"
+#include "lilshim/SessionWatch.h"
+#include "lilshim/StallWatchdog.h"
 
 #include "lil_qt/src/qt/boot.cxxqt.h"
 #include "lil_qt/src/qt/launch_sink.h"
@@ -29,6 +31,7 @@
 #include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QKeyEvent>
 #include <QNetworkAccessManager>
@@ -351,8 +354,11 @@ static const char *const s_inertSchemes[] = {
 
 // The messages logged while a test captures them (TestFiles.captureMessages): QtTest can catch a
 // warning but not a `console.info`. Each message still goes on to the handler before (QtTest's).
+// With each, the file and line its context names (TestFiles.capturedContexts): what the app's log
+// bridge places a QML warning by (QA-118), read as it reads them (Latin-1).
 static QMutex s_capturedLock;
 static QStringList s_captured;
+static QVariantList s_capturedContexts;
 static bool s_capturing = false;
 static QtMessageHandler s_handlerBefore = nullptr;
 
@@ -360,8 +366,13 @@ static void captureMessage(QtMsgType type, const QMessageLogContext &context, co
 {
     {
         QMutexLocker lock(&s_capturedLock);
-        if (s_capturing)
+        if (s_capturing) {
             s_captured.append(message);
+            s_capturedContexts.append(QVariantMap{
+                {QStringLiteral("message"), message},
+                {QStringLiteral("file"), QString::fromLatin1(context.file ? context.file : "")},
+                {QStringLiteral("line"), context.line}});
+        }
     }
     if (s_handlerBefore)
         s_handlerBefore(type, context, message);
@@ -546,6 +557,7 @@ public:
     {
         QMutexLocker lock(&s_capturedLock);
         s_captured.clear();
+        s_capturedContexts.clear();
         s_capturing = true;
         if (!m_capturing) {
             m_capturing = true;
@@ -559,11 +571,20 @@ public:
         return s_captured;
     }
 
+    // The messages captured, each {message, file, line}: the file and line its context names
+    // ("" and 0 for none).
+    Q_INVOKABLE QVariantList capturedContexts() const
+    {
+        QMutexLocker lock(&s_capturedLock);
+        return s_capturedContexts;
+    }
+
     Q_INVOKABLE void stopCapture()
     {
         QMutexLocker lock(&s_capturedLock);
         s_capturing = false;
         s_captured.clear();
+        s_capturedContexts.clear();
     }
 
     // The ARGB of pixel (x, y) of the picture file `path`, or null when it can't be read or the
@@ -711,6 +732,105 @@ private:
     std::vector<double> m_frames;
     QMetaObject::Connection m_frameConnection;
     bool m_period = false;
+};
+
+// SessionProbe (a context property): what the shim's session watch told (Appendix M "App sessions"),
+// for tst_app_session.
+class SessionProbe : public QObject
+{
+    Q_OBJECT
+
+public:
+    static void input() { ++s_inputs; }
+    static void qmlFile(const QString &url)
+    {
+        QMutexLocker lock(&s_mutex);
+        s_files.append(url);
+    }
+    Q_INVOKABLE void watchInput() const { lilshim::watchFirstInput(&SessionProbe::input); }
+    Q_INVOKABLE int inputs() const { return s_inputs.load(); }
+    // How many times a file of this name was told.
+    Q_INVOKABLE int loaded(const QString &name) const
+    {
+        QMutexLocker lock(&s_mutex);
+        return int(std::count_if(s_files.cbegin(), s_files.cend(),
+                                 [&](const QString &url) { return url.endsWith(QLatin1Char('/') + name); }));
+    }
+
+private:
+    static inline std::atomic<int> s_inputs{0};
+    static inline QMutex s_mutex;
+    static inline QStringList s_files;
+};
+
+// StallReports (a context property): the stall watchdog's frozen-interface reports and heartbeats,
+// made as lil-image makes them (lilshim::setStallReporter to lil_qt::report_ui_frozen and
+// lilshim::setStallHeartbeat to lil_qt::report_frozen_heartbeat, which here, with no core
+// session, drop each and count it), so tst_frozen_report can count them while the GUI thread is
+// still blocked. setFrozenAfterMs is the shim's test seam for the threshold (the product's is
+// 5 s); watchStep runs the watcher's decision (lilshim::watchStep) on given times.
+class StallReports : public QObject
+{
+    Q_OBJECT
+
+public:
+    // The reporter, on the watchdog's thread.
+    static void report(qint64 stalledMs)
+    {
+        s_lastAtMs.store(QDateTime::currentMSecsSinceEpoch());
+        s_lastMs.store(stalledMs);
+        ++s_count;
+        lil_qt::report_ui_frozen(std::uint64_t(stalledMs));
+    }
+
+    // The heartbeat, on the watchdog's thread.
+    static void heartbeat()
+    {
+        ++s_heartbeats;
+        lil_qt::report_frozen_heartbeat();
+    }
+
+    Q_INVOKABLE void setFrozenAfterMs(int ms) const { lilshim::setFrozenAfterMsForTests(ms); }
+
+    // {count, lastAtMs: when the last was made (ms since the epoch, as Date.now()), lastMs: how
+    // long the GUI thread had been stuck then, heartbeats}.
+    Q_INVOKABLE QVariantMap reports() const
+    {
+        return {{QStringLiteral("count"), s_count.load()},
+                {QStringLiteral("lastAtMs"), double(s_lastAtMs.load())},
+                {QStringLiteral("lastMs"), double(s_lastMs.load())},
+                {QStringLiteral("heartbeats"), s_heartbeats.load()}};
+    }
+
+    // One pass of lilshim::watchStep: `state` {lastLoopMs, originMs, reportedFor,
+    // lastHeartbeatMs} in, {report, stalledMs, heartbeat, state} out (`state` with lastLoopMs
+    // set to nowMs, as the watcher sets it when the pass ends).
+    Q_INVOKABLE QVariantMap watchStep(const QVariantMap &state, double nowMs, double beatMs,
+                                      double frozenAfterMs, double heartbeatMs) const
+    {
+        lilshim::WatchState s;
+        s.lastLoopMs = qint64(state.value(QStringLiteral("lastLoopMs")).toDouble());
+        s.originMs = qint64(state.value(QStringLiteral("originMs"), -1).toDouble());
+        s.reportedFor = qint64(state.value(QStringLiteral("reportedFor"), -1).toDouble());
+        s.lastHeartbeatMs = qint64(state.value(QStringLiteral("lastHeartbeatMs"), -1).toDouble());
+        const lilshim::WatchStep step =
+            lilshim::watchStep(s, qint64(nowMs), qint64(beatMs), qint64(frozenAfterMs), qint64(heartbeatMs));
+        s.lastLoopMs = qint64(nowMs);
+        return {{QStringLiteral("report"), step.report},
+                {QStringLiteral("stalledMs"), double(step.stalledMs)},
+                {QStringLiteral("heartbeat"), step.heartbeat},
+                {QStringLiteral("state"),
+                 QVariantMap{{QStringLiteral("lastLoopMs"), double(s.lastLoopMs)},
+                             {QStringLiteral("originMs"), double(s.originMs)},
+                             {QStringLiteral("reportedFor"), double(s.reportedFor)},
+                             {QStringLiteral("lastHeartbeatMs"), double(s.lastHeartbeatMs)}}}};
+    }
+
+private:
+    static inline std::atomic<int> s_heartbeats{0};
+    static inline std::atomic<int> s_count{0};
+    static inline std::atomic<qint64> s_lastAtMs{0};
+    static inline std::atomic<qint64> s_lastMs{0};
 };
 
 // TestLaunch (a context property): lil-image's own launch path for tst_launch (review I-5),
@@ -961,6 +1081,9 @@ public slots:
         lilshim::installContextMenuKey();
         lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
         lilshim::setExportSink(&toExport);
+        // As lil-image does: the stall watchdog's frozen-interface reports (tst_frozen_report).
+        lilshim::setStallReporter(&StallReports::report);
+        lilshim::setStallHeartbeat(&StallReports::heartbeat);
         // tst_real_core (crates/lil-qt/tests/qml_real_core.rs starts this runner as lil-image.exe,
         // beside a test channel's lil-core.exe): the Core singleton connects to that channel's core
         // as lil-image's does, before the QML engine makes it. No other test sets this.
@@ -973,6 +1096,7 @@ public slots:
 
     void qmlEngineAvailable(QQmlEngine *engine)
     {
+        lilshim::watchQmlFiles(engine, &SessionProbe::qmlFile);
         KDDockWidgets::QtQuick::Platform::instance()->setQmlEngine(engine);
         engine->setNetworkAccessManagerFactory(&m_nam);
         if (s_untrusted)
@@ -986,6 +1110,8 @@ public slots:
         engine->rootContext()->setContextProperty(QStringLiteral("TestInput"), &m_input);
         engine->rootContext()->setContextProperty(QStringLiteral("BenchProbe"), &m_probe);
         engine->rootContext()->setContextProperty(QStringLiteral("BenchPump"), &m_pump);
+        engine->rootContext()->setContextProperty(QStringLiteral("StallReports"), &m_stallReports);
+        engine->rootContext()->setContextProperty(QStringLiteral("SessionProbe"), &m_sessionProbe);
         // The theme's bundled face as the application font, as lil-image sets it.
         if (QObject *theme = engine->singletonInstance<QObject *>("Lilith.UiKit", "Theme"))
             lilshim::applyThemeFont(theme->property("fontFamily").toString());
@@ -997,6 +1123,8 @@ private:
     TestInput m_input;
     BenchProbe m_probe;
     BenchPump m_pump;
+    StallReports m_stallReports;
+    SessionProbe m_sessionProbe;
     CountingNamFactory m_nam;
     InertUrlHandler m_inert;
 };

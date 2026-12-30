@@ -440,6 +440,7 @@ fn categories_and_their_defaults() {
             "agent_activity",
             "cap_alert",
             "confirmation_waiting",
+            "diagnostics",
             "director_decision",
             "job_failed",
             "job_finished"
@@ -1511,14 +1512,16 @@ fn a_toast_held_back_while_the_app_was_in_front_goes_out_when_it_closes() {
 fn a_bus_overflow_mid_batch_still_ends_in_one_toast() {
     let env = TestEnv::new();
     let scheme = env.env.activation_scheme();
-    let core = core(&env);
+    let mut core = core(&env);
+    // The overflow is this test's point (build check 5).
+    core.expect_drops("client_queue_full");
     let (notifier, events) = (core.core().notifier().clone(), core.core().events().clone());
     let mut p = pipe(&env, json!({}));
     ready(&mut p);
     let mut a = app(&env);
     let noise = |n: usize| {
         for i in 0..n {
-            events.publish("jobs", json!({"kind": "noise", "n": i}));
+            events.publish_marker("jobs", json!({"kind": "noise", "n": i}));
         }
     };
 
@@ -2095,7 +2098,9 @@ fn a_resync_looks_back_from_the_events_own_time() {
     let env = TestEnv::new();
     let scheme = env.env.activation_scheme();
     let clock = FakeClock::new();
-    let core = core_with(&env, clock.clone(), Some(Arc::new(SeqIds::new())), None);
+    let mut core = core_with(&env, clock.clone(), Some(Arc::new(SeqIds::new())), None);
+    // The overflow that makes the resync is this test's point (build check 5).
+    core.expect_drops("client_queue_full");
     let (notifier, events) = (core.core().notifier().clone(), core.core().events().clone());
     let mut p = pipe(&env, json!({}));
     ready(&mut p);

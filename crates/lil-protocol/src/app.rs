@@ -6,7 +6,9 @@
 //! and returns the [`DesktopSettings`] `desktop.get` returns too, and `app/set_context`
 //! (Appendix G "Session and listing tools"), which needs `context.v1` and sets the session's
 //! project; and of protocol 1.4 (Appendix H), `app/thumbs.request`, `app/asset.trust` and
-//! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`.
+//! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`; and
+//! of protocol 1.6 (Appendix M "App reports"), `app/diagnostics.report`, which needs
+//! `diagnostics.v1`.
 //!
 //! The confirmation list is bounded in bytes (Appendix D "Framing", "bounded in bytes"): a
 //! row's `arguments` longer than [`JSON_LISTED_BYTES`] of JSON are cut, with
@@ -106,6 +108,36 @@ pub const ASSET_TRUST: &str = "app/asset.trust";
 pub const ASSET_AI_EDIT: &str = "app/asset.ai_edit";
 /// The capability the three `app/*` methods of protocol 1.4 need.
 pub const ASSETS_CAPABILITY: &str = "assets.v1";
+
+/// `app/diagnostics.report` (protocol 1.6; Appendix M "App reports"): an app's report of a
+/// problem in itself, which the core turns into an occurrence of a finding.
+pub const DIAGNOSTICS_REPORT: &str = "app/diagnostics.report";
+/// The capability `app/diagnostics.report` needs.
+pub const DIAGNOSTICS_CAPABILITY: &str = "diagnostics.v1";
+// The codes an app may report are those `codes_meta` marks `app`
+// ([`crate::codes_meta::app_codes`]); any other is `params.invalid`.
+/// The longest operation id an app's report or pass names (`op`, [`is_app_op`]).
+pub const APP_OP_MAX: usize = 64;
+
+/// Whether `op` is an operation id an app's report or pass may name: 1 to [`APP_OP_MAX`] bytes of
+/// `a`-`z`, `0`-`9`, `_` and `.`, such as `app_state.load`. A fixed id, so it never holds a path.
+pub fn is_app_op(op: &str) -> bool {
+    !op.is_empty()
+        && op.len() <= APP_OP_MAX
+        && op
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
+}
+/// The frozen-interface detector's heartbeat (Appendix M "App reports"): the stall watcher's
+/// `{heartbeat: "frozen_interface"}` report.
+pub const FROZEN_INTERFACE_HEARTBEAT: &str = "frozen_interface";
+/// The heartbeats an app may report, each with its interval (Appendix M "Values": the
+/// frozen-interface detector's, every 10 minutes while the stall watcher runs); any other name
+/// is `params.invalid`.
+pub const APP_HEARTBEATS: [(&str, std::time::Duration); 1] = [(
+    FROZEN_INTERFACE_HEARTBEAT,
+    std::time::Duration::from_secs(600),
+)];
 
 /// The most confirmations one `app/confirmations.list` returns, and its default.
 pub const LIST_LIMIT_MAX: u32 = 500;
@@ -737,6 +769,89 @@ pub struct AiEditParams {
 pub struct AiEditResult {
     pub human_edit: serde_json::Value,
 }
+
+/// `app/diagnostics.report` params (Appendix D, Appendix M "App reports"): a report
+/// `{code, place, op?, message, data}`, a detector's heartbeat `{heartbeat}`, a pass
+/// `{pass, place, op}`, or a finished session `{session}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DiagnosticsReportParams {
+    Report(AppReport),
+    Heartbeat(AppHeartbeat),
+    Pass(AppPass),
+    Session(AppSession),
+}
+
+/// A report: `code` a code an app may report (`codes_meta`'s `app`), `place`
+/// `<component>:<subject>` (Appendix M "Places and finding ids"), `op` the operation that met it
+/// ([`is_app_op`]; a background code's report names one), `message` with its paths already
+/// redacted by the app, `data` an object (`limited` is the core's, never the app's).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppReport {
+    pub code: String,
+    pub place: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    pub message: String,
+    pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A pass: the app's operation `op` ([`is_app_op`]) ran without failing at `place`, where it
+/// reports `pass`, a background code an app may report: a good run of that operation (QA-114).
+/// `settled` when the operation runs once for good on its subject and this one success settles
+/// it: it counts as all the good runs its key needs (Appendix M, "settled"; QA-114).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppPass {
+    pub pass: String,
+    pub place: String,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
+}
+
+/// A finished session of the app (Appendix M "App sessions", QA-114).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppSession {
+    pub session: AppSessionRun,
+}
+
+/// A session in which you used the app and that ended cleanly, sent at the next start: a good
+/// run of what it ran and didn't meet. `build` is the app's build id and `began_ms` when the
+/// session began (Unix ms); `core_answered` says one core, of the same build, served it and
+/// answered; `files` are the `.qml` and `.js` files it loaded, as a `qml:` place names them;
+/// `met` the places where it met a code that has no pass.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppSessionRun {
+    pub build: String,
+    pub began_ms: i64,
+    pub core_answered: bool,
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met: Vec<AppMet>,
+}
+
+/// A problem an app's session met: `code` at `place`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppMet {
+    pub code: String,
+    pub place: String,
+}
+
+/// A heartbeat: `heartbeat` one of [`APP_HEARTBEATS`]' names, with no code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppHeartbeat {
+    pub heartbeat: String,
+}
+
+/// `app/diagnostics.report` result: `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnosticsReportResult {}
 
 #[cfg(test)]
 mod tests {

@@ -14,7 +14,8 @@
 //! Comments, log calls (`tracing::…!(…)`, to the parenthesis that closes the one it opens) and
 //! test modules are not read. A literal that must name something internal (a message only for
 //! a bug report, or a reason only logged) is listed in [`EXCEPTIONS`] by its exact text, with
-//! the reason. Files shared with other plans are read only in their backup parts.
+//! the reason. Files shared with other plans are read only in their backup parts. The
+//! diagnostics' files are read too, for runs of spaces only ([`diagnostics_sources`]).
 //!
 //! # Checked at run time
 //!
@@ -73,7 +74,7 @@
 //!   `every_backup_tool_line_is_plain_and_appendix_ls`. As runs, checks and `lil doctor` give
 //!   them: `core/backup_run.rs`
 //!   `a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_again` and
-//!   `a_failed_second_pass_keeps_the_first`; `core/backup_tools.rs`
+//!   `a_failed_second_pass_keeps_the_first`; `core/backup_tools/doctor.rs`
 //!   `the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter` and
 //!   `the_doctor_reports_a_failed_check_after_a_failed_second_pass_too`. restic's own text, the
 //!   error's `detail`, isn't owner words and is out of scope; the "Details" heading over it is
@@ -112,7 +113,7 @@
 //!   a sheet's shape, a wrong password, no backups on a connected drive, `cli/backup_cli.rs`
 //!   `reconnects_refusals_name_nothing_internal`.
 //! - **`lil doctor`'s backup lines**: every state of a drive and of the newest backup in
-//!   `core/backup_tools.rs`'s `the_doctor_*` tests, through `backup_lines` (opens, not
+//!   `core/backup_tools/doctor.rs`'s `the_doctor_*` tests, through `backup_lines` (opens, not
 //!   connected, a password that doesn't open it, unreadable, another drive than the one added,
 //!   its last check's problem, old backups not removed, unopened while a run or a reconnect is
 //!   out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
@@ -161,7 +162,7 @@
 //! - **`job.retry` of a restore** (`job.not_retryable`): `core/backup_restore.rs`
 //!   `a_restore_queued_at_a_restart_ends_interrupted`, through `refusal`.
 //! - **`suite.toml`'s backup drives that can't be read**, as `lil doctor`'s line (damaged,
-//!   with and without the line the parse error points at): `core/backup_tools.rs`
+//!   with and without the line the parse error points at): `core/backup_tools/doctor.rs`
 //!   `the_doctor_reports_records_it_cant_read`.
 //! - **A backup run's message**: every run `core/backup_run.rs` waits for, through `words`
 //!   (busy, a stale lock, a partial backup, the checks before restic, a failed step or second
@@ -238,25 +239,60 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
-/// The files read (module docs).
-fn sources() -> Vec<Source> {
+#[test] // spec: OPS-103
+fn a_folders_files_are_read_at_every_depth() {
+    let read = whole_folders(&[("crates/lil-core/src/diagnostics", &["rs"])]);
+    let paths: Vec<&str> = read.iter().map(|s| s.path.as_str()).collect();
+    for path in ["store.rs", "detectors/mod.rs"] {
+        let path = format!("crates/lil-core/src/diagnostics/{path}");
+        assert!(paths.contains(&path.as_str()), "{path}: {paths:?}");
+    }
+}
+
+/// Every file with one of the extensions in each folder, at any depth.
+fn whole_folders(folders: &[(&str, &[&str])]) -> Vec<Source> {
     let mut out = Vec::new();
-    for (dir, exts) in [
-        ("apps/lil-ui-kit/qml/panels/backups", &["qml", "js"][..]),
-        ("crates/lil-core/src/backup", &["rs"][..]),
-    ] {
+    for (dir, exts) in folders {
         let mut names: Vec<PathBuf> = std::fs::read_dir(repo().join(dir))
             .unwrap_or_else(|e| panic!("{dir}: {e}"))
             .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|x| exts.iter().any(|e| x == *e)))
             .collect();
         names.sort();
         for name in names {
-            let rust = name.extension().is_some_and(|x| x == "rs");
-            let file = name.file_name().unwrap().to_string_lossy().into_owned();
-            out.push(whole(&format!("{dir}/{file}"), rust));
+            let path = format!("{dir}/{}", name.file_name().unwrap().to_string_lossy());
+            if name.is_dir() {
+                out.extend(whole_folders(&[(path.as_str(), *exts)]));
+            } else if let Some(ext) = name.extension()
+                && exts.iter().any(|e| ext == *e)
+            {
+                out.push(whole(&path, ext == "rs"));
+            }
         }
     }
+    out
+}
+
+/// The diagnostics' files, whose words are read for runs of spaces only: most of what their
+/// sources hold is an agent's (tool descriptions, refusals), which names tools and fields.
+fn diagnostics_sources() -> Vec<Source> {
+    let mut out = whole_folders(&[
+        ("apps/lil-ui-kit/qml/panels/diagnostics", &["qml", "js"]),
+        ("crates/lil-core/src/diagnostics", &["rs"]),
+    ]);
+    out.extend([
+        whole("crates/lil-core/src/tools/doctor_tools.rs", true),
+        whole("crates/lil-cli/src/user/doctor.rs", true),
+    ]);
+    out
+}
+
+/// The files read (module docs).
+fn sources() -> Vec<Source> {
+    let mut out = whole_folders(&[
+        ("apps/lil-ui-kit/qml/panels/backups", &["qml", "js"]),
+        ("crates/lil-core/src/backup", &["rs"]),
+        ("crates/lil-core/src/tools/backup_tools", &["rs"]),
+    ]);
     out.extend([
         whole(
             "apps/lil-ui-kit/qml/panels/diagnostics/StatusLines.qml",
@@ -570,6 +606,24 @@ fn offenders() -> Vec<String> {
         }
     }
     out
+}
+
+/// The words of the Diagnostics panel, the checks, the detectors and `lil doctor` hold no run of
+/// two or more spaces either.
+#[test] // spec: OPS-103, QA-108
+fn the_diagnostics_words_hold_no_run_of_spaces() {
+    let mut read = 0;
+    let mut found = Vec::new();
+    for source in diagnostics_sources() {
+        for piece in pieces(&source) {
+            read += 1;
+            for run in space_runs(&piece.text) {
+                found.push(format!("{}:{}: {run:?}", source.path, piece.line));
+            }
+        }
+    }
+    assert!(read > 500, "only {read} pieces read");
+    assert!(found.is_empty(), "runs of spaces:\n{}", found.join("\n"));
 }
 
 #[test] // spec: OPS-087, OPS-103, OPS-109

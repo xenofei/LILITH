@@ -130,17 +130,18 @@ pub fn is_reserve_vram_gb(s: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // The desktop settings (APP-146, CORE-160, ARCH-127; Appendix G "Notifications").
 
-/// The notification categories plan 4a knows, each on by default (owner decision 2026-10-22),
-/// in `suite.toml`'s `[notifications]` by name. The set is open: a later plan adds a category
-/// here; any other key under `[notifications]` (an old `job_progress` among them) is kept and
-/// ignored.
-pub const NOTIFICATION_CATEGORIES: [&str; 6] = [
+/// The notification categories plan 4a knows, and `diagnostics`, which plan DF adds (QA-115),
+/// each on by default (owner decision 2026-10-22), in `suite.toml`'s `[notifications]` by name.
+/// The set is open: a later plan adds a category here; any other key under `[notifications]`
+/// (an old `job_progress` among them) is kept and ignored.
+pub const NOTIFICATION_CATEGORIES: [&str; 7] = [
     "job_finished",
     "job_failed",
     "confirmation_waiting",
     "cap_alert",
     "director_decision",
     "agent_activity",
+    "diagnostics",
 ];
 /// `[notifications] quiet_while_fullscreen` unless it is set.
 pub const DEFAULT_QUIET_WHILE_FULLSCREEN: bool = true;
@@ -233,7 +234,7 @@ mod tests {
         );
         let d = DesktopToml::default();
         assert!(d.notifications.iter().all(|(_, on)| *on));
-        assert_eq!(d.notifications.len(), 6);
+        assert_eq!(d.notifications.len(), 7);
         assert!(!d.notifications.iter().any(|(c, _)| *c == "job_progress"));
         assert!(d.quiet_while_fullscreen && !d.fullscreen_autopause && d.keep_awake_gpu);
 
@@ -251,7 +252,7 @@ mod tests {
             "a value that isn't a boolean is the default"
         );
         assert!(on("job_failed"));
-        assert_eq!(got.notifications.len(), 6, "unknown keys are ignored");
+        assert_eq!(got.notifications.len(), 7, "unknown keys are ignored");
         assert!(!got.quiet_while_fullscreen);
         assert!(got.fullscreen_autopause);
         assert!(!got.keep_awake_gpu);

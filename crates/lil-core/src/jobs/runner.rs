@@ -28,7 +28,9 @@ use lil_platform::{Clock, IdSource};
 use lil_protocol::app::{QueueLane, QueueState};
 use lil_protocol::codes::{self, CodeSpec};
 use lil_protocol::estimate::{Estimate, UnknownReason, WallPart};
-use lil_protocol::{ErrorBody, ErrorCategory, Outcome, RetryPolicy, ToolOutput, args_hash};
+use lil_protocol::{
+    ErrorBody, ErrorCategory, Outcome, RetryPolicy, SpanKind, SpanStatus, ToolOutput, args_hash,
+};
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
@@ -49,7 +51,9 @@ use super::{
     STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw, WithdrawOutcome,
     backoff,
 };
-use crate::events::{EventBus, SnapshotProvider};
+use crate::events::{
+    CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, SnapshotProvider, span as event_span,
+};
 use crate::lifecycle::{IdleBlocker, ShutdownPhase, ShutdownStep};
 use crate::pipeline::apply_record;
 use crate::state::{StateDb, StateError, StateRegistry};
@@ -172,6 +176,11 @@ struct Info {
     /// The `wall_s` part of the estimate it took at submission: the watchdog's bound
     /// (ARCH-072).
     wall: Option<WallPart>,
+    /// The span it was submitted in, the tool call that queued it: each run's span links to
+    /// it (QA-107, PDF-R5). `None` for a job this run of the core didn't queue.
+    queued_by: Option<String>,
+    /// When it was queued (Unix seconds, its row's `created`), also by an earlier core run.
+    created_utc: i64,
 }
 
 /// Where a withdrawal of a job's pending prompt stands (CORE-160).
@@ -225,6 +234,13 @@ struct Active {
     exec_start: Option<Duration>,
     /// The watchdog flagged it.
     slow: bool,
+    /// Its run's event span, once it runs: what the periodic checks publish its events in.
+    span: Option<Arc<event_span::Span>>,
+    /// When it last began to wait in the queue (Unix seconds): when it was queued, or when a
+    /// preemption or a withdrawal put it back ([`Shared::held_jobs`]).
+    waiting_since_utc: i64,
+    /// When the restart's hold of it began (Unix seconds): its row's `queue_paused` write.
+    restart_held_since_utc: Option<i64>,
 }
 
 #[derive(Default)]
@@ -236,6 +252,8 @@ struct LaneState {
     reasons: Vec<PauseReason>,
     /// The prompts the current pause withdrew from the engine.
     withdrawn: u32,
+    /// When its pause began (Unix seconds): its first reason set, while one is.
+    paused_since_utc: Option<i64>,
 }
 
 impl LaneState {
@@ -444,7 +462,7 @@ fn read<T: Clone>(m: &RwLock<T>) -> T {
 }
 
 fn state_unavailable(e: &StateError, trace_id: &str) -> ErrorBody {
-    tracing::error!(trace_id, error = %e, "state.db failed during a job operation");
+    tracing::error!(answered = true, trace_id, error = %e, "state.db failed during a job operation");
     ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         "The core's state database is not available; retry with the same idempotency key.",
@@ -779,12 +797,35 @@ impl Shared {
             .publish(&format!("job:{id}"), json!({"kind": "status", "job": job}));
     }
 
+    /// Where a failure of a scope's jobs is reported: its workspace, else the core's process.
+    fn diagnostics(&self, workspace: Option<&Arc<OpenWorkspace>>) -> PlacedSink {
+        match workspace {
+            Some(open) => open.store.diagnostics().clone(),
+            None => self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        }
+    }
+
     /// The jobs log line, the events and the `job.wait` wake-up for `row`'s new state.
     async fn announce(&self, open: Option<&Arc<OpenWorkspace>>, row: &JobRow) {
-        if let Some(open) = open
-            && let Err(e) = open.store.append_log(LogKind::Jobs, row.log_record()).await
-        {
-            tracing::warn!(job_id = %row.job_id, error = %e, "a jobs log line could not be written");
+        if let Some(open) = open {
+            match open.store.append_log(LogKind::Jobs, row.log_record()).await {
+                Ok(_) => open
+                    .store
+                    .diagnostics()
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("jobs.log_line")),
+                Err(e) => {
+                    tracing::warn!(job_id = %row.job_id, error = %e, "a jobs log line could not be written");
+                    let diagnostics = open.store.diagnostics();
+                    diagnostics.report(
+                &codes::CORE_RECORD_FAILED, Op::of("jobs.log_line"),
+                &format!("A job's change of state could not be added to the workspace's jobs log, and it is not added later: {e}"),
+                json!({"job_id": row.job_id, "status": row.status}),
+            );
+                }
+            }
         }
         let job = serde_json::to_value(self.summary(row)).expect("a job summary serialises");
         self.events
@@ -842,7 +883,7 @@ impl Shared {
             && before != Some(Substatus::Submitting)
             && let Err(e) = self.failpoints.hit("jobs.after_submitting")
         {
-            tracing::warn!(job_id = id, error = %e, "fail point jobs.after_submitting");
+            tracing::info!(job_id = id, error = %e, "fail point jobs.after_submitting");
         }
         Ok(Some(row))
     }
@@ -856,9 +897,19 @@ impl Shared {
         guard: Option<Guard>,
     ) -> Option<JobRow> {
         match self.apply_checked(id, scope, c, guard).await {
-            Ok(row) => row,
+            Ok(row) => {
+                self.diagnostics(scope.workspace())
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("jobs.write_state"));
+                row
+            }
             Err(e) => {
                 tracing::error!(job_id = id, error = %e, "a job's state change could not be written");
+                let diagnostics = self.diagnostics(scope.workspace());
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED, Op::of("jobs.write_state"),
+                    &format!("A job's new state could not be written down, so Jobs may show an old one until the core starts again: {e}"),
+                    json!({"job_id": id}),
+                );
                 None
             }
         }
@@ -870,8 +921,18 @@ impl Shared {
     async fn ctx_from_row(self: &Arc<Self>, row: &JobRow, scope: &Scope) -> Option<JobCtx> {
         let Some(kind) = self.static_kind(&row.kind) else {
             tracing::error!(job_id = %row.job_id, kind = %row.kind, "no handler runs this kind any more; the job's completions can't run");
+            let diagnostics = self.diagnostics(scope.workspace());
+            diagnostics.report(
+                &codes::CORE_RECORD_FAILED, Op::new("jobs.handler_for_kind", &row.kind),
+                &format!("No part of the suite runs jobs of kind {} any more, so a job's usage and set-aside spending can't be settled.", row.kind),
+                json!({"job_id": row.job_id, "job_kind": row.kind}),
+            );
             return None;
         };
+        self.diagnostics(scope.workspace()).passed(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("jobs.handler_for_kind", &row.kind),
+        );
         Some(JobCtx {
             id: JobId(row.job_id.clone()),
             spec: row.spec(kind),
@@ -917,12 +978,20 @@ impl Shared {
                 }
                 Ok(_) => return Writer::Other,
                 Err(e) => {
-                    tracing::warn!(job_id = %of, error = %e, "the job a retry retries can't be read; its writes are an agent's");
+                    tracing::info!(job_id = %of, error = %e, "the job a retry retries can't be read; its writes are an agent's");
                     return Writer::Other;
                 }
             }
         }
         Writer::Owner
+    }
+
+    /// Tells the completions that `ctx`'s job started ([`JobCompletion::started`]), in
+    /// registration order.
+    async fn run_started(&self, ctx: &JobCtx) {
+        for c in read(&self.completions) {
+            c.started(ctx).await;
+        }
     }
 
     /// Runs the completions, in registration order.
@@ -953,7 +1022,9 @@ impl Shared {
         // What was held is reported even when the recovery then failed: those jobs are queued,
         // and the recovery tried again skips them.
         if !held.is_empty() {
-            tracing::warn!(
+            // A job held past 10 minutes is the `job_held` detector's finding (QA-109); the
+            // restart hold's toast tells you now.
+            tracing::info!(
                 count = held.len(),
                 scope = %scope.key(),
                 "jobs of an earlier core run that never started are held; they run once you resume them"
@@ -994,7 +1065,7 @@ impl Shared {
             if let Some((before, after)) =
                 record::update(scope.db(), &row.job_id, c, self.now()).await?
             {
-                tracing::warn!(job_id = %after.job_id, substatus = ?after.substatus, "a job of an earlier core run is interrupted; it doesn't run again");
+                tracing::info!(job_id = %after.job_id, substatus = ?after.substatus, "a job of an earlier core run is interrupted; it doesn't run again");
                 self.announce(scope.workspace(), &after).await;
                 if never_ran(before)
                     && let Some(ctx) = self.ctx_from_row(&after, scope).await
@@ -1031,6 +1102,8 @@ impl Shared {
             batch: (row.batch_id.clone(), row.batch_index),
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
+            queued_by: None,
+            created_utc: row.created_utc,
         };
         if !self.enqueue_held(info, row) {
             return Ok(false);
@@ -1073,7 +1146,7 @@ impl Shared {
         let Some(kind) = self.static_kind(&row.kind) else {
             return false;
         };
-        tracing::warn!(job_id = %row.job_id, external_id = ?row.external_id, "a job with external side effects of an earlier core run is taken up again in its engine");
+        tracing::info!(job_id = %row.job_id, external_id = ?row.external_id, "a job with external side effects of an earlier core run is taken up again in its engine");
         if let Some(id) = &row.external_id {
             lock(&self.adopted).insert(id.clone());
         }
@@ -1091,6 +1164,8 @@ impl Shared {
             batch: (row.batch_id.clone(), row.batch_index),
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
+            queued_by: None,
+            created_utc: row.created_utc,
         };
         self.enqueue(info, false, row.order_key)
     }
@@ -1251,6 +1326,8 @@ impl Shared {
                 batch: (batch_id, batch_index),
                 windows: Arc::default(),
                 wall: estimate.and_then(|e| e.wall_s),
+                queued_by: event_span::current().map(|s| s.id().to_string()),
+                created_utc: now,
             });
         }
         // Each job's lock is held from its insert to its first announcement.
@@ -1361,7 +1438,7 @@ impl Shared {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::error!(error = %e, "the order counter's mark can't be read");
+                        tracing::info!(error = %e, "the order counter's mark can't be read");
                     }
                 }
             })
@@ -1376,7 +1453,7 @@ impl Shared {
     /// Writes `key` as the order counter's high-water mark (logged when it can't be).
     async fn keep_order_mark(&self, key: i64) {
         if let Err(e) = record::raise_order_mark(self.states.suite(), key).await {
-            tracing::error!(error = %e, "the order counter's mark can't be written");
+            tracing::info!(error = %e, "the order counter's mark can't be written");
         }
     }
 
@@ -1399,6 +1476,8 @@ impl Shared {
     /// A new queue entry for `info`'s job, with its class place `order_key`.
     fn active(info: Info, order_key: i64) -> Active {
         Active {
+            waiting_since_utc: info.created_utc,
+            restart_held_since_utc: None,
             info,
             order_key,
             restart_held: false,
@@ -1423,6 +1502,7 @@ impl Shared {
             waiting_for_vram: false,
             exec_start: None,
             slow: false,
+            span: None,
         }
     }
 
@@ -1466,6 +1546,9 @@ impl Shared {
         }
         let mut a = Shared::active(info, row.order_key);
         a.restart_held = true;
+        // Held since its row was written `queue_paused`: earlier, by an earlier core's
+        // pause, or now, by this hold (`Shared::hold`).
+        a.restart_held_since_utc = Some(row.paused_utc().unwrap_or_else(|| self.now()));
         a.held_shown = true;
         a.reasons_shown = vec![RESTART_REASON.to_string()];
         a.substatus = row.substatus;
@@ -1625,7 +1708,7 @@ impl Shared {
         self.publish_queues();
         for (id, scope) in held {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it is still held and not shown so already.
                 let still_held: Guard = |a| {
                     a.held_shown
@@ -1641,11 +1724,11 @@ impl Shared {
                         Some(still_held),
                     )
                     .await;
-            });
+            }));
         }
         for (id, scope) in released {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it is still released, not picked since, and shown held.
                 let still_released: Guard = |a| {
                     !a.held_shown
@@ -1662,15 +1745,17 @@ impl Shared {
                         Some(still_released),
                     )
                     .await;
-            });
+            }));
         }
         for (id, scope) in reasons_changed {
             let shared = self.clone();
-            tokio::spawn(async move { shared.announce_live(&id, &scope).await });
+            tokio::spawn(event_span::in_current(async move {
+                shared.announce_live(&id, &scope).await;
+            }));
         }
         for (id, scope) in wait {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it still waits: a job admitted meanwhile is `submitting` already.
                 let still_waiting: Guard = |a| a.waiting_for_vram && !a.running && !a.completing;
                 shared
@@ -1681,11 +1766,11 @@ impl Shared {
                         Some(still_waiting),
                     )
                     .await;
-            });
+            }));
         }
         for (id, scope) in rewait {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it still waits for its turn: not picked and waiting again since,
                 // and not held meanwhile.
                 let overtaken: Guard =
@@ -1693,7 +1778,7 @@ impl Shared {
                 shared
                     .apply(&id, &scope, Change::to(Substatus::Waiting), Some(overtaken))
                     .await;
-            });
+            }));
         }
         for (id, unchecked) in start {
             let shared = self.clone();
@@ -1724,7 +1809,7 @@ impl Shared {
                 let mut error = ErrorBody::new(
                     &codes::STORE_DISK_FULL,
                     format!(
-                        "The job needs {need} bytes free on the volume of {shown}, and it has {free}. Free some space and retry."
+                        "The job needs {need} bytes free on its volume, and it has {free}. Free some space and retry. The folder: {shown}"
                     ),
                     &info.trace_id,
                 );
@@ -1733,7 +1818,7 @@ impl Shared {
             }
             Ok(_) => None,
             Err(e) => {
-                tracing::warn!(job_id = %info.id, error = %e, "the free space for a job can't be read; it runs");
+                tracing::info!(job_id = %info.id, error = %e, "the free space for a job can't be read; it runs");
                 None
             }
         }
@@ -1783,7 +1868,15 @@ impl Shared {
             return;
         };
         let span = tracing::info_span!("job", job_id = %id, trace_id = %info.trace_id);
-        async move {
+        // Its event span (QA-107, PDF-R5): a `consumer` linked to the call that queued it.
+        let job = self
+            .events
+            .open_span(SpanKind::Consumer, info.queued_by.iter().cloned().collect());
+        if let Some(a) = self.queue().jobs.get_mut(&id) {
+            a.span = Some(job.clone());
+        }
+        let events = self.events.clone();
+        let body = async move {
             let Some(handler) = self.handler(info.spec.kind) else {
                 let error = ErrorBody::new(&codes::CORE_BUG, "The job's handler is gone.", &info.trace_id);
                 return self.complete(&info, 1, End::Failed(error)).await;
@@ -1793,6 +1886,7 @@ impl Shared {
             if let Some(error) = self.preflight(&info).await {
                 return self.complete(&info, attempt, End::Failed(error)).await;
             }
+            let mut announced = false;
             loop {
                 // The watchdog and the stall rule measure each attempt from its own start.
                 if let Some(a) = self.queue().jobs.get_mut(&id) {
@@ -1829,7 +1923,7 @@ impl Shared {
                         if preempted {
                             return self.requeue(&info).await;
                         }
-                        tracing::warn!("a job's row is final or gone before its attempt; it doesn't run");
+                        tracing::info!("a job's row is final or gone before its attempt; it doesn't run");
                         self.leave(&info);
                         return self.pump();
                     }
@@ -1849,13 +1943,19 @@ impl Shared {
                         _ => false,
                     }
                 };
+                if proceed && !announced {
+                    announced = true;
+                    self.run_started(&ctx).await;
+                }
                 let result = if proceed {
                     let (h, c) = (handler.clone(), ctx.clone());
-                    let run = tokio::spawn(async move { h.run(&c).await }.in_current_span());
+                    let run = tokio::spawn(event_span::in_current(
+                        async move { h.run(&c).await }.in_current_span(),
+                    ));
                     match run.await {
                         Ok(result) => result,
                         Err(e) => {
-                            tracing::error!(error = %e, "a job handler panicked");
+                            tracing::error!(answered = true, error = %e, "a job handler panicked");
                             Err(JobFailure::Final(ErrorBody::new(
                                 &codes::CORE_BUG,
                                 format!("The {} job failed with an internal error. This is a bug in LILITH.", info.spec.kind),
@@ -1928,8 +2028,9 @@ impl Shared {
                 return self.complete(&info, attempt, end).await;
             }
         }
-        .instrument(span)
-        .await;
+        .instrument(span);
+        job.clone().scope(body).await;
+        events.end_span(&job);
     }
 
     /// A job whose attempt couldn't be persisted (I8, CORE-120): its handler never ran. It is
@@ -1976,6 +2077,7 @@ impl Shared {
             }
             if let Some(a) = q.jobs.get_mut(info.id.as_str()) {
                 a.running = false;
+                a.waiting_since_utc = self.now();
                 a.head = true;
                 a.preempted = false;
                 a.engine_cancel_sent = false;
@@ -1998,7 +2100,7 @@ impl Shared {
             let mut q = self.queue();
             let cancelling = q.jobs.get(info.id.as_str()).is_some_and(|a| a.cancelling);
             if !cancelling {
-                Self::leave_lane_queued(&mut q, info);
+                Self::leave_lane_queued(&mut q, info, self.now());
                 self.tell_busy(&mut q);
             }
             cancelling
@@ -2011,13 +2113,14 @@ impl Shared {
     }
 
     /// [`Shared::requeue_withdrawn`]'s change to the queue: the job leaves its lane and waits.
-    fn leave_lane_queued(q: &mut Queue, info: &Info) {
+    fn leave_lane_queued(q: &mut Queue, info: &Info, now: i64) {
         let lane = info.spec.lane.index();
         if q.lanes[lane].running.as_deref() == Some(info.id.as_str()) {
             q.lanes[lane].running = None;
         }
         if let Some(a) = q.jobs.get_mut(info.id.as_str()) {
             a.running = false;
+            a.waiting_since_utc = now;
             a.withdrawal = Withdrawal::None;
             a.engine_cancel_sent = false;
             a.exec_start = None;
@@ -2051,6 +2154,15 @@ impl Shared {
             }
         }
         let id = info.id.as_str();
+        // The run's span, when it ends in its own run (a `consumer` span, run_job's), takes
+        // the end's status; a queued job cancelled by a call leaves the call's span alone.
+        if let Some(run) = event_span::current().filter(|s| s.kind() == SpanKind::Consumer) {
+            run.set_status(match end {
+                End::Succeeded(_) => SpanStatus::Ok,
+                End::Cancelled => SpanStatus::Unset,
+                End::Failed(_) | End::Interrupted { .. } | End::Unknown(_) => SpanStatus::Error,
+            });
+        }
         self.tell_end(&info.id);
         // CORE-128, ARCH-022: only local work is re-run automatically, and never while the
         // core drains. The re-run takes the reservation over.
@@ -2113,7 +2225,7 @@ impl Shared {
             self.run_completions(&ctx, &outcome, done).await;
         }
         if !self.still_completing(id) {
-            tracing::warn!(
+            tracing::info!(
                 job_id = id,
                 "the shutdown step marked the job interrupted during its completions; its end is not recorded"
             );
@@ -2124,7 +2236,7 @@ impl Shared {
             End::Succeeded(done) => match self.recorded(info, done, now).await {
                 Some(c) => c,
                 None => {
-                    tracing::warn!(
+                    tracing::info!(
                         job_id = id,
                         "the shutdown step marked the job interrupted before its Record step; its end is not recorded"
                     );
@@ -2197,7 +2309,7 @@ impl Shared {
                 batch: Some(info.batch.clone()),
             };
             if let Err(e) = self.submit_new(&info.scope, new).await {
-                tracing::warn!(job_id = id, code = %e.code, "the re-run of an interrupted agent job could not be queued");
+                tracing::info!(job_id = id, code = %e.code, "the re-run of an interrupted agent job could not be queued");
                 if let Some(rv) = &info.reservation {
                     self.reservations().release(rv, id).await;
                 }
@@ -2626,7 +2738,9 @@ impl Shared {
             a.info.scope.clone()
         };
         let (shared, id) = (self.clone(), id.to_string());
-        tokio::spawn(async move { shared.announce_live(&id, &scope).await });
+        tokio::spawn(event_span::in_current(async move {
+            shared.announce_live(&id, &scope).await;
+        }));
     }
 
     /// Changes what a running job's run reported (`JobCtx::mark_cached` and the like).
@@ -2664,7 +2778,7 @@ impl Shared {
     /// `{kind: "unresponsive", on}` on `job:<id>` (ARCH-072).
     fn publish_unresponsive(&self, id: &str, on: bool) {
         if on {
-            tracing::warn!(
+            tracing::info!(
                 job_id = id,
                 "a running job has reported nothing for the stall time; it keeps running"
             );
@@ -2697,12 +2811,16 @@ impl Shared {
                     });
                 if stalled != a.unresponsive {
                     a.unresponsive = stalled;
-                    flips.push((id.clone(), stalled));
+                    flips.push((id.clone(), stalled, a.span.clone()));
                 }
             }
         }
-        for (id, on) in flips {
-            self.publish_unresponsive(&id, on);
+        // In the job's span: this runs from the periodic check, outside it.
+        for (id, on, span) in flips {
+            match span {
+                Some(span) => span.enter(|| self.publish_unresponsive(&id, on)),
+                None => self.publish_unresponsive(&id, on),
+            }
         }
     }
 
@@ -2711,7 +2829,7 @@ impl Shared {
     /// on `job:<id>`. It never cancels.
     fn watchdog(self: &Arc<Self>) {
         let now = self.clock.monotonic();
-        let slow: Vec<(String, Scope)> = {
+        let slow: Vec<(String, Scope, Option<Arc<event_span::Span>>)> = {
             let mut q = self.queue();
             q.jobs
                 .iter_mut()
@@ -2724,14 +2842,15 @@ impl Shared {
                 })
                 .map(|(id, a)| {
                     a.slow = true;
-                    (id.clone(), a.info.scope.clone())
+                    (id.clone(), a.info.scope.clone(), a.span.clone())
                 })
                 .collect()
         };
-        for (id, scope) in slow {
+        for (id, scope, span) in slow {
             let shared = self.clone();
-            tokio::spawn(async move {
-                tracing::warn!(job_id = %id, "a job runs past its watchdog bound (3 times its expected time, or its history's); it keeps running");
+            // In the job's span: this runs from the periodic check, outside it.
+            tokio::spawn(event_span::in_span(span, async move {
+                tracing::info!(job_id = %id, "a job runs past its watchdog bound (3 times its expected time, or its history's); it keeps running");
                 let c = Change {
                     watchdog: Some("slow".to_string()),
                     ..Change::default()
@@ -2744,13 +2863,41 @@ impl Shared {
                         json!({"kind": "watchdog", "watchdog": "slow"}),
                     );
                 }
-            });
+            }));
         }
     }
 
     /// `lane`'s pause now.
     fn queue_state(&self, lane: Lane) -> QueueState {
         Self::lane_state(&self.queue(), lane)
+    }
+
+    /// The queued jobs a lane's pause or a restart holds now, each with when its hold began
+    /// ([`Jobs::held_jobs`]).
+    fn held_jobs(&self) -> Vec<(String, i64)> {
+        let q = self.queue();
+        let mut held: Vec<(String, i64)> = q
+            .jobs
+            .iter()
+            .filter_map(|(id, a)| {
+                let lane = &q.lanes[a.info.spec.lane.index()];
+                // Not queued (running, ending): no hold.
+                if a.hold_reasons(lane).is_empty() {
+                    return None;
+                }
+                let paused = (!lane.holding(a.info.spec.priority).is_empty())
+                    .then_some(lane.paused_since_utc)
+                    .flatten();
+                let restart = a.restart_held.then_some(a.restart_held_since_utc).flatten();
+                let began = match (paused, restart) {
+                    (Some(p), Some(r)) => p.min(r),
+                    (one, other) => one.or(other).unwrap_or(a.waiting_since_utc),
+                };
+                Some((id.clone(), began.max(a.waiting_since_utc)))
+            })
+            .collect();
+        held.sort();
+        held
     }
 
     /// `lane`'s pause in `q`.
@@ -2865,7 +3012,7 @@ impl Shared {
             return outcome;
         }
         if let Err(e) = self.failpoints.hit("jobs.after_withdraw") {
-            tracing::warn!(job_id = id, error = %e, "fail point jobs.after_withdraw");
+            tracing::info!(job_id = id, error = %e, "fail point jobs.after_withdraw");
         }
         // Only while still deciding: a late "gone" may have taken the withdrawal over (M1),
         // and then its row and count are that path's.
@@ -2923,7 +3070,7 @@ impl Shared {
             Ok(Some(row)) if !row.status.is_final() => row,
             Ok(_) => return,
             Err(e) => {
-                tracing::error!(job_id = %info.id, error = %e, "a running job could not be marked interrupted");
+                tracing::info!(job_id = %info.id, error = %e, "a running job could not be marked interrupted; the next start's recovery marks it");
                 return;
             }
         };
@@ -3007,7 +3154,7 @@ impl Shared {
             late
         };
         for info in &late {
-            tracing::warn!(job_id = %info.id, "a job's completions did not finish before the shutdown; it is marked interrupted");
+            tracing::info!(job_id = %info.id, "a job's completions did not finish before the shutdown; it is marked interrupted");
             self.persist_one(info, true).await;
         }
     }
@@ -3971,6 +4118,9 @@ impl Jobs {
             let mut q = s.queue();
             let li = lane.index();
             if !q.lanes[li].reasons.contains(&why) {
+                if q.lanes[li].reasons.is_empty() {
+                    q.lanes[li].paused_since_utc = Some(s.now());
+                }
                 q.lanes[li].reasons.push(why);
             }
             let Queue { jobs, lanes, .. } = &mut *q;
@@ -4014,6 +4164,7 @@ impl Jobs {
             q.lanes[li].reasons.retain(|r| *r != why);
             if q.lanes[li].reasons.is_empty() {
                 q.lanes[li].withdrawn = 0;
+                q.lanes[li].paused_since_utc = None;
             }
             if why == PauseReason::Manual {
                 Shared::release_held(&mut q, lane);
@@ -4048,6 +4199,16 @@ impl Jobs {
         self.shared.queue_state(lane)
     }
 
+    /// The queued jobs held now by a lane's pause or a restart (`queue_paused`), in id order,
+    /// each with when its hold began (Unix seconds): the later of when it last began to wait
+    /// (queued, or put back by a preemption or a withdrawal) and when the hold began (the
+    /// lane's pause, or the restart hold's `queue_paused` write, kept in the row across a
+    /// restart). A job running is never held. What the `job_held` detector reads (QA-109); it
+    /// only reads the queue.
+    pub fn held_jobs(&self) -> Vec<(String, i64)> {
+        self.shared.held_jobs()
+    }
+
     /// The jobs of batch `batch_id`, narrowly ([`super::BatchJob`]), by index, from whichever
     /// writable database holds it (a batch id is unique across the suite): every attempt,
     /// retries included. Empty when no open database has it, or one can't be read (logged).
@@ -4058,7 +4219,7 @@ impl Jobs {
                 Ok(rows) if rows.is_empty() => {}
                 Ok(rows) => return rows,
                 Err(e) => {
-                    tracing::warn!(batch_id, error = %e, "a batch's jobs could not be read");
+                    tracing::info!(batch_id, error = %e, "a batch's jobs could not be read");
                 }
             }
         }
@@ -4103,7 +4264,7 @@ impl Jobs {
         for (_, db) in self.shared.states.writable_dbs() {
             match record::batches_finished_since(&db, since_utc).await {
                 Ok(found) => out.extend(found),
-                Err(e) => tracing::warn!(error = %e, "the finished batches could not be read"),
+                Err(e) => tracing::info!(error = %e, "the finished batches could not be read"),
             }
         }
         out.sort();
@@ -4593,6 +4754,15 @@ mod tests {
         jobs.list(&caller(None), newest).await.unwrap();
         let read = reads();
         assert_eq!(read, [(false, 3)]);
+        // The jobs' tasks still hold the state registry, so the folder can go only once the
+        // databases are closed: the close joins each database's thread, whatever still holds
+        // the registry. The shutdown step before it only mirrors the core's stop.
+        jobs.persist_interrupted_step().run().await;
+        drop(jobs);
+        tokio::task::spawn_blocking(move || states.close())
+            .await
+            .unwrap();
+        assert_eq!(env.close(), Ok(()), "the test's folder was left behind");
     }
 
     /// N2: a cancel of a queued job that races the shutdown step (its end has begun when the

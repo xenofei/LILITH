@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::sid;
+use crate::timing;
 
 /// A Windows error as an `io::Error` whose `raw_os_error()` is the Win32 code (e.g. 5 for
 /// access denied), not the HRESULT the `windows` crate carries.
@@ -181,6 +182,75 @@ fn parent_pid(pid: u32) -> io::Result<Option<u32>> {
         more = unsafe { Process32NextW(raw, &mut entry) }.is_ok();
     }
     Ok(None)
+}
+
+/// Whether a process whose image file name is `name` (such as `git.exe`, compared without
+/// case) runs now, from a Toolhelp snapshot. It fails closed: a walk that fails, ends with any
+/// error but `ERROR_NO_MORE_FILES`, or never meets this process itself (so the snapshot can't
+/// have been read whole) is an `Err`, never "not running".
+pub fn image_running(name: &str) -> io::Result<bool> {
+    // SAFETY: plain call; the snapshot handle is owned by the `OwnedHandle` built from it.
+    let snapshot =
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|e| io_error(&e))?;
+    // SAFETY: the snapshot handle is fresh and owned by nothing else.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+    let raw = HANDLE(snapshot.as_raw_handle());
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    scan_processes(name, std::process::id(), |first| {
+        let read = if first {
+            // SAFETY: `entry` is a valid PROCESSENTRY32W with `dwSize` set, as the call
+            // requires.
+            unsafe { Process32FirstW(raw, &mut entry) }
+        } else {
+            // SAFETY: as above.
+            unsafe { Process32NextW(raw, &mut entry) }
+        };
+        match read {
+            Ok(()) => {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                Ok(Some((
+                    entry.th32ProcessID,
+                    OsString::from_wide(&entry.szExeFile[..len]),
+                )))
+            }
+            Err(e) if !first && e.code() == ERROR_NO_MORE_FILES.to_hresult() => Ok(None),
+            Err(e) => Err(io_error(&e)),
+        }
+    })
+}
+
+/// [`image_running`]'s walk over `next`, which gives each process's pid and image name (its
+/// argument: whether this is the first read), `None` at the walk's end, or the error that
+/// stopped it. Found is `Ok(true)` at once; a walk that ends without meeting `own_pid` is an
+/// `Err`.
+fn scan_processes(
+    name: &str,
+    own_pid: u32,
+    mut next: impl FnMut(bool) -> io::Result<Option<(u32, OsString)>>,
+) -> io::Result<bool> {
+    let mut first = true;
+    let mut met_own = false;
+    while let Some((pid, image)) = next(first)? {
+        first = false;
+        if image.to_string_lossy().eq_ignore_ascii_case(name) {
+            return Ok(true);
+        }
+        met_own |= pid == own_pid;
+    }
+    if met_own {
+        Ok(false)
+    } else {
+        Err(io::Error::other(
+            "the process list ended without this process in it, so it wasn't read whole",
+        ))
+    }
 }
 
 pub use crate::sid::TokenTrust;
@@ -845,6 +915,48 @@ pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
     SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// When a hidden run waited for [`SPAWN_LOCK`], got it and had its child started.
+struct SpawnTimes {
+    asked: std::time::Instant,
+    locked: std::time::Instant,
+    started: std::time::Instant,
+}
+
+/// Starts `command` under [`SPAWN_LOCK`].
+fn spawn_timed(
+    command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, SpawnTimes)> {
+    let asked = std::time::Instant::now();
+    let _spawning = spawn_lock();
+    let locked = std::time::Instant::now();
+    let child = command.spawn()?;
+    let started = std::time::Instant::now();
+    Ok((
+        child,
+        SpawnTimes {
+            asked,
+            locked,
+            started,
+        },
+    ))
+}
+
+impl SpawnTimes {
+    /// The run's [`timing`] line, once its output is read: the wait for the lock, the start, the
+    /// run until `ended`, and the reading since.
+    fn log(&self, ended: std::time::Instant, code: Option<i32>) {
+        tracing::debug!(
+            target: timing::TARGET,
+            lock_ms = timing::ms(self.locked - self.asked),
+            start_ms = timing::ms(self.started - self.locked),
+            run_ms = timing::ms(ended - self.started),
+            read_ms = timing::ms(ended.elapsed()),
+            code,
+            "hidden run"
+        );
+    }
+}
+
 /// Runs `exe` with `args` in `cwd`, with `env` added to the current environment, without a
 /// console window (`CREATE_NO_WINDOW`) and with stdin empty and stdout and stderr captured.
 /// A child still running after `within` is killed, and its `code` is `None`.
@@ -942,10 +1054,7 @@ fn run_raw(
     for (name, value) in env {
         command.env(name, value);
     }
-    let mut child = {
-        let _spawning = spawn_lock();
-        command.spawn()?
-    };
+    let (mut child, times) = spawn_timed(&mut command)?;
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         // A child that stops reading early only ends the write; the pipe closes on drop.
         std::thread::spawn(move || {
@@ -967,12 +1076,15 @@ fn run_raw(
         None
     };
     // One deadline for both pipes, so a grandchild holding both never doubles the wait.
-    let deadline = std::time::Instant::now() + READER_GRACE;
-    Ok(CapturedBytes {
+    let ended = std::time::Instant::now();
+    let deadline = ended + READER_GRACE;
+    let out = CapturedBytes {
         code,
         stdout: collect(&stdout, deadline),
         stderr: collect(&stderr, deadline),
-    })
+    };
+    times.log(ended, code);
+    Ok(out)
 }
 
 type Output = std::sync::mpsc::Receiver<Vec<u8>>;
@@ -1099,10 +1211,7 @@ pub fn run_hidden_streaming_observed(
         command.env(name, value);
     }
     let job = crate::job_object::KillOnCloseJob::new()?;
-    let mut child = {
-        let _spawning = spawn_lock();
-        command.spawn()?
-    };
+    let (mut child, times) = spawn_timed(&mut command)?;
     let started = (|| {
         // SAFETY: the child's process handle is open for as long as `child` lives; the copy is
         // owned by the `ProcessHandle`, which closes it.
@@ -1176,7 +1285,8 @@ pub fn run_hidden_streaming_observed(
     };
     // Whatever the child started and left running holds the pipes open: it goes too.
     let _ = job.terminate();
-    let grace = std::time::Instant::now() + READER_GRACE;
+    let ended = std::time::Instant::now();
+    let grace = ended + READER_GRACE;
     while !stopped {
         let left = grace.saturating_duration_since(std::time::Instant::now());
         match lines.recv_timeout(left) {
@@ -1184,10 +1294,12 @@ pub fn run_hidden_streaming_observed(
             Err(_) => break,
         }
     }
+    let stderr = String::from_utf8_lossy(&collect(&stderr, grace)).into_owned();
+    times.log(ended, code);
     Ok(Streamed {
         code,
         stopped,
-        stderr: String::from_utf8_lossy(&collect(&stderr, grace)).into_owned(),
+        stderr,
     })
 }
 
@@ -1326,6 +1438,50 @@ mod tests {
         let plain = startup_info(None);
         assert_eq!(plain.dwFlags, STARTUPINFOW_FLAGS(0));
         assert_eq!(plain.wShowWindow, 0);
+    }
+
+    /// The `git_lock` detector's "no git runs" (ARCH-083): this test's own image is found by
+    /// name, in any case, and a name no process has is not.
+    #[test] // spec: ARCH-083
+    fn image_running_finds_a_process_by_its_image_name() {
+        let exe = std::env::current_exe().unwrap();
+        let own = exe.file_name().unwrap().to_string_lossy().to_uppercase();
+        assert!(image_running(&own).unwrap(), "{own}");
+        assert!(!image_running("no-such-image-7f3a.exe").unwrap());
+    }
+
+    /// The walk fails closed (ARCH-083): a first read that fails, a later read that fails with
+    /// anything but the list's end, and a list without this process are errors, never "not
+    /// running"; a whole list without the name is `false`, and the name found is `true`.
+    #[test] // spec: ARCH-083
+    fn image_running_fails_closed_on_a_walk_it_cant_trust() {
+        const OWN: u32 = 7;
+        let list = |rows: Vec<io::Result<Option<(u32, &'static str)>>>| {
+            let mut rows = rows.into_iter();
+            move |_first: bool| {
+                rows.next()
+                    .expect("no read past the end")
+                    .map(|row| row.map(|(pid, image)| (pid, OsString::from(image))))
+            }
+        };
+        let denied = || Err(io::Error::from_raw_os_error(5));
+        // The first read fails.
+        assert!(scan_processes("git.exe", OWN, list(vec![denied()])).is_err());
+        // A later read fails with an error other than the list's end.
+        let cut = list(vec![Ok(Some((OWN, "lil-core.exe"))), denied()]);
+        assert!(scan_processes("git.exe", OWN, cut).is_err());
+        // The list ends without this process.
+        let short = list(vec![Ok(Some((1, "system"))), Ok(None)]);
+        assert!(scan_processes("git.exe", OWN, short).is_err());
+        // A whole list.
+        let whole = list(vec![
+            Ok(Some((1, "system"))),
+            Ok(Some((OWN, "lil-core.exe"))),
+            Ok(None),
+        ]);
+        assert!(!scan_processes("git.exe", OWN, whole).unwrap());
+        let git = list(vec![Ok(Some((1, "system"))), Ok(Some((9, "GIT.EXE")))]);
+        assert!(scan_processes("git.exe", OWN, git).unwrap());
     }
 
     /// Set by `terminate_self_ends_the_process_with_its_code` for the child run only.

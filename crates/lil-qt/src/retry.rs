@@ -161,6 +161,8 @@ mod tests {
             seq: 1,
             kind: EventKind::Event,
             data: json!({"kind": kind, "confirmation": {"id": id, "state": state}}),
+            v: None,
+            span: None,
         }
     }
 
@@ -255,6 +257,8 @@ mod tests {
             seq: 0,
             kind: EventKind::ResyncRequired,
             data: Value::Null,
+            v: None,
+            span: None,
         };
         assert!(PendingCall::wants_snapshot(&resync));
         assert_eq!(p.on_event(&resync), PendingStep::Wait);

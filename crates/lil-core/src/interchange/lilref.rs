@@ -43,12 +43,11 @@ pub fn write_lilref(env: &Env, r: &AssetRef, title: Option<&str>) -> Result<Path
     ) {
         return Err(ErrorBody::new(
             &codes::REF_INVALID,
-            format!(
-                "{text} is not a sealed ref with its content hash (#sha256=…): a .lilref names a \
-                 sealed version; asset.get gives the ref of an approved version."
-            ),
+            "A .lilref names a sealed version, and this is not a sealed ref with its content hash \
+             (#sha256=…); asset.get gives the ref of an approved version.",
             "",
-        ));
+        )
+        .about(serde_json::json!({ "ref": text })));
     }
     // `parse_lilref` checks the ref and the title as a reader will; `write_lilref` then can't
     // panic.
@@ -66,10 +65,10 @@ pub fn write_lilref(env: &Env, r: &AssetRef, title: Option<&str>) -> Result<Path
     });
     let path = env.lilref_dir().join(lilref_file_name(&text));
     fsops::write_suite_cache_file(env, &path, contents.as_bytes()).map_err(|e| {
-        tracing::warn!(file = %path.display(), error = %e, "a .lilref file can't be written");
+        tracing::warn!(answered = true, file = %path.display(), error = %e, "a .lilref file can't be written");
         ErrorBody::new(
             &codes::STORE_IO,
-            format!("The .lilref file {} can't be written: {e}.", path.display()),
+            format!("The .lilref file can't be written ({e}): {}", path.display()),
             "",
         )
     })?;

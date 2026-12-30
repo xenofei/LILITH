@@ -70,12 +70,11 @@ fn project_file(slug: &str, name: &str) -> Result<WsPath, ErrorBody> {
     let invalid = || {
         ErrorBody::new(
             &PARAMS_INVALID,
-            format!(
-                "{slug:?} is not a project slug: lowercase letters, digits and '-', starting \
-                 with a letter or digit, at most 63 characters"
-            ),
+            "That is not a project slug: lowercase letters, digits and '-', starting with a \
+             letter or digit, at most 63 characters",
             "",
         )
+        .about(serde_json::json!({ "project": slug }))
     };
     if !is_slug(slug) {
         return Err(invalid());
@@ -88,8 +87,8 @@ pub fn unknown_project(slug: &str) -> ErrorBody {
     let mut error = ErrorBody::new(
         &PROJECT_UNKNOWN,
         format!(
-            "There is no project `{slug}` in this workspace (no projects/{slug}/project.yaml); \
-             project.create makes one."
+            "There is no such project in this workspace; project.create makes one. Its project \
+             file isn't there: projects/{slug}/project.yaml"
         ),
         "",
     );
@@ -118,7 +117,7 @@ pub async fn read_project(store: &Store, slug: &str) -> Result<ProjectFile, Stor
         return Ok(ProjectFile::Missing);
     };
     let parsed = std::str::from_utf8(&bytes)
-        .map_err(|_| format!("{rel} is not UTF-8"))
+        .map_err(|_| format!("not UTF-8: {rel}"))
         .and_then(read_project_yaml);
     Ok(match parsed {
         Ok(p) => ProjectFile::Parsed(Box::new(p)),
@@ -180,8 +179,9 @@ pub async fn project_status(ws: &OpenWorkspace, project: &str) -> Result<Project
     let status = match &file {
         ProjectFile::Missing => return Err(unknown_project(project)),
         ProjectFile::Parsed(p) => p.status.clone().unwrap_or_else(|| "active".to_string()),
+        // Not a finding: the call's `needs_repair` names the file (below).
         ProjectFile::Unreadable(why) => {
-            tracing::warn!(project, why, "project.yaml doesn't parse");
+            tracing::info!(project, why, "project.yaml doesn't parse");
             "unknown".to_string()
         }
     };
@@ -251,8 +251,9 @@ pub(crate) async fn needs_repair_beside_the_index(
             }
             needs_repair.extend(resolver.broken_from(project).await);
         }
+        // Not a finding: the call's `needs_repair` names the file.
         Err(e) => {
-            tracing::warn!(project, error = %e.message, "registry/redirects.yaml can't be read");
+            tracing::info!(project, error = %e.message, "registry/redirects.yaml can't be read");
             needs_repair.push(REDIRECTS_YAML.to_string());
         }
     }

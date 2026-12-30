@@ -43,7 +43,11 @@
 //!   `app/asset.trust` and `app/asset.ai_edit` need `assets.v1` (else `caller.not_allowed`);
 //!   `app/thumbs.request` goes to the [`Thumbnails`] (a request that isn't one, or a path that
 //!   isn't workspace-relative, is `params.invalid`; APP-038), `app/asset.ai_edit` (P4b-R17)
-//!   and `app/asset.trust` (ARCH-060, P4b-R28) go to the dispatcher, and any other `app/*`
+//!   and `app/asset.trust` (ARCH-060, P4b-R28) go to the dispatcher, protocol 1.5's
+//!   `app/diagnostics.report` needs `diagnostics.v1` (else `caller.not_allowed`) and goes,
+//!   at most once per place per second ([`AppReports`]), through the core's reporting route to
+//!   Diagnostics (a code an app may not raise, or a place that isn't one, is `params.invalid`;
+//!   Appendix M "App reports", PDF-R15), and so do an app's passes, and any other `app/*`
 //!   method is -32601 for an app. `tools/list`
 //!   carries the per-connection `requiresUserInteraction` marker ([`Confirm::annotate`]).
 //!   `app/*` methods are admitted as `tools/call` is (APP-041): a draining core answers them
@@ -67,9 +71,11 @@
 //!   answer it only for the session that got the add's answer. `backup/add_state` goes to them
 //!   the same way, for any `ui:*` or `cli` session that shares `backups.v1`, and changes
 //!   nothing.
-//!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
-//!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
-//!   one. Reading stays in order, though: one read after a request that waits for a permit
+//!   Protocol 1.6's `core/ping` answers `{"status":"ok"}` for every caller kind (Appendix M
+//!   "`core/ping`", PDF-R16): the app's cheap read of "Not answering" (APP-034).
+//!   `core/drain`, `core/ping` and `lil/*` run on the connection's reader
+//!   ([`Router::runs_inline`]): they are cheap and take no in-flight permit, so they are not
+//!   refused or delayed for want of one. Reading stays in order, though: one read after a request that waits for a permit
 //!   (the connection has [`crate::MAX_IN_FLIGHT_PER_CONN`] requests running) waits with it. A
 //!   request handler that panics in its own task is answered with `core.bug`
 //!   ([`Router::panicked`]).
@@ -140,15 +146,16 @@ use std::time::Duration;
 
 use lil_platform::pipe::set_proof_event;
 use lil_platform::process::{ProcessHandle, ProcessInfo, ProcessInspector};
-use lil_platform::{Env, IdSource};
+use lil_platform::{Clock, Env, IdSource};
 use lil_protocol::app;
 use lil_protocol::{
     BUILD_ID, CAPABILITIES, CallerKind, CoreInfo, Cover, DrainParams, DrainResult, ErrorBody,
-    HelloParams, HelloResult, Id, NO_WORKSPACE, Negotiation, Outcome, PROTOCOL, ProtocolVersion,
-    ProveParams, ProveResult, Request, Response, RpcError, SubscribeParams, SubscribeResult,
-    ToolCallParams, ToolOutput, ToolsListParams, ToolsListResult, UnsubscribeParams,
-    UnsubscribeResult, WorkspaceInfo, codes, incompatible_refusal, is_valid_topic, method,
-    negotiate, peek_protocol, rpc_code, schema_hash, shared_capabilities,
+    HelloParams, HelloResult, Id, NO_WORKSPACE, Negotiation, Outcome, PROTOCOL, PingParams,
+    PingResult, ProtocolVersion, ProveParams, ProveResult, Request, Response, RpcError,
+    SubscribeParams, SubscribeResult, ToolCallParams, ToolOutput, ToolsListParams, ToolsListResult,
+    UnsubscribeParams, UnsubscribeResult, WorkspaceInfo, codes, codes_meta, incompatible_refusal,
+    is_subscribable_topic, method, negotiate, peek_protocol, rpc_code, schema_hash,
+    shared_capabilities,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize as _, Serialize};
@@ -164,7 +171,7 @@ use crate::confirm::{
     has_confirmation_capability,
 };
 use crate::desktop::{DesktopSettingsStore, unknown_category};
-use crate::events::EventBus;
+use crate::events::{DiagnosticsSink, EventBus, app_op, app_op_subject};
 use crate::identity::{EngineSession, EngineTokens, TrustedDirs, resolve_caller};
 use crate::jobs::{Lane, PauseReason};
 use crate::lifecycle::{DrainReason, Lifecycle};
@@ -175,6 +182,10 @@ use crate::tools::backup_tools::{ADD_STATE_NOT_ALLOWED, Backups, SHEET_NOT_YOURS
 use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
+
+mod app_reports;
+
+use app_reports::{AppReportLine, AppReports, app_code, app_place, checked_app_op};
 
 /// The idempotency key of a `core/drain` confirmation: one pending per caller kind. Its
 /// `core:` prefix keeps it apart from the keys clients give their own tool calls.
@@ -252,6 +263,10 @@ pub struct RpcRouter {
     /// The backup services `backup/reconnectable`, `backup/reconnect` and `backup/sheet_shown`
     /// ask; `None`: the methods are -32601.
     backups: Option<Arc<Backups>>,
+    /// `app/diagnostics.report`'s limit, one per place per second.
+    app_reports: Arc<AppReports>,
+    /// The core's clock: when an app's heartbeat came.
+    clock: Arc<dyn Clock>,
     /// Told when a session is established and when its connection ends.
     observers: Vec<Arc<dyn ConnObserver>>,
     /// Unit tests only: requests with this method panic (`CoreConfig::panic_on_method`).
@@ -275,6 +290,7 @@ impl RpcRouter {
     ) -> RpcRouter {
         let events = dispatcher.events().clone();
         let lifecycle = dispatcher.lifecycle().clone();
+        let app_reports = AppReports::new(cfg.clock.clone(), events.diagnostics_sink());
         RpcRouter {
             env: cfg.env.clone(),
             ids: cfg.ids.clone(),
@@ -300,6 +316,8 @@ impl RpcRouter {
             thumbs: None,
             backup: None,
             backups: None,
+            app_reports,
+            clock: cfg.clock.clone(),
             observers: Vec::new(),
             #[cfg(test)]
             panic_on_method: cfg.panic_on_method,
@@ -418,6 +436,10 @@ impl RpcRouter {
                     self.cancel_app_prompts(id);
                 }
             }
+            // An app counts for the diagnostics checks' quiet signal (QA-108).
+            if matches!(session.caller, CallerKind::Ui(_)) {
+                self.lifecycle.app_opened();
+            }
             conn.state = ConnState::Ready(session);
             conn.app = app;
             conn.hello_settled.cancel();
@@ -471,8 +493,9 @@ impl RpcRouter {
         );
         let (confirm, left) = (self.confirm.clone(), self.left.clone());
         tokio::spawn(async move {
+            // Not a finding: its prompts are cancelled at once, as when it exits.
             if let Err(e) = app.wait().await {
-                tracing::warn!(pid, error = %e, "cannot wait for an app to exit; its cap prompts are cancelled now");
+                tracing::info!(pid, error = %e, "cannot wait for an app to exit; its cap prompts are cancelled now");
             }
             let sessions = lock(&left).remove(&pid).map(|l| l.sessions);
             for (id, _) in sessions.unwrap_or_default() {
@@ -629,6 +652,7 @@ impl RpcRouter {
             (ConnState::Ready(session), method::DRAIN) => {
                 return self.drain(conn, id, req.params, Some(&session)).await;
             }
+            (ConnState::Ready(_), method::PING) => ping(id, req.params),
             (ConnState::Ready(_), method::SUBSCRIBE) => self.subscribe(conn, id, req.params).await,
             (ConnState::Ready(_), method::UNSUBSCRIBE) => self.unsubscribe(conn, id, req.params),
             (ConnState::Ready(session), m) if m.starts_with(method::APP_PREFIX) => {
@@ -723,6 +747,28 @@ impl RpcRouter {
                 && session.caller == CallerKind::Cli);
         if !may_call {
             return refuse(format!("{m} is for LILITH apps only."));
+        }
+        if m == app::DIAGNOSTICS_REPORT {
+            if !session
+                .capabilities
+                .iter()
+                .any(|c| c == app::DIAGNOSTICS_CAPABILITY)
+            {
+                return refuse(format!(
+                    "{m} needs the diagnostics.v1 capability, and this session's core/hello did not offer it."
+                ));
+            }
+            let p: app::DiagnosticsReportParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(error) => {
+                    return Response::Error {
+                        id: Some(id),
+                        error,
+                    };
+                }
+            };
+            let reported = self.app_report(session, p);
+            return outcome(id, into_outcome(reported));
         }
         if m == app::CAPS_SET {
             let Some(caps) = &self.caps else {
@@ -964,6 +1010,108 @@ impl RpcRouter {
         outcome(id, into_outcome(answered))
     }
 
+    /// `app/diagnostics.report` (Appendix D, Appendix M "App reports"; QA-106, QA-117, QA-118,
+    /// PDF-R15), for a verified app whose session shares `diagnostics.v1`. A report
+    /// `{code, place, op?, message, data}`: a code an app may raise (`codes_meta`'s `app`,
+    /// [`codes_meta::app_code`]) at a place of a known component, a background code's with its
+    /// operation ([`app::is_app_op`]), with no `limited` of its own in `data`, else
+    /// `params.invalid`; [`AppReports`] sends it on through the core's one reporting route to
+    /// Diagnostics, which makes it an occurrence of its finding, or holds it back and counts
+    /// it. A pass `{pass, place, op, settled?}`: a background code an app may raise, at such a
+    /// place, goes through the route's `passed` (`settled`: its `settled`) at once, never held
+    /// back, a good run of that operation toward a claimed finding there (QA-114). A background
+    /// code's place is `file:` or `process:`, and a `process:` place names the app's own process.
+    /// A finished session `{session}` goes to the observers, Diagnostics among them, which counts
+    /// it ([`ConnObserver::app_session`]). A heartbeat `{heartbeat}`: one of
+    /// [`app::APP_HEARTBEATS`], else `params.invalid`, recorded for the caller in the bus's
+    /// [`crate::events::AppHeartbeats`], which Diagnostics reads to tell a late one. Each is
+    /// answered `{}`.
+    fn app_report(
+        &self,
+        session: &Session,
+        p: app::DiagnosticsReportParams,
+    ) -> Result<app::DiagnosticsReportResult, ErrorBody> {
+        let invalid =
+            |message: String| ErrorBody::new(&codes::PARAMS_INVALID, message, self.ids.id("t"));
+        let p = match p {
+            app::DiagnosticsReportParams::Report(p) => p,
+            app::DiagnosticsReportParams::Pass(p) => {
+                let code = app_code(&p.pass).map_err(invalid)?;
+                if !codes_meta::meta(code.code).is_some_and(|m| m.background) {
+                    return Err(invalid(format!(
+                        "{:?} is no background failure, so there is no operation of it to pass.",
+                        p.pass
+                    )));
+                }
+                let (component, subject) =
+                    app_place(&session.caller, code, &p.place).map_err(invalid)?;
+                checked_app_op(Some(&p.op)).map_err(invalid)?;
+                let key = app_op_subject(&session.caller, Some(&p.op), subject);
+                let sink = self.events.diagnostics_sink();
+                if p.settled {
+                    sink.settled(code, component, subject, app_op(&key));
+                } else {
+                    sink.passed(code, component, subject, app_op(&key));
+                }
+                return Ok(app::DiagnosticsReportResult {});
+            }
+            app::DiagnosticsReportParams::Session(s) => {
+                for observer in &self.observers {
+                    observer.app_session(&session.caller, &s.session);
+                }
+                return Ok(app::DiagnosticsReportResult {});
+            }
+            app::DiagnosticsReportParams::Heartbeat(h) => {
+                let Some((name, every)) = app::APP_HEARTBEATS
+                    .iter()
+                    .copied()
+                    .find(|(name, _)| *name == h.heartbeat)
+                else {
+                    let names: Vec<&str> = app::APP_HEARTBEATS.iter().map(|(n, _)| *n).collect();
+                    return Err(invalid(format!(
+                        "{:?} is not a heartbeat an app may report; those are {}.",
+                        h.heartbeat,
+                        names.join(", ")
+                    )));
+                };
+                self.events.app_heartbeats().beat(
+                    &session.caller.to_string(),
+                    name,
+                    every,
+                    self.clock.monotonic(),
+                    self.clock.utc_now(),
+                );
+                return Ok(app::DiagnosticsReportResult {});
+            }
+        };
+        let code = app_code(&p.code).map_err(invalid)?;
+        let (component, subject) = app_place(&session.caller, code, &p.place).map_err(invalid)?;
+        if codes_meta::meta(code.code).is_some_and(|m| m.background) && p.op.is_none() {
+            return Err(invalid(format!(
+                "{} is a background failure: its report names the operation that met it, op.",
+                code.code
+            )));
+        }
+        checked_app_op(p.op.as_deref()).map_err(invalid)?;
+        if p.data.contains_key("limited") {
+            return Err(invalid(
+                "data.limited is the core's count of the reports its limit held back; a report \
+                 doesn't send its own."
+                    .to_string(),
+            ));
+        }
+        let key = app_op_subject(&session.caller, p.op.as_deref(), subject);
+        self.app_reports.report(AppReportLine {
+            code,
+            component,
+            subject: subject.to_string(),
+            key,
+            message: p.message,
+            data: p.data,
+        });
+        Ok(app::DiagnosticsReportResult {})
+    }
+
     /// `app/queue.pause {lane?}` and `app/queue.resume {lane?, held_only?}` (CORE-160;
     /// Appendix G "Pause GPU work"), for a verified app whose session shares `queue.v1`
     /// (`refuse` answers anyone else). Your pause is the reason `manual`; a resume removes only
@@ -1051,12 +1199,9 @@ impl RpcRouter {
         // Only the app adds a drive, so only an app's session can have a sheet to confirm.
         let app = matches!(session.caller, CallerKind::Ui(_));
         if !app || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
-            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/sheet_shown refused: the caller can't have a sheet");
-            return Some(refused(ErrorBody::new(
-                &codes::CALLER_NOT_ALLOWED,
-                SHEET_NOT_YOURS,
-                trace_id,
-            )));
+            tracing::warn!(answered = true, conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/sheet_shown refused: the caller can't have a sheet");
+            let error = ErrorBody::new(&codes::CALLER_NOT_ALLOWED, SHEET_NOT_YOURS, trace_id);
+            return Some(refused(error));
         }
         let Some(_in_flight) = self.lifecycle.try_call_started() else {
             tracing::info!(
@@ -1132,12 +1277,9 @@ impl RpcRouter {
         };
         let owner = matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli);
         if !owner || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
-            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/add_state refused: the caller can't read it");
-            return refused(ErrorBody::new(
-                &codes::CALLER_NOT_ALLOWED,
-                ADD_STATE_NOT_ALLOWED,
-                trace_id,
-            ));
+            tracing::warn!(answered = true, conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/add_state refused: the caller can't read it");
+            let error = ErrorBody::new(&codes::CALLER_NOT_ALLOWED, ADD_STATE_NOT_ALLOWED, trace_id);
+            return refused(error);
         }
         let Some(_in_flight) = self.lifecycle.try_call_started() else {
             tracing::info!(
@@ -1196,12 +1338,13 @@ impl RpcRouter {
             None
         };
         if let Some(why) = why {
-            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, method = m, why, trace_id, "backup reconnect refused");
-            return refused(ErrorBody::new(
+            tracing::warn!(answered = true, conn_id = conn.conn_id, caller = %session.caller, method = m, why, trace_id, "backup reconnect refused");
+            let error = ErrorBody::new(
                 &codes::CALLER_NOT_ALLOWED,
                 RECONNECT_NEEDS_TERMINAL,
                 trace_id,
-            ));
+            );
+            return refused(error);
         }
         let Some(_in_flight) = self.lifecycle.try_call_started() else {
             tracing::info!(
@@ -1280,7 +1423,7 @@ impl RpcRouter {
             .unwrap_or("-")
             .to_string();
         let refuse = |why: &str, destination: &str| {
-            tracing::warn!(
+            tracing::warn!(answered = true,
                 conn_id = conn.conn_id,
                 client_pid = session.client_pid,
                 caller = %session.caller,
@@ -1361,6 +1504,7 @@ impl RpcRouter {
             }
             Err(Unanswered(Refusal::NoPassword, label)) => {
                 tracing::warn!(
+                    answered = true,
                     conn_id = conn.conn_id,
                     client_pid,
                     destination = p.destination,
@@ -1377,7 +1521,7 @@ impl RpcRouter {
                 )
             }
             Err(Unanswered(Refusal::Store(e), _)) => {
-                tracing::warn!(
+                tracing::warn!(answered = true,
                     conn_id = conn.conn_id,
                     client_pid,
                     destination = p.destination,
@@ -1450,7 +1594,7 @@ impl RpcRouter {
         };
         let trace_id = self.ids.id("t");
         if p.schema_hash != schema_hash() {
-            tracing::warn!(
+            tracing::info!(
                 conn_id = conn.conn_id,
                 client_schema_hash = %p.schema_hash,
                 core_schema_hash = %schema_hash(),
@@ -1486,8 +1630,8 @@ impl RpcRouter {
             // A panic there is this handler's panic (see `transport::conn`).
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => {
-                tracing::warn!(conn_id = conn.conn_id, error = %e, trace_id, "core/hello stopped");
-                let error = hello_stopped(&e, trace_id);
+                tracing::warn!(answered = true, conn_id = conn.conn_id, error = %e, trace_id, "core/hello stopped");
+                let error: ErrorBody = hello_stopped(&e, trace_id);
                 return Some(self.hello_error(conn, id, error));
             }
         };
@@ -1628,7 +1772,7 @@ impl RpcRouter {
         let pending = match self.confirm.request(request).await {
             Ok(pending) => pending,
             Err(e) => {
-                tracing::error!(error = %e, trace_id, "core/drain's confirmation could not be stored");
+                tracing::error!(answered = true, error = %e, trace_id, "core/drain's confirmation could not be stored");
                 let error = ErrorBody::new(
                     &codes::STATE_UNAVAILABLE,
                     "The core's state database is not available, so stopping it can't be confirmed; try again.",
@@ -1789,8 +1933,9 @@ impl Identify {
 /// The client process. One that cannot be inspected is verified as nothing (an empty image),
 /// so every claim it makes resolves to `cli`.
 fn client_process(inspector: &dyn ProcessInspector, conn_id: u64, client_pid: u32) -> ProcessInfo {
+    // Not a finding: an unverified client is a `cli` caller, as the hello's answer says.
     inspector.inspect(client_pid).unwrap_or_else(|e| {
-        tracing::warn!(
+        tracing::info!(
             conn_id,
             client_pid,
             error = %e,
@@ -1839,7 +1984,9 @@ impl Router for RpcRouter {
     }
 
     fn runs_inline(&self, req: &Request) -> bool {
-        req.method == method::DRAIN || req.method.starts_with(method::PREFIX)
+        req.method == method::DRAIN
+            || req.method == method::PING
+            || req.method.starts_with(method::PREFIX)
     }
 
     fn handle<'a>(
@@ -1850,9 +1997,14 @@ impl Router for RpcRouter {
         Box::pin(self.route(conn, req))
     }
 
+    fn diagnostics_sink(&self) -> DiagnosticsSink {
+        self.events.diagnostics_sink()
+    }
+
     fn panicked(&self, conn: &ConnCtx, id: Id) -> Response {
         let trace_id = self.ids.id("t");
         tracing::error!(
+            answered = true,
             conn_id = conn.conn_id,
             trace_id,
             "a request handler panicked; answered with core.bug"
@@ -1880,6 +2032,7 @@ impl Router for RpcRouter {
                     // An app's pending cap confirmations end with its process, or at once
                     // when it has switched workspace (module docs).
                     if matches!(session.caller, CallerKind::Ui(_)) {
+                        self.lifecycle.app_closed();
                         self.app_connection_closed(&conns, session, gone.app);
                     }
                 }
@@ -1911,9 +2064,10 @@ pub fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, Rpc
         .map_err(|e| RpcError::new(rpc_code::INVALID_PARAMS, format!("invalid params: {e}")))
 }
 
-/// -32602 unless every topic is a valid name (`^[a-z][a-z0-9_]*(:.+)?$`, ARCH-032).
+/// -32602 unless every topic is a valid name (`^[a-z][a-z0-9_]*(:.+)?$`, ARCH-032) or `*`, every
+/// topic (since `lil_protocol::ALL_TOPICS_SINCE`).
 fn check_topics(topics: &[String]) -> Result<(), RpcError> {
-    match topics.iter().find(|t| !is_valid_topic(t)) {
+    match topics.iter().find(|t| !is_subscribable_topic(t)) {
         Some(t) => Err(RpcError::new(
             rpc_code::INVALID_PARAMS,
             format!("{t:?} is not a valid topic name"),
@@ -1935,6 +2089,18 @@ fn prove(id: Id, params: Option<Value>) -> Response {
     });
     match set {
         Ok(()) => outcome(id, Outcome::Ok(ProveResult { proved: true })),
+        Err(error) => Response::Error {
+            id: Some(id),
+            error,
+        },
+    }
+}
+
+/// `core/ping` (APP-034, PDF-R16): `{"status":"ok"}`, from the connection's reader, never the
+/// dispatcher, so a stuck dispatcher still answers it (the app's oldest call's age catches that).
+fn ping(id: Id, params: Option<Value>) -> Response {
+    match parse_params::<PingParams>(params) {
+        Ok(PingParams {}) => outcome(id, Outcome::Ok(PingResult {})),
         Err(error) => Response::Error {
             id: Some(id),
             error,
@@ -1993,7 +2159,7 @@ fn thumb_view(s: ThumbState, trace_id: &str) -> Result<app::ThumbView, ErrorBody
         "pending" => app::ThumbStateWire::Pending,
         "icon" => app::ThumbStateWire::Icon,
         other => {
-            tracing::error!(state = other, path = %s.path, "a thumbnail state the wire doesn't have");
+            tracing::error!(answered = true, state = other, path = %s.path, "a thumbnail state the wire doesn't have");
             return Err(ErrorBody::new(
                 &codes::CORE_BUG,
                 format!("The thumbnail cache answered the state {other:?}, which isn't one."),
@@ -2579,6 +2745,57 @@ mod panic_tests {
         let mut fresh = RawPipe::connect(&env);
         let again = fresh.hello(json!({}));
         assert_eq!(again["result"]["status"], "ok", "{again}");
+    }
+
+    /// APP-034, PDF-R16: `core/ping` is answered on the connection's reader, never waiting for
+    /// the dispatcher: with every one of the connection's in-flight permits held by a call that
+    /// waits, it is still answered `{"status":"ok"}` (a ping that took a permit would wait for one
+    /// of them). Before a hello it is -32001, and unknown params are -32602.
+    #[test] // spec: APP-034
+    fn core_ping_is_answered_while_every_permit_is_taken() {
+        let env = TestEnv::new();
+        let core = start_in_thread(CoreConfig {
+            clock: FakeClock::new(),
+            ids: Arc::new(SeqIds::new()),
+            test_parent_pid: None,
+            ..CoreConfig::for_env(env.env.clone()).expect("core config")
+        });
+        let mut pipe = RawPipe::connect(&env);
+        let early = pipe.call(method::PING, json!({}));
+        assert_eq!(
+            early["error"]["code"],
+            rpc_code::HANDSHAKE_REQUIRED,
+            "{early}"
+        );
+        let hello = pipe.hello(json!({}));
+        assert_eq!(hello["result"]["status"], "ok", "{hello}");
+
+        let calls = u64::try_from(crate::MAX_IN_FLIGHT_PER_CONN).unwrap();
+        for n in 0..calls {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 100 + n, "method": method::TOOLS_CALL,
+                "params": {"name": "test.block", "arguments": {"gate": "held"},
+                           "idempotency_key": format!("k{n}")},
+            });
+            pipe.send_line(&request.to_string());
+        }
+        let pong = pipe.call(method::PING, json!({}));
+        assert_eq!(pong["result"], json!({"status": "ok"}), "{pong}");
+        let bad = pipe.call(method::PING, json!({"extra": 1}));
+        assert_eq!(bad["error"]["code"], rpc_code::INVALID_PARAMS, "{bad}");
+
+        // The calls still answer once their gate opens.
+        core.core().test_gates().open("held");
+        let mut answered = 0;
+        let deadline = Instant::now() + DEADLINE;
+        while answered < calls {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = pipe.read_line(left).expect("every held call answers");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["result"]["status"] == "ok" {
+                answered += 1;
+            }
+        }
     }
 
     #[test] // spec: QA-010, QA-012

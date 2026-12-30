@@ -13,10 +13,12 @@
 //! year of monthly ones, read every pack once. A failed check is run again on the same twelfth.
 
 use lil_protocol::codes;
+use serde_json::json;
 
 use super::records::{self, Learned, Step};
 use super::restic::{End, Failure, Outcome, Restic};
 use super::run;
+use crate::events::{Op, PlacedSink};
 use crate::state::StateDb;
 
 /// The parts `check --read-data-subset=<n>/<parts>` splits the packs into (module docs).
@@ -121,6 +123,8 @@ pub struct RetentionCtx<'a> {
     pub now: i64,
     /// Hears each phase as it starts.
     pub on_phase: &'a (dyn Fn(RetentionPhase) + Send + Sync),
+    /// Hears what goes wrong beside a step's own result (QA-106).
+    pub diagnostics: &'a PlacedSink,
 }
 
 /// Retention for `destination` (module docs). The check's result is recorded in the suite
@@ -138,13 +142,25 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
         }
     }
     let learned = match records::learned(ctx.db, destination).await {
-        Ok(learned) => learned,
+        Ok(learned) => {
+            ctx.diagnostics.passed(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.read_checks", destination),
+            );
+            learned
+        }
         Err(e) => {
             // Without what the last checks did, the check runs: it is the safe side.
             tracing::warn!(
                 destination,
                 kind = e.kind(),
                 "the backup checks' record can't be read"
+            );
+            ctx.diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.read_checks", destination),
+                "When a drive's backups were last checked couldn't be read, so they are checked now.",
+                json!({"destination": destination, "error": e.kind()}),
             );
             Learned::default()
         }
@@ -172,6 +188,17 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
             destination,
             kind = e.kind(),
             "the backup check's result can't be recorded"
+        );
+        ctx.diagnostics.report(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("backup.record_check", destination),
+            "The result of a check of a drive's backups couldn't be written down.",
+            json!({"destination": destination, "error": e.kind()}),
+        );
+    } else {
+        ctx.diagnostics.passed(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("backup.record_check", destination),
         );
     }
     tracing::info!(

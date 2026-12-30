@@ -36,7 +36,7 @@ The products named below were named when the register was started, without resea
 
 | Task | Products | Spec | Researched |
 |---|---|---|---|
-| Diagnostics: findings, the event viewer and bundles | 2–3 products: to be researched when the area's plan is written | QA-083, QA-098 | not yet |
+| Diagnostics: findings, the event viewer and bundles | Windows Reliability Monitor (with Windows Error Reporting); Sentry (Native SDK); JetBrains IDEs (the IntelliJ Platform's built-in diagnostics) | QA-083, QA-098 | 2026-12-21 (plan DF; the comparison is `diagnostics-comparison.md`) |
 
 ## AI surfaces
 

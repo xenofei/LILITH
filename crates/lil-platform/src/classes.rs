@@ -102,6 +102,12 @@ pub(crate) fn get_string(subkey: &str, name: Option<&str>) -> Option<String> {
 
 /// [`get_string`] under `root` (`HKEY_CURRENT_USER`, or `HKEY_LOCAL_MACHINE` read-only).
 pub(crate) fn get_string_in(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
+    read_string(root, subkey, name).ok()
+}
+
+/// [`get_string_in`], with why it can't be read (`ERROR_FILE_NOT_FOUND`: the key or the value
+/// is missing). An empty `subkey` is `root` itself.
+fn read_string(root: HKEY, subkey: &str, name: Option<&str>) -> io::Result<String> {
     let subkey = HSTRING::from(subkey);
     let name = name.map(HSTRING::from);
     let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
@@ -117,8 +123,7 @@ pub(crate) fn get_string_in(root: HKEY, subkey: &str, name: Option<&str>) -> Opt
             None,
             Some(&mut bytes),
         )
-    })
-    .ok()?;
+    })?;
     let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
     let mut bytes = (buf.len() * 2) as u32;
     // SAFETY: `buf` holds `bytes` bytes; the call writes at most that many.
@@ -132,10 +137,21 @@ pub(crate) fn get_string_in(root: HKEY, subkey: &str, name: Option<&str>) -> Opt
             Some(buf.as_mut_ptr().cast()),
             Some(&mut bytes),
         )
-    })
-    .ok()?;
+    })?;
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]))
+    Ok(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// This Windows' build number (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`
+/// `CurrentBuildNumber`, such as `26100`), read-only; `None` when it can't be read.
+pub fn windows_build() -> Option<String> {
+    get_string_in(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        Some("CurrentBuildNumber"),
+    )
+    .map(|b| b.trim().to_string())
+    .filter(|b| !b.is_empty())
 }
 
 /// Deletes `HKCU\<subkey>` and everything below it; a missing key is no error.
@@ -437,7 +453,7 @@ pub fn remove_test_registry(env: &Env) -> io::Result<()> {
 /// `<pid>:<process creation FILETIME>` ([`mark_test_registry_owner`]).
 pub const TEST_OWNER: &str = "LilTestOwner";
 
-/// A test channel's registry root as [`test_registry_roots`] lists it.
+/// A test channel's registry root as [`test_registry_root`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestRegistryRoot {
     /// The `<8 lowercase hex>` of `LILITH-test-<id>`.
@@ -448,29 +464,90 @@ pub struct TestRegistryRoot {
     pub last_written: std::time::SystemTime,
 }
 
-/// The test channels' registry roots directly below `HKCU\Software` that have `TestEnv`'s
-/// shape, `LILITH-test-<8 lowercase hex>` (read-only): what a killed test can leave behind
-/// (Task 3's review M9). Every other name, a desktop-group root among them, is left out. A key
-/// that vanishes while it is read is left out too.
-pub fn test_registry_roots() -> io::Result<Vec<TestRegistryRoot>> {
-    let head = format!("{}-test-", names::APP_NAME);
-    Ok(subkey_names("Software")?
-        .into_iter()
-        .filter_map(|name| {
-            name.get(..head.len())
-                .filter(|h| h.eq_ignore_ascii_case(&head))?;
-            let id = &name[head.len()..];
-            if !(id.len() == 8 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
-                return None;
+/// The registry root of the test channel `test-<id>`, `HKCU\Software\LILITH-test-<id>`, opened
+/// by its exact name (read-only); `None` only when there is no such key.
+///
+/// # Errors
+/// When the key is there but can't be opened or read, an owner value that isn't a string among
+/// the reasons.
+pub fn test_registry_root(id: &str) -> io::Result<Option<TestRegistryRoot>> {
+    test_registry_root_in("Software", id)
+}
+
+/// `HKCU\<parent>\LILITH-test-<id>`, without `HKCU\`.
+fn test_root_subkey(parent: &str, id: &str) -> String {
+    format!(r"{parent}\{}-test-{id}", names::APP_NAME)
+}
+
+/// [`test_registry_root`] directly below `HKCU\<parent>`.
+fn test_registry_root_in(parent: &str, id: &str) -> io::Result<Option<TestRegistryRoot>> {
+    let subkey = HSTRING::from(test_root_subkey(parent, id));
+    let mut key = HKEY::default();
+    // SAFETY: the name outlives the call; `key` is a valid out-pointer, closed below on success.
+    let opened = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_READ, &mut key) };
+    if opened == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    check(opened)?;
+    let last_written = last_written(key);
+    let owner = read_string(key, "", Some(TEST_OWNER));
+    // SAFETY: `key` was opened above and is closed once.
+    let _ = unsafe { RegCloseKey(key) };
+    Ok(Some(TestRegistryRoot {
+        id: id.to_string(),
+        last_written: last_written?,
+        owner: match owner {
+            Ok(owner) => Some(owner),
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32) => None,
+            Err(e) => return Err(e),
+        },
+    }))
+}
+
+/// The `<id>` of a registry root's name when it is one a `TestEnv` gives: exactly `LILITH-test-`
+/// and 8 lowercase hex characters. The named test channels of the desktop group and of the
+/// scripts (`LILITH-test-homecheck`) are never it.
+fn test_env_id(name: &str) -> Option<&str> {
+    let id = name.strip_prefix(names::APP_NAME)?.strip_prefix("-test-")?;
+    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    (id.len() == 8 && id.bytes().all(hex)).then_some(id)
+}
+
+/// Every key directly below `HKCU\<parent>` that has the name of a `TestEnv`'s registry root,
+/// `LILITH-test-<8 lowercase hex>` (read-only), and how many more there are that can't be read.
+/// Every other name, a desktop-group root among them, is left out.
+///
+/// The roots are below `Software`, but no test may list that: it can take seconds while other
+/// processes write keys there, and holds them up. It is for `lil-test-keys`, run by hand.
+///
+/// # Errors
+/// When `HKCU\<parent>` can't be listed.
+pub fn test_registry_roots(parent: &str) -> io::Result<(Vec<TestRegistryRoot>, usize)> {
+    let (mut roots, mut unreadable) = (Vec::new(), 0);
+    for name in subkey_names(parent)? {
+        if let Some(id) = test_env_id(&name) {
+            match test_registry_root_in(parent, id) {
+                Ok(root) => roots.extend(root),
+                Err(_) => unreadable += 1,
             }
-            let key = format!(r"Software\{name}");
-            Some(TestRegistryRoot {
-                id: id.to_string(),
-                owner: get_string(&key, Some(TEST_OWNER)),
-                last_written: last_written(&key).ok()?,
-            })
-        })
-        .collect())
+        }
+    }
+    Ok((roots, unreadable))
+}
+
+/// Removes `HKCU\<parent>\LILITH-test-<id>` with everything below it, one of
+/// [`test_registry_roots`]. A missing key is no error.
+///
+/// # Errors
+/// When `id` isn't a `TestEnv`'s (before anything is removed), or the key can't be removed.
+pub fn remove_test_registry_root(parent: &str, id: &str) -> io::Result<()> {
+    if test_env_id(&format!("{}-test-{id}", names::APP_NAME)) != Some(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a test channel's registry root: {id}"),
+        ));
+    }
+    delete_tree(&test_root_subkey(parent, id))
 }
 
 /// Writes `owner` as a test channel's registry root's [`TEST_OWNER`], creating the root. Refused
@@ -480,22 +557,11 @@ pub fn mark_test_registry_owner(env: &Env, owner: &str) -> io::Result<()> {
     set_string(&hkcu_subkey(&env.registry_root())?, Some(TEST_OWNER), owner)
 }
 
-/// When `HKCU\<subkey>` was last written.
-fn last_written(subkey: &str) -> io::Result<std::time::SystemTime> {
-    let mut key = HKEY::default();
-    // SAFETY: the name outlives the call; `key` is a valid out-pointer, closed below on success.
-    check(unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(subkey),
-            None,
-            KEY_READ,
-            &mut key,
-        )
-    })?;
+/// When the open `key` was last written.
+fn last_written(key: HKEY) -> io::Result<std::time::SystemTime> {
     let mut written = FILETIME::default();
     // SAFETY: `key` is open; only the last-write-time out-pointer is asked for.
-    let queried = check(unsafe {
+    check(unsafe {
         RegQueryInfoKeyW(
             key,
             None,
@@ -510,10 +576,7 @@ fn last_written(subkey: &str) -> io::Result<std::time::SystemTime> {
             None,
             Some(&mut written),
         )
-    });
-    // SAFETY: `key` was opened above and is closed once.
-    let _ = unsafe { RegCloseKey(key) };
-    queried?;
+    })?;
     // FILETIME counts 100 ns ticks from 1601; the Unix epoch is 11,644,473,600 s later.
     let ticks = (u64::from(written.dwHighDateTime) << 32) | u64::from(written.dwLowDateTime);
     let unix = std::time::Duration::from_nanos(ticks.saturating_mul(100))
@@ -1134,6 +1197,32 @@ mod tests {
         let own = env(Channel::Test("0123abcd".into()));
         let err = scheme_writes(&own, exe).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// The name rule before a removal: only what a `TestEnv` names its root, so no key of a
+    /// script's channel, of the desktop group or of the suite itself.
+    #[test] // spec: QA-038
+    fn only_a_test_envs_root_has_its_id() {
+        assert_eq!(test_env_id("LILITH-test-0a1b2c3d"), Some("0a1b2c3d"));
+        for name in [
+            "LILITH-test-homecheck",
+            "LILITH-test-deploycheck",
+            "LILITH-test-desktop-0123456789abcdef",
+            "LILITH-test-desktop-0a1b2c3d",
+            "LILITH-test-0A1B2C3D",
+            "LILITH-TEST-0a1b2c3d",
+            "lilith-test-0a1b2c3d",
+            "LILITH-test-0a1b2c3",
+            "LILITH-test-0a1b2c3d4",
+            "LILITH-test-0a1b2c3g",
+            "LILITH-test-",
+            "LILITH-testx-0a1b2c3d",
+            "LILITH",
+            "0a1b2c3d",
+            "",
+        ] {
+            assert_eq!(test_env_id(name), None, "{name}");
+        }
     }
 
     #[test] // spec: APP-022

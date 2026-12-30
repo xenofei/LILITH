@@ -310,7 +310,7 @@ mod tests {
             machine_names: Vec::new(),
             names: Vec::new(),
         };
-        Scrubber::new(&terms, None)
+        Scrubber::new(&terms)
     }
 
     #[test] // spec: QA-096

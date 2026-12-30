@@ -119,6 +119,14 @@ pub const NAMES: &[&str] = &[
     // Plan 4c, Task 5: after `collection.save` put the list it replaces in the trash, before the
     // YAML edit (and the same in a restore's swap).
     "collections.after_replace_payload",
+    // Plan DF, Task 10: at the start of the suite scope's cap repair at start.
+    "caps.before_repair",
+    // Plan DF, Task 10: before the watcher's whole-workspace rescan reconciles anything.
+    "watch.before_rescan",
+    // Plan DF, Task 19: before the core start's environment record is taken, in its own task.
+    "diagnostics.before_env_record",
+    // Plan DF: as the core stops, its state databases closed, the pipe and Diagnostics' store not.
+    "server.state_closed",
 ];
 
 /// Every fail point action, a closed list.
@@ -165,7 +173,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (69, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (73, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

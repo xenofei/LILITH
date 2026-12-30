@@ -13,10 +13,14 @@
 //!    `&#NN;` and `&#xHH;` forms of those characters and of non-ASCII ones (a backslash stays
 //!    escaped as `\\`), so an encoded path, name or address is seen.
 //! 1. **Names**: every Claude Code profile label and profile folder (`config_dir`) of
-//!    `suite.toml`, and any other name given, as written or JSON-escaped: `<redacted>`.
+//!    `suite.toml`, and any other name given, as written or JSON-escaped: `<redacted>`. A
+//!    folder on a local drive goes with each part of its path in its long form or its 8.3 short
+//!    form, whichever is given; Windows isn't asked about one on a network or missing drive,
+//!    matched as given (under the user-profile folder, after either form of that one).
 //! 2. **The user-profile folder**: `%USERPROFILE%`, in its long form and its 8.3 short form,
-//!    in any letter case, with any run of `\` or `/` as a separator (so escaped once or twice),
-//!    with or without a `\\?\` prefix (owner decision 2026-10-22).
+//!    whichever of them the environment gives, in any letter case, with any run of `\` or `/`
+//!    as a separator (so escaped once or twice), with or without a `\\?\` prefix (owner
+//!    decision 2026-10-22).
 //! 3. **SIDs** (`S-1-<n>-<n>…`, any case), whatever follows them: `<sid>`.
 //! 4. **`<scheme>:open/<payload>`** under a suite scheme (also `lil://open/`, and with `/`
 //!    escaped), whether the payload decodes or not: `open/<redacted>`.
@@ -24,7 +28,8 @@
 //!    token.
 //! 6. **Well-known secret formats**, with no key before them: GitHub tokens (`gh[pousr]_…`,
 //!    `github_pat_…`), Hugging Face (`hf_…`), Anthropic and OpenAI keys (`sk-ant-…`, `sk-…`),
-//!    age secret keys (`AGE-SECRET-KEY-1…`), Slack (`xox[abpr]-…`), AWS key ids (`AKIA…`) and
+//!    age secret keys (`AGE-SECRET-KEY-1…`), Slack (`xox[abpr]-…`), AWS key ids (`AKIA…`),
+//!    Google API keys (`AIza…`, `AQ.…`) and
 //!    JWT-shaped tokens (`eyJ….….…`): where a word starts, and glued to a word too
 //!    (`j_sk-ant-…`; Checkpoint A walkthrough) with a body of [`GLUED_BODY`] or more that
 //!    looks like a secret ([`looks_secret`]; a JWT needs only the length). Each body is read
@@ -40,7 +45,8 @@
 //! 7. **Credential Manager targets**: [`names::APP_NAME`] or [`names::LEGACY_APP_NAME`], an
 //!    optional `-<channel>`, then `/<name>`, in any letter case; a quoted target to its quote.
 //! 8. **E-mail addresses** (`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`).
-//! 9. **The account name** (the profile folder's last part, 4 characters or more): `<user>`.
+//! 9. **The account name** (the profile folder's last part, in its long form and its 8.3 short
+//!    form, whichever the environment gives, 4 characters or more): `<user>`.
 //! 10. **The computer name** (its NetBIOS and DNS names, and their machine-id spellings):
 //!     `<machine>`.
 //! 11. **Values under scrub-word keys** ([`SCRUB_WORDS`], upper-cased). A key is a run of
@@ -75,22 +81,27 @@
 //! key or table, and each `[[claude_code.profiles]]` `label`; then the rules above over the
 //! whole file, comments included. A `suite.toml` that doesn't parse is redacted line by line,
 //! multi-line values included.
+//!
+//! **The marked pass** (PDF-R17): [`Compiled::marked`] and [`Compiled::toml_marked`] make the
+//! same text as the plain pass, and say each replacement as a [`Removed`] `{kind, start, len}`
+//! ([`kind`]), its span the placeholder in the text it returns, in bytes. A replacement a later
+//! rule took into its own (a profile folder inside a scrub-word value) keeps its kind and spans
+//! what took it, so there is one [`Removed`] per replacement the plain pass counts.
 
-use std::path::Path;
-
+use lil_platform::fs::drive_kind;
+use lil_platform::path_text::{
+    KnownFolders, Profile, ProfileForm, folder_at, long_name, separator_at, short_name,
+};
 use lil_platform::{Env, names};
 
 /// How many decode-and-redact passes [`Redactor::text`] makes at most.
 pub const MAX_PASSES: usize = 3;
-/// A known literal this long or longer (in characters) goes wherever it is, inside a word too;
-/// a shorter one only as a whole word.
-pub const ANYWHERE_CHARS: usize = 6;
+pub use lil_platform::path_text::ANYWHERE_CHARS;
 /// The longest OSC body (`ESC ]` … BEL or `ESC \`) that is looked through for its end.
 const MAX_OSC_BYTES: usize = 4096;
 /// What a redacted value becomes.
 pub const REDACTED: &str = "<redacted>";
-/// What the user-profile folder becomes.
-pub const PROFILE: &str = "%USERPROFILE%";
+pub use lil_platform::path_text::PROFILE;
 /// What the computer name becomes.
 pub const MACHINE: &str = "<machine>";
 /// What a Windows SID becomes.
@@ -109,6 +120,107 @@ pub const SCRUB_WORDS: [&str; 7] = [
     "CREDENTIAL",
     "AUTH",
 ];
+
+/// The kinds of thing a replacement removes ([`Removed`]): the redaction's, by rule (module
+/// docs), and the diagnostics bundle's own, which its preview counts and marks by the same
+/// names (Appendix M "Bundles and the redaction preview").
+pub mod kind {
+    /// Rule 1 and a `[[claude_code.profiles]]` `label`: a profile label or folder.
+    pub const NAME: &str = "name";
+    /// Rule 2: the user-profile folder.
+    pub const PROFILE: &str = "profile";
+    /// Rule 3: a Windows SID.
+    pub const SID: &str = "sid";
+    /// Rule 4: an `open/` link's target.
+    pub const LINK: &str = "link";
+    /// Rule 5: a deny link's token.
+    pub const TOKEN: &str = "token";
+    /// Rule 6: a well-known secret format.
+    pub const SECRET: &str = "secret";
+    /// Rule 7: a Credential Manager target.
+    pub const CREDENTIAL: &str = "credential";
+    /// Rule 8: an e-mail address.
+    pub const EMAIL: &str = "email";
+    /// Rule 9: the account name.
+    pub const USER: &str = "user";
+    /// Rule 10: the computer name.
+    pub const MACHINE: &str = "machine";
+    /// Rule 11 and a `suite.toml` value under a scrub-word key or table.
+    pub const KEY: &str = "key";
+    /// The path rule's `<path>` and `lil:<link>`.
+    pub const PATH: &str = "path";
+    /// The shareable bundle's numbered names: `custom node <n>`, `model <n>`, `file <n>`,
+    /// `inbox file <n>` and `finding <n>`.
+    pub const CUSTOM_NODE: &str = "custom_node";
+    pub const MODEL: &str = "model";
+    pub const FILE: &str = "file";
+    pub const INBOX_FILE: &str = "inbox_file";
+    pub const FINDING: &str = "finding";
+    /// The shareable bundle's numbered names of yours, taken by their keys: `project <n>`,
+    /// `asset <n>` and `collection <n>`.
+    pub const PROJECT: &str = "project";
+    pub const ASSET: &str = "asset";
+    pub const COLLECTION: &str = "collection";
+    /// What a crash said, which the shareable bundle leaves out.
+    pub const CRASH_MESSAGE: &str = "crash_message";
+}
+
+/// One replacement of the marked pass (module docs): its [`kind`], and where what stands in
+/// for it is in the text, in bytes. A `len` of 0 is a replacement whose text is no longer in
+/// the text (a cut took it, or it was in a file's name), counted and not marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Removed {
+    pub kind: &'static str,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// One edit of a text: its bytes `start..end` became `len` bytes.
+pub type Edit = (usize, usize, usize);
+
+/// Moves `marks`, each in a text's bytes, through `edits` of that text (in order, none
+/// overlapping), into the edited text's bytes. A mark an edit touches spans that edit's
+/// replacement too; one of `len` 0 stays of `len` 0.
+pub fn move_marks(marks: &mut [Removed], edits: &[Edit]) {
+    if edits.is_empty() {
+        return;
+    }
+    let from = |p: usize| {
+        let mut shift = 0isize;
+        for &(start, end, len) in edits {
+            if p <= start {
+                break;
+            }
+            if p < end {
+                return start.saturating_add_signed(shift);
+            }
+            shift += len as isize - (end - start) as isize;
+        }
+        p.saturating_add_signed(shift)
+    };
+    let to = |p: usize| {
+        let mut shift = 0isize;
+        for &(start, end, len) in edits {
+            if p <= start {
+                break;
+            }
+            if p < end {
+                return start.saturating_add_signed(shift) + len;
+            }
+            shift += len as isize - (end - start) as isize;
+        }
+        p.saturating_add_signed(shift)
+    };
+    for m in marks {
+        let start = from(m.start);
+        let end = if m.len == 0 {
+            start
+        } else {
+            to(m.start + m.len)
+        };
+        (m.start, m.len) = (start, end.saturating_sub(start));
+    }
+}
 
 /// What the bundle redacts beyond the fixed rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,37 +249,32 @@ impl Redactor {
         self.compile().toml(doc)
     }
 
-    /// The forms to look for, worked out once (the 8.3 short name is asked of Windows here).
+    /// The forms to look for, worked out once (a folder's long name and its 8.3 short name are
+    /// asked of Windows here).
     pub(crate) fn compile(&self) -> Compiled {
-        self.compile_with(|long| {
-            lil_platform::fs::short_name(Path::new(long))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
+        self.compile_with(long_name, short_name)
     }
 
-    /// [`Redactor::compile`] with the 8.3 short name of the profile folder from `short`.
-    pub(crate) fn compile_with(&self, short: impl Fn(&str) -> Option<String>) -> Compiled {
-        let mut profiles: Vec<ProfileForm> = Vec::new();
-        let mut user = None;
-        if let Some(long) = self.profile_dir.as_deref().filter(|p| !p.trim().is_empty()) {
-            let long = long.trim_start_matches(r"\\?\");
-            profiles.extend(ProfileForm::parse(long));
-            if let Some(form) = short(long).as_deref().and_then(ProfileForm::parse)
-                && !profiles.contains(&form)
-            {
-                profiles.push(form);
-            }
-            user = profiles
-                .first()
-                .and_then(|f| f.parts.last())
-                .filter(|p| p.chars().count() >= 4)
-                .cloned();
-        }
-        // The more specific form first.
-        profiles.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    /// [`Redactor::compile`] with a folder's long name from `long` and its 8.3 short name from
+    /// `short` ([`KnownFolders::with_forms`]).
+    pub(crate) fn compile_with(
+        &self,
+        long: impl Fn(&str) -> Option<String>,
+        short: impl Fn(&str) -> Option<String>,
+    ) -> Compiled {
+        let KnownFolders {
+            profile,
+            users,
+            names,
+            folders,
+        } = KnownFolders::with_forms(
+            self.profile_dir.as_deref(),
+            &self.names,
+            long,
+            short,
+            drive_kind,
+        );
         let mut words: Vec<String> = Vec::new();
-        let names = self.names.iter().map(|n| path_literal(n));
         for name in self.labels.iter().cloned().chain(names) {
             if name.trim().is_empty() {
                 continue;
@@ -200,12 +307,21 @@ impl Redactor {
         }
         machines.sort_by_key(|m| std::cmp::Reverse(m.len()));
         Compiled {
-            profiles,
+            profile,
+            folders,
             words,
-            user,
+            users,
             machines,
         }
     }
+}
+
+/// The error of a marked pass with no private-use characters free to mark its replacements
+/// with ([`Compiled::toml_marked`], the bundle's sentinels): the text holds nearly all of them.
+pub(crate) fn no_free_marks() -> std::io::Error {
+    std::io::Error::other(
+        "the bundle's files hold too many private-use characters to mark its redactions",
+    )
 }
 
 /// What a bundle redacts beyond the fixed rules on this PC: the profile labels and folders of
@@ -226,17 +342,6 @@ pub(crate) fn redactor_for(env: &Env, suite_toml: Option<&str>) -> Redactor {
     }
 }
 
-/// The path literal `name` as it is matched: without a `\\?\` prefix (`\\?\UNC\` becoming the
-/// `\\` it stands for) and without separators at its end.
-fn path_literal(name: &str) -> String {
-    const UNC: &str = r"\\?\UNC\";
-    let name = match name.get(..UNC.len()) {
-        Some(head) if head.eq_ignore_ascii_case(UNC) => format!(r"\\{}", &name[UNC.len()..]),
-        _ => name.strip_prefix(r"\\?\").unwrap_or(name).to_string(),
-    };
-    name.trim_end_matches(['\\', '/']).to_string()
-}
-
 /// Whether `a` and `b` are the same text in any letter case.
 fn same_text(a: &str, b: &str) -> bool {
     a.chars()
@@ -247,11 +352,13 @@ fn same_text(a: &str, b: &str) -> bool {
 /// A [`Redactor`] with its forms worked out, for redacting many lines.
 #[derive(Debug, Clone)]
 pub(crate) struct Compiled {
-    profiles: Vec<ProfileForm>,
+    profile: Profile,
+    /// The names that are a full path, in every spelling.
+    folders: Vec<ProfileForm>,
     /// The labels and other names, as written and JSON-escaped, longest first.
     words: Vec<String>,
-    /// The account name (the profile folder's last part).
-    user: Option<String>,
+    /// The account name (the profile folder's last part), in every form.
+    users: Vec<String>,
     machines: Vec<String>,
 }
 
@@ -262,6 +369,9 @@ pub(crate) struct Compiled {
 struct Cx {
     n: u32,
     bounds: Vec<usize>,
+    /// The marked pass's replacements so far, in the text the last rule returned; `None` in
+    /// the plain pass.
+    marks: Option<Vec<Removed>>,
 }
 
 impl Cx {
@@ -278,7 +388,9 @@ struct Out<'a> {
     s: &'a str,
     out: String,
     last: usize,
-    edits: Vec<(usize, usize, usize)>,
+    edits: Vec<Edit>,
+    /// Each replacement's kind and where it starts in `out` (the marked pass, module docs).
+    removed: Vec<Removed>,
 }
 
 impl<'a> Out<'a> {
@@ -288,12 +400,27 @@ impl<'a> Out<'a> {
             out: String::with_capacity(s.len()),
             last: 0,
             edits: Vec::new(),
+            removed: Vec::new(),
         }
     }
 
-    /// `s[start..end]` (at or after the previous replacement's end) becomes `with`.
+    /// `s[start..end]` (at or after the previous replacement's end) becomes `with`: a decoding,
+    /// not a replacement that is counted.
     fn replace(&mut self, start: usize, end: usize, with: &str) {
         self.out.push_str(&self.s[self.last..start]);
+        self.out.push_str(with);
+        self.edits.push((start, end, with.len()));
+        self.last = end;
+    }
+
+    /// [`Out::replace`] of a value the redaction removes, of `kind`; the caller counts it.
+    fn redact(&mut self, start: usize, end: usize, with: &str, kind: &'static str) {
+        self.out.push_str(&self.s[self.last..start]);
+        self.removed.push(Removed {
+            kind,
+            start: self.out.len(),
+            len: with.len(),
+        });
         self.out.push_str(with);
         self.edits.push((start, end, with.len()));
         self.last = end;
@@ -318,6 +445,10 @@ impl<'a> Out<'a> {
                 true
             });
         }
+        if let Some(marks) = cx.marks.as_mut() {
+            move_marks(marks, &self.edits);
+            marks.append(&mut self.removed);
+        }
         self.out
     }
 }
@@ -328,13 +459,54 @@ impl Compiled {
     /// stood is a word boundary), so stripping never undoes what the first round caught.
     pub(crate) fn text(&self, s: &str) -> (String, u32) {
         let mut cx = Cx::default();
-        let first = self.passes(s, &mut cx);
-        let Some((stripped, bounds)) = strip_terminal(&first) else {
-            return (first, cx.n);
+        let text = self.rounds(s, &mut cx);
+        // Every test of the rules checks the marked pass too.
+        #[cfg(test)]
+        self.check_marked(s, &text, cx.n);
+        (text, cx.n)
+    }
+
+    /// The marked pass of `s` makes `text`, with one mark per replacement of the `n` counted,
+    /// each on a placeholder of the text.
+    #[cfg(test)]
+    fn check_marked(&self, s: &str, text: &str, n: u32) {
+        let (marked, marks) = self.marked(s, Vec::new());
+        assert_eq!(marked, text, "the marked pass of {s:?}");
+        assert_eq!(marks.len(), n as usize, "{s:?}: {marks:?}");
+        for m in marks.iter().filter(|m| m.len > 0) {
+            let shown = text.get(m.start..m.start + m.len).unwrap_or_default();
+            assert!(
+                PLACEHOLDERS.iter().any(|p| shown.contains(p)),
+                "{s:?}: {m:?} marks {shown:?} in {text:?}"
+            );
+        }
+    }
+
+    /// The marked pass (module docs): [`Compiled::text`]'s text, and its replacements, after
+    /// `marks`, the replacements made in `s` before (in its bytes), moved with every edit;
+    /// sorted by where they start.
+    pub(crate) fn marked(&self, s: &str, marks: Vec<Removed>) -> (String, Vec<Removed>) {
+        let mut cx = Cx {
+            marks: Some(marks),
+            ..Cx::default()
+        };
+        let text = self.rounds(s, &mut cx);
+        let mut marks = cx.marks.unwrap_or_default();
+        marks.sort_by_key(|m| (m.start, m.len));
+        (text, marks)
+    }
+
+    /// [`Compiled::text`]'s rounds, before and after the strip.
+    fn rounds(&self, s: &str, cx: &mut Cx) -> String {
+        let first = self.passes(s, cx);
+        let Some((stripped, bounds, edits)) = strip_terminal(&first) else {
+            return first;
         };
         cx.bounds = bounds;
-        let second = self.passes(&stripped, &mut cx);
-        (second, cx.n)
+        if let Some(marks) = cx.marks.as_mut() {
+            move_marks(marks, &edits);
+        }
+        self.passes(&stripped, cx)
     }
 
     /// The decode-and-redact pass, again until nothing changes, at most [`MAX_PASSES`] times,
@@ -353,9 +525,11 @@ impl Compiled {
 
     /// One decode-and-redact pass over `s` (module docs).
     fn pass(&self, s: &str, cx: &mut Cx) -> String {
-        let mut s = decode_escapes(s, cx);
+        let s = decode_escapes(s, cx);
+        let folder_at = |s: &str, i: usize| folder_at(&self.folders, s, i);
+        let mut s = replace_folders(&s, folder_at, REDACTED, kind::NAME, cx);
         for word in &self.words {
-            s = replace_literal(&s, word, REDACTED, cx);
+            s = replace_literal(&s, word, REDACTED, kind::NAME, cx);
         }
         let s = self.profile(&s, cx);
         let s = sids(&s, cx);
@@ -364,11 +538,11 @@ impl Compiled {
         let s = known_tokens(&s, cx);
         let s = targets(&s, cx);
         let mut s = emails(&s, cx);
-        if let Some(user) = &self.user {
-            s = replace_literal(&s, user, USER, cx);
+        for user in &self.users {
+            s = replace_literal(&s, user, USER, kind::USER, cx);
         }
         for form in &self.machines {
-            s = replace_literal(&s, form, MACHINE, cx);
+            s = replace_literal(&s, form, MACHINE, kind::MACHINE, cx);
         }
         keys(&s, cx)
     }
@@ -378,36 +552,87 @@ impl Compiled {
         let mut n = 0;
         let structured = match doc.parse::<toml_edit::DocumentMut>() {
             Ok(mut parsed) => {
-                scrub_table(parsed.as_table_mut(), &mut n);
-                scrub_labels(&mut parsed, &mut n);
+                scrub_table(parsed.as_table_mut(), REDACTED, &mut n);
+                scrub_labels(&mut parsed, REDACTED, &mut n);
                 parsed.to_string()
             }
-            Err(_) => scrub_lines(doc, &mut n),
+            Err(_) => scrub_lines(doc, &mut n, &mut Vec::new()),
         };
         let (text, m) = self.text(&structured);
+        #[cfg(test)]
+        {
+            let (marked, marks) = self.toml_marked(doc).expect("free marks");
+            assert_eq!(marked, text, "the marked pass of {doc:?}");
+            assert_eq!(marks.len(), (n + m) as usize, "{doc:?}: {marks:?}");
+        }
         (text, n + m)
     }
 
+    /// The marked pass of [`Redactor::toml`] (module docs): its text and replacements. The
+    /// values the TOML pass replaces are written between characters `doc` doesn't hold, read
+    /// back as marks, and taken out again, so the text is the plain pass's.
+    ///
+    /// # Errors
+    /// [`no_free_marks`]: `doc` holds nearly every private-use character, so none is free to
+    /// mark with.
+    pub(crate) fn toml_marked(&self, doc: &str) -> std::io::Result<(String, Vec<Removed>)> {
+        let mut n = 0;
+        let mut marks = Vec::new();
+        let structured = match doc.parse::<toml_edit::DocumentMut>() {
+            Ok(mut parsed) => {
+                // Three private-use characters `doc` doesn't hold: before a key's value, before
+                // a label, and after either.
+                let free: Vec<char> = ('\u{f0000}'..='\u{ffffd}')
+                    .filter(|c| !doc.contains(*c))
+                    .take(3)
+                    .collect();
+                let &[key, label, close] = &free[..] else {
+                    return Err(no_free_marks());
+                };
+                scrub_table(
+                    parsed.as_table_mut(),
+                    &format!("{key}{REDACTED}{close}"),
+                    &mut n,
+                );
+                scrub_labels(&mut parsed, &format!("{label}{REDACTED}{close}"), &mut n);
+                let wrapped = parsed.to_string();
+                let mut out = String::with_capacity(wrapped.len());
+                let mut open: Option<Removed> = None;
+                for c in wrapped.chars() {
+                    if c == key || c == label {
+                        open = Some(Removed {
+                            kind: if c == key { kind::KEY } else { kind::NAME },
+                            start: out.len(),
+                            len: 0,
+                        });
+                    } else if c == close {
+                        if let Some(mut m) = open.take() {
+                            m.len = out.len() - m.start;
+                            marks.push(m);
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+            Err(_) => scrub_lines(doc, &mut n, &mut marks),
+        };
+        debug_assert_eq!(marks.len(), n as usize);
+        Ok(self.marked(&structured, marks))
+    }
+
     fn profile(&self, s: &str, cx: &mut Cx) -> String {
-        if self.profiles.is_empty() {
+        if self.profile.is_empty() {
             return s.to_string();
         }
-        let b = s.as_bytes();
-        let mut out = Out::new(s);
-        let mut i = 0;
-        while i < b.len() {
-            let candidate = b[i] == b'\\'
-                || b[i] == b'/'
-                || (b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':'));
-            if candidate && let Some(end) = self.profiles.iter().find_map(|f| f.match_at(s, i)) {
-                out.replace(i, end, PROFILE);
-                cx.n += 1;
-                i = end;
-                continue;
-            }
-            i += 1;
-        }
-        out.finish(cx)
+        replace_folders(
+            s,
+            |s, i| self.profile.match_at(s, i),
+            PROFILE,
+            kind::PROFILE,
+            cx,
+        )
     }
 }
 
@@ -653,10 +878,11 @@ fn plain_sgr_at(runs: &Runs<'_>, j: usize) -> Option<usize> {
     (b.get(m) == Some(&b'm')).then_some(m + 1)
 }
 
-/// `s` with every terminal control sequence removed (module docs, rule 0), and where each run
-/// of them stood (byte offsets in the result, ascending); `None` when it has none. Nothing is
-/// put in their place, so a value a sequence split is whole again.
-fn strip_terminal(s: &str) -> Option<(String, Vec<usize>)> {
+/// `s` with every terminal control sequence removed (module docs, rule 0), where each run
+/// of them stood (byte offsets in the result, ascending) and the runs removed (edits of `s`);
+/// `None` when it has none. Nothing is put in their place, so a value a sequence split is whole
+/// again.
+fn strip_terminal(s: &str) -> Option<(String, Vec<usize>, Vec<Edit>)> {
     let maybe = ["\u{1b}", "1b", "1B", "\\e", "\\033", "&#27;"];
     if !maybe.iter().any(|m| s.contains(m)) {
         return None;
@@ -665,6 +891,7 @@ fn strip_terminal(s: &str) -> Option<(String, Vec<usize>)> {
     let runs = Runs::new(s);
     let mut out = String::with_capacity(s.len());
     let mut bounds: Vec<usize> = Vec::new();
+    let mut edits: Vec<Edit> = Vec::new();
     let (mut last, mut i) = (0, 0);
     while i < b.len() {
         let Some((esc, mut end)) =
@@ -684,6 +911,7 @@ fn strip_terminal(s: &str) -> Option<(String, Vec<usize>)> {
         if bounds.last() != Some(&out.len()) {
             bounds.push(out.len());
         }
+        edits.push((i + esc.keep, end, 0));
         last = end;
         i = end;
     }
@@ -691,7 +919,7 @@ fn strip_terminal(s: &str) -> Option<(String, Vec<usize>)> {
         return None;
     }
     out.push_str(&s[last..]);
-    Some((out, bounds))
+    Some((out, bounds, edits))
 }
 
 /// `s` with one level of the encodings of rule 0 decoded (module docs); borrowed when there are
@@ -796,103 +1024,6 @@ fn decode_escapes(s: &str, cx: &mut Cx) -> String {
     out.finish(cx)
 }
 
-/// The user-profile folder in one spelling: its drive letter (lower-cased) and its parts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProfileForm {
-    drive: Option<u8>,
-    parts: Vec<String>,
-}
-
-impl ProfileForm {
-    /// `path` (`C:\Users\<user>`, `/` or `\` separators) as a form; `None` with no part.
-    fn parse(path: &str) -> Option<ProfileForm> {
-        let path = path.replace('/', "\\");
-        let mut segments = path.split('\\').filter(|s| !s.is_empty()).peekable();
-        let drive = match segments.peek() {
-            Some(first) if first.len() == 2 && first.as_bytes()[1] == b':' => {
-                let letter = first.as_bytes()[0].to_ascii_lowercase();
-                segments.next();
-                letter.is_ascii_alphabetic().then_some(letter)
-            }
-            _ => None,
-        };
-        let parts: Vec<String> = segments.map(str::to_string).collect();
-        (!parts.is_empty()).then_some(ProfileForm { drive, parts })
-    }
-
-    fn len(&self) -> usize {
-        self.parts.iter().map(String::len).sum::<usize>() + self.parts.len()
-    }
-
-    /// The end of this form in `s` from byte `i`, if it is there: an optional `\\?\` prefix,
-    /// the drive (or, without a prefix, none), then each part after a separator, in any letter
-    /// case; and, for a form shorter than [`ANYWHERE_CHARS`], then a place where a name can't
-    /// go on ([`name_ends_at`]). A separator is any run of `\` or `/`, so a path escaped once
-    /// (JSON) or twice (`Debug` text inside a JSON line) matches too, and so does the prefix in
-    /// any of those spellings.
-    fn match_at(&self, s: &str, i: usize) -> Option<usize> {
-        let b = s.as_bytes();
-        let mut j = i;
-        let mut prefixed = false;
-        if let Some(lead) = separator_at(b, j)
-            && b.get(j + lead) == Some(&b'?')
-            && let Some(tail) = separator_at(b, j + lead + 1)
-        {
-            j += lead + 1 + tail;
-            prefixed = true;
-        }
-        if let Some(drive) = self.drive {
-            if b.get(j).map(u8::to_ascii_lowercase) == Some(drive) && b.get(j + 1) == Some(&b':') {
-                j += 2;
-            } else if prefixed {
-                return None;
-            }
-        }
-        for part in &self.parts {
-            j += separator_at(b, j)?;
-            j = match_ignoring_case(s, j, part)?;
-        }
-        (self.len() >= ANYWHERE_CHARS || name_ends_at(s, j)).then_some(j)
-    }
-}
-
-/// Whether a folder or file name can't go on at byte `j` of `s`: the end, a separator, or a
-/// character that isn't a letter, a digit or `_` (a `.`, `-` or `~` only when no letter or
-/// digit follows it): the profile folder's name followed by `2` is another folder.
-fn name_ends_at(s: &str, j: usize) -> bool {
-    let mut rest = s[j..].chars();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    match rest.next() {
-        None => true,
-        Some(c) if word(c) => false,
-        Some('.' | '-' | '~') => !rest.next().is_some_and(word),
-        Some(_) => true,
-    }
-}
-
-/// The length of the path separator at `j`: a run of `\` or `/` (one, or more when escaped).
-fn separator_at(b: &[u8], j: usize) -> Option<usize> {
-    let run = b
-        .get(j..)?
-        .iter()
-        .take_while(|c| matches!(c, b'\\' | b'/'))
-        .count();
-    (run > 0).then_some(run)
-}
-
-/// The end of `word` in `s` from byte `j`, compared ignoring letter case.
-fn match_ignoring_case(s: &str, j: usize, word: &str) -> Option<usize> {
-    let rest = s.get(j..)?;
-    let mut text = rest.char_indices();
-    for want in word.chars() {
-        let (_, got) = text.next()?;
-        if !got.to_lowercase().eq(want.to_lowercase()) {
-            return None;
-        }
-    }
-    Some(j + text.next().map_or(rest.len(), |(k, _)| k))
-}
-
 /// A letter, a digit or `_`: what a whole word can't touch.
 fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -978,11 +1109,33 @@ fn match_literal(s: &str, j: usize, literal: &str) -> Option<usize> {
     Some(j)
 }
 
+/// Every folder that `folder_at` finds the end of, from the byte it starts at, replaced by `with`.
+fn replace_folders(
+    s: &str,
+    folder_at: impl Fn(&str, usize) -> Option<usize>,
+    with: &str,
+    kind: &'static str,
+    cx: &mut Cx,
+) -> String {
+    let mut out = Out::new(s);
+    let mut i = 0;
+    while i < s.len() {
+        if let Some(end) = folder_at(s, i) {
+            out.redact(i, end, with, kind);
+            cx.n += 1;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.finish(cx)
+}
+
 /// Every known literal `literal` ([`match_literal`]) replaced by `with`, never inside a
 /// placeholder: wherever it is when it is [`ANYWHERE_CHARS`] characters or more, else as a
 /// whole word (where it starts or ends with a letter, digit or `_`, it starts a word,
 /// [`starts_word`], and the character after it isn't one).
-fn replace_literal(s: &str, literal: &str, with: &str, cx: &mut Cx) -> String {
+fn replace_literal(s: &str, literal: &str, with: &str, kind: &'static str, cx: &mut Cx) -> String {
     let (Some(first), Some(final_char)) = (literal.chars().next(), literal.chars().next_back())
     else {
         return s.to_string();
@@ -1012,7 +1165,7 @@ fn replace_literal(s: &str, literal: &str, with: &str, cx: &mut Cx) -> String {
                 || cx.bound_at(end)
                 || !s[end..].chars().next().is_some_and(word_char))
         {
-            out.replace(i, end, with);
+            out.redact(i, end, with, kind);
             cx.n += 1;
             i = end;
             continue;
@@ -1057,7 +1210,7 @@ fn sids(s: &str, cx: &mut Cx) -> String {
                 groups += 1;
             }
             if groups >= 2 {
-                out.replace(i, j, SID);
+                out.redact(i, j, SID, kind::SID);
                 cx.n += 1;
                 i = j;
                 continue;
@@ -1136,7 +1289,7 @@ fn open_payloads(s: &str, cx: &mut Cx) -> String {
             i = from;
             continue;
         }
-        out.replace(from, end, REDACTED);
+        out.redact(from, end, REDACTED, kind::LINK);
         cx.n += 1;
         i = end;
     }
@@ -1178,7 +1331,7 @@ fn deny_tokens(s: &str, cx: &mut Cx) -> String {
         {
             let token = id + 16 + len;
             if hex(token..token + 32) {
-                out.replace(token, token + 32, REDACTED);
+                out.redact(token, token + 32, REDACTED, kind::TOKEN);
                 cx.n += 1;
                 i = token + 32;
                 continue;
@@ -1224,8 +1377,8 @@ fn body_run(b: &[u8], from: usize, ok: fn(u8) -> bool) -> usize {
     n
 }
 
-/// A byte a JWT-shaped token may hold: base64url or the `.` between its parts.
-fn jwt_byte(c: u8) -> bool {
+/// A byte a JWT-shaped token or an `AQ.` key may hold: base64url or a `.` between its parts.
+fn alnum_dash_under_dot(c: u8) -> bool {
     alnum_dash_under(c) || c == b'.'
 }
 
@@ -1321,6 +1474,19 @@ const TOKEN_FORMATS: &[TokenFormat] = &[
         body: upper_digit,
         min: 16,
     },
+    TokenFormat {
+        prefix: "AIza",
+        body: alnum_dash_under,
+        min: 35,
+    },
+    // Google's newer API keys. Google documents the key type but not its prefix or length:
+    // `AQ.` comes from two user reports. The body may hold a further `.`, and 30 characters
+    // leave a sentence's end, a number and a file name such as `AQ.report.txt` alone.
+    TokenFormat {
+        prefix: "AQ.",
+        body: alnum_dash_under_dot,
+        min: 30,
+    },
 ];
 
 /// The shortest body (after its prefix) of a well-known secret glued to a word, such as an
@@ -1329,15 +1495,15 @@ const TOKEN_FORMATS: &[TokenFormat] = &[
 pub const GLUED_BODY: usize = 32;
 
 /// Whether a body glued to a word looks like a secret rather than a name (CA-walk review):
-/// at least two digits and two letters, and one part between `-` and `_` of 16 characters or
-/// more holding both letters and digits. A hyphenated name (`task-generate-…-batch-01`) has
+/// at least two digits and two letters, and one part between `-`, `_` and `.` of 16 characters
+/// or more holding both letters and digits. A hyphenated name (`task-generate-…-batch-01`) has
 /// no such part. Whatever fails this, every suffix of it fails too.
 fn looks_secret(body: &[u8]) -> bool {
     let digits = body.iter().filter(|c| c.is_ascii_digit()).count();
     let letters = body.iter().filter(|c| c.is_ascii_alphabetic()).count();
     digits >= 2
         && letters >= 2
-        && body.split(|c| matches!(c, b'-' | b'_')).any(|part| {
+        && body.split(|c| matches!(c, b'-' | b'_' | b'.')).any(|part| {
             part.len() >= 16
                 && part.iter().any(u8::is_ascii_digit)
                 && part.iter().any(u8::is_ascii_alphabetic)
@@ -1427,14 +1593,14 @@ fn known_tokens(s: &str, cx: &mut Cx) -> String {
                     let cut = if i < jwt_run_end {
                         jwt_run_end
                     } else {
-                        i + run(i, jwt_byte)
+                        i + run(i, alnum_dash_under_dot)
                     };
                     jwt_run_end = cut;
                     if cut != jwt_cut_dead
                         && let Some(q) = cut_at(s, cut, cx, &mut runs)
                     {
                         let mut joined = b[i..cut].to_vec();
-                        joined.extend_from_slice(&b[q..q + run(q, jwt_byte)]);
+                        joined.extend_from_slice(&b[q..q + run(q, alnum_dash_under_dot)]);
                         match jwt_at(&joined) {
                             Ok(e) if e > cut - i && long_enough(e) => {
                                 end = Some(q + e - (cut - i));
@@ -1456,7 +1622,7 @@ fn known_tokens(s: &str, cx: &mut Cx) -> String {
                 // The rest of the token, when one splitter cut it (PR #53 audit).
                 let runs = runs.get_or_insert_with(|| Runs::new(s));
                 let end = tail_end(s, end, cx, Some(runs), false).unwrap_or(end);
-                out.replace(i, end, REDACTED);
+                out.redact(i, end, REDACTED, kind::SECRET);
                 cx.n += 1;
                 i = end;
             }
@@ -1617,7 +1783,7 @@ pub(crate) fn glued_tails(s: &str) -> (String, u32) {
         let after = at + REDACTED.len();
         match tail_end(s, after, &cx, None, true) {
             Some(end) => {
-                out.replace(at, end, REDACTED);
+                out.redact(at, end, REDACTED, kind::SECRET);
                 cx.n += 1;
                 from = end;
             }
@@ -1721,7 +1887,7 @@ fn targets(s: &str, cx: &mut Cx) -> String {
             i += 1;
             continue;
         }
-        out.replace(i, end, REDACTED);
+        out.redact(i, end, REDACTED, kind::CREDENTIAL);
         cx.n += 1;
         i = end;
     }
@@ -1774,7 +1940,7 @@ fn emails(s: &str, cx: &mut Cx) -> String {
             }
         }
         if let Some(end) = end {
-            out.replace(start, end, REDACTED);
+            out.redact(start, end, REDACTED, kind::EMAIL);
             cx.n += 1;
             i = end;
         }
@@ -1861,7 +2027,7 @@ fn keys(s: &str, cx: &mut Cx) -> String {
         let Some((value_start, value_end, with)) = value else {
             continue;
         };
-        out.replace(value_start, value_end, &with);
+        out.redact(value_start, value_end, &with, kind::KEY);
         cx.n += 1;
         i = value_end;
     }
@@ -2059,67 +2225,69 @@ fn balanced_end(b: &[u8], k: usize) -> usize {
     b.len()
 }
 
-/// Every value under a scrub-word key of `table`, at any depth, replaced.
-fn scrub_table(table: &mut toml_edit::Table, n: &mut u32) {
+/// Every value under a scrub-word key of `table`, at any depth, replaced by the string `with`
+/// ([`REDACTED`], or it marked: [`Compiled::toml_marked`]).
+fn scrub_table(table: &mut toml_edit::Table, with: &str, n: &mut u32) {
     for (key, item) in table.iter_mut() {
         if holds_scrub_word(key.get()) {
             match item {
-                toml_edit::Item::Value(v) => replace_value(v, n),
+                toml_edit::Item::Value(v) => replace_value(v, with, n),
                 toml_edit::Item::None => {}
                 _ => {
-                    *item = toml_edit::value(REDACTED);
+                    *item = toml_edit::value(with);
                     *n += 1;
                 }
             }
             continue;
         }
         match item {
-            toml_edit::Item::Table(t) => scrub_table(t, n),
+            toml_edit::Item::Table(t) => scrub_table(t, with, n),
             toml_edit::Item::ArrayOfTables(a) => {
                 for t in a.iter_mut() {
-                    scrub_table(t, n);
+                    scrub_table(t, with, n);
                 }
             }
-            toml_edit::Item::Value(v) => scrub_value(v, n),
+            toml_edit::Item::Value(v) => scrub_value(v, with, n),
             toml_edit::Item::None => {}
         }
     }
 }
 
 /// [`scrub_table`] inside an inline table or array.
-fn scrub_value(value: &mut toml_edit::Value, n: &mut u32) {
+fn scrub_value(value: &mut toml_edit::Value, with: &str, n: &mut u32) {
     match value {
         toml_edit::Value::InlineTable(t) => {
             for (key, v) in t.iter_mut() {
                 if holds_scrub_word(key.get()) {
-                    replace_value(v, n);
+                    replace_value(v, with, n);
                 } else {
-                    scrub_value(v, n);
+                    scrub_value(v, with, n);
                 }
             }
         }
         toml_edit::Value::Array(a) => {
             for v in a.iter_mut() {
-                scrub_value(v, n);
+                scrub_value(v, with, n);
             }
         }
         _ => {}
     }
 }
 
-/// `value` becomes `"<redacted>"`, keeping its spacing.
-fn replace_value(value: &mut toml_edit::Value, n: &mut u32) {
-    if value.as_str() == Some(REDACTED) {
+/// `value` becomes the string `with` (`"<redacted>"`), keeping its spacing; one that is
+/// [`REDACTED`] already stays.
+fn replace_value(value: &mut toml_edit::Value, with: &str, n: &mut u32) {
+    if value.as_str() == Some(REDACTED) || value.as_str() == Some(with) {
         return;
     }
     let decor = value.decor().clone();
-    *value = toml_edit::Value::from(REDACTED);
+    *value = toml_edit::Value::from(with);
     *value.decor_mut() = decor;
     *n += 1;
 }
 
-/// Each `[[claude_code.profiles]]` `label` (or an inline array's) replaced.
-fn scrub_labels(doc: &mut toml_edit::DocumentMut, n: &mut u32) {
+/// Each `[[claude_code.profiles]]` `label` (or an inline array's) replaced by the string `with`.
+fn scrub_labels(doc: &mut toml_edit::DocumentMut, with: &str, n: &mut u32) {
     let Some(profiles) = doc
         .get_mut("claude_code")
         .and_then(|c| c.get_mut("profiles"))
@@ -2130,7 +2298,7 @@ fn scrub_labels(doc: &mut toml_edit::DocumentMut, n: &mut u32) {
         toml_edit::Item::ArrayOfTables(a) => {
             for t in a.iter_mut() {
                 if let Some(toml_edit::Item::Value(v)) = t.get_mut("label") {
-                    replace_value(v, n);
+                    replace_value(v, with, n);
                 }
             }
         }
@@ -2139,7 +2307,7 @@ fn scrub_labels(doc: &mut toml_edit::DocumentMut, n: &mut u32) {
                 if let Some(t) = v.as_inline_table_mut()
                     && let Some(label) = t.get_mut("label")
                 {
-                    replace_value(label, n);
+                    replace_value(label, with, n);
                 }
             }
         }
@@ -2188,8 +2356,9 @@ fn opens(value: &str) -> Option<Open> {
 
 /// A `suite.toml` that doesn't parse, line by line: a `key = value` line whose key holds a
 /// scrub word, that sits in a table whose name holds one, or that is a profile's `label`, has
-/// its value replaced, and the following lines of a multi-line value are left out.
-fn scrub_lines(doc: &str, n: &mut u32) -> String {
+/// its value replaced, and the following lines of a multi-line value are left out. Each
+/// replacement is in `marks` too.
+fn scrub_lines(doc: &str, n: &mut u32, marks: &mut Vec<Removed>) -> String {
     let mut out = String::with_capacity(doc.len());
     let (mut scrubbed, mut profiles) = (false, false);
     let mut skipping: Option<Open> = None;
@@ -2220,6 +2389,12 @@ fn scrub_lines(doc: &str, n: &mut u32) -> String {
             {
                 out.push_str(&line[..=eq]);
                 out.push_str(" \"");
+                let label = profiles && key == "label" && !scrubbed && !holds_scrub_word(key);
+                marks.push(Removed {
+                    kind: if label { kind::NAME } else { kind::KEY },
+                    start: out.len(),
+                    len: REDACTED.len(),
+                });
                 out.push_str(REDACTED);
                 out.push('"');
                 if line.ends_with('\n') {
@@ -2332,7 +2507,7 @@ mod tests {
             ProfileForm::parse(r"C:\Users\Fake"),
             Some(ProfileForm {
                 drive: Some(b'c'),
-                parts: vec!["Users".into(), "Fake".into()]
+                parts: vec![vec!["Users".into()], vec!["Fake".into()]]
             })
         );
         assert_eq!(ProfileForm::parse(r"C:\"), None);
@@ -2366,7 +2541,7 @@ mod tests {
             profile_dir: Some(r"C:\Users\Fake\Long Profile Name".into()),
             ..Redactor::default()
         };
-        let compiled = r.compile_with(|_| Some(r"C:\Users\Fake\LONGPR~1".to_string()));
+        let compiled = r.compile_with(|_| None, |_| Some(r"C:\Users\Fake\LONGPR~1".to_string()));
         for text in [r"C:\Users\Fake\LONGPR~1\x", r"c:/users/fake/longpr~1/x"] {
             let (out, n) = compiled.text(text);
             assert_eq!(n, 1, "{text} -> {out}");
@@ -2377,6 +2552,121 @@ mod tests {
             compiled.text(r"C:\Users\Fake\LONGPR~12"),
             ("%USERPROFILE%2".to_string(), 1)
         );
+    }
+
+    /// The profile folder is hidden in both its forms, whichever one the environment gives,
+    /// and the account name is the long form's last part. Without an answer from Windows the
+    /// form given is matched as it is.
+    #[test] // spec: ARCH-121
+    fn the_profile_is_hidden_in_both_forms_whichever_is_given() {
+        const LONG: &str = r"C:\Users\Fake\Long Profile Name";
+        const SHORT: &str = r"C:\Users\Fake\LONGPR~1";
+        for given in [LONG, SHORT, r"\\?\C:\Users\Fake\LONGPR~1"] {
+            let r = Redactor {
+                profile_dir: Some(given.into()),
+                ..Redactor::default()
+            };
+            let compiled = r.compile_with(|_| Some(LONG.into()), |_| Some(SHORT.into()));
+            for text in [LONG, SHORT] {
+                assert_eq!(
+                    compiled.text(&format!(r"in {text}\x")),
+                    (r"in %USERPROFILE%\x".to_string(), 1),
+                    "{given} given, {text} in the text"
+                );
+            }
+            for (text, want) in [
+                ("saved by Long Profile Name", "saved by <user>"),
+                ("saved by LONGPR~1", "saved by <user>"),
+                (r"D:\backup\LONGPR~1\notes", r"D:\backup\<user>\notes"),
+                (
+                    "an ordinary long profile, LONGPR",
+                    "an ordinary long profile, LONGPR",
+                ),
+            ] {
+                assert_eq!(compiled.text(text).0, want, "{given} given");
+            }
+            let unanswered = r.compile_with(|_| None, |_| None);
+            assert_eq!(
+                unanswered.text(&format!(r"{given}\x")).0,
+                r"%USERPROFILE%\x"
+            );
+        }
+    }
+
+    /// A `config_dir` on a local drive is hidden in both its forms, whichever one `suite.toml`
+    /// gives; Windows is never asked about one on a network share, matched as given.
+    #[test] // spec: ARCH-121
+    fn a_config_dir_is_hidden_in_both_forms_whichever_is_given() {
+        const LONG: &str = r"C:\Fake\Long Config Folder";
+        const SHORT: &str = r"C:\Fake\LONGCO~1";
+        const SHARE: &str = r"\\fake-server\share\Long Config Folder";
+        for given in [LONG, SHORT] {
+            let r = Redactor {
+                names: vec![given.into(), SHARE.into()],
+                ..Redactor::default()
+            };
+            let local = |dir: &str| assert!(!dir.contains("fake-server"), "asked about {dir}");
+            let compiled = r.compile_with(
+                |dir| {
+                    local(dir);
+                    Some(LONG.into())
+                },
+                |dir| {
+                    local(dir);
+                    Some(SHORT.into())
+                },
+            );
+            for text in [LONG, SHORT, SHARE] {
+                assert_eq!(
+                    compiled.text(&format!(r"in {text}\x")),
+                    (r"in <redacted>\x".to_string(), 1),
+                    "{given} given, {text} in the text"
+                );
+            }
+        }
+    }
+
+    /// A `config_dir` under the profile folder is hidden with each part of its path in either
+    /// form, whichever forms are given; another folder beside it isn't.
+    #[test] // spec: ARCH-121
+    fn a_config_dir_under_the_profile_is_hidden_in_mixed_forms() {
+        const PARTS: [[&str; 2]; 3] = [
+            ["Long Profile Name", "LONGPR~1"],
+            ["Middle Long Folder", "MIDDLE~1"],
+            ["Deep Config Folder", "DEEPCO~1"],
+        ];
+        // The first `depth` parts, part `i` in its short form when bit `i` of `short` is set.
+        let path = |depth: usize, short: usize| {
+            (0..depth).fold(r"C:\Users\Fake".to_string(), |dir, i| {
+                format!(r"{dir}\{}", PARTS[i][short >> i & 1])
+            })
+        };
+        let depth = |dir: &str| dir.split('\\').count() - 3;
+        for given in 0..8 {
+            let r = Redactor {
+                profile_dir: Some(path(1, given)),
+                names: vec![path(3, given), path(3, 7 - given)],
+                ..Redactor::default()
+            };
+            let compiled = r.compile_with(
+                |dir| Some(path(depth(dir), 0)),
+                |dir| Some(path(depth(dir), 7)),
+            );
+            for text in 0..8 {
+                assert_eq!(
+                    compiled.text(&format!(r"in {}\x", path(3, text))).0,
+                    r"in <redacted>\x",
+                    "{:?} given, {} in the text",
+                    r.names,
+                    path(3, text)
+                );
+                let beside = format!(r"in {}\Other", path(2, text));
+                assert_eq!(
+                    compiled.text(&beside).0,
+                    format!(r"in %USERPROFILE%\{}\Other", PARTS[1][text >> 1 & 1]),
+                );
+            }
+        }
     }
 
     #[test] // spec: ARCH-121
@@ -2408,6 +2698,8 @@ mod tests {
         let (out, n) = r.text(&format!("launch lil-dev:open/{payload} now"));
         assert_eq!((out.as_str(), n), ("launch lil-dev:open/<redacted> now", 1));
         assert_eq!(r.text("see http://x/open/abc").1, 0, "only a lil scheme");
+        let finding = "launch lil-dev:diagnostics/F-0a1b2c now";
+        assert_eq!(r.text(finding), (finding.into(), 0), "no secret in it");
         let tokens = [
             format!("ghp_{}", "A1".repeat(18)),
             format!("gho_{}", "b2".repeat(18)),
@@ -2472,6 +2764,7 @@ mod tests {
             "risk-assessment-for-the-new-castle-level-two",
             "comfy.inventory · whisk-and-bowl-kind-of-thing-for-the-kitchen-scene · 3 s",
             "task-sdxl-v2-portraits-x4-upscale-batch-0003",
+            "FAQ.installation-guide.for.windows11.and.later.html",
             &format!("graph_of_leaf_nodes_hf_{letters}"),
             &format!("level_ghp_{letters}{letters}"),
         ] {
@@ -2500,6 +2793,11 @@ mod tests {
             "eyJaaaaaaaaa.bbbbbbbb.c\u{7}",
             "sk-\n",
             "AKIA\n",
+            "AIza",
+            "AIza-a\n",
+            "AQ.",
+            "AQ.a\n",
+            "xAQ.a-",
             "xsk-a\u{7}",
             "ghp_ab\nCDEFGHIJKLMNOPQRSTUVWXYZ",
         ] {
@@ -2693,7 +2991,7 @@ mod tests {
             .collect()
     }
 
-    /// The ten formats of the PR #53 re-audit, each with a fake body of its usual length:
+    /// The ten formats of the PR #53 re-audit and Google's two, each with a fake body of its usual length:
     /// `(name, the prefix rule 6 reads, body, the format's shortest body)`; for a JWT, where its
     /// shortest form ends (8 characters into its third part).
     fn cut_keys() -> Vec<(&'static str, &'static str, String, usize)> {
@@ -2721,6 +3019,13 @@ mod tests {
             ),
             ("AKIA", "AKIA", fake_of(UPPER, 16, 19), 16),
             ("AGE", "AGE-SECRET-KEY-1", fake_of(UPPER, 58, 20), 50),
+            ("AIza", "AIza", fake(35, 22), 35),
+            (
+                "AQ",
+                "AQ.",
+                format!("{}.{}", fake(24, 23), fake(26, 24)),
+                30,
+            ),
             (
                 "JWT",
                 "eyJ",
@@ -2742,7 +3047,7 @@ mod tests {
 
     /// The PR #53 re-audit: a key one splitter cuts before its format's shortest body loses
     /// both parts, the part after the splitter however short (all of an AKIA id's cuts), in a
-    /// log line as it came and as JSON writes it, for each of the ten formats.
+    /// log line as it came and as JSON writes it, for each format.
     #[test] // spec: ARCH-121
     fn a_key_cut_before_its_shortest_body_goes_whole() {
         let r = Redactor::default();
@@ -3519,6 +3824,175 @@ mod tests {
         let (out, _) = r.text("api_key = \"\"\"PRB-13\nkept = 2");
         assert_eq!(out, "api_key = \"\"\"<redacted>\"\"\"\nkept = 2");
     }
+
+    /// The marked pass (PDF-R17) makes the plain pass's text, for every rule, for `suite.toml`
+    /// as TOML and line by line, and over the scrub vectors and the split keys; each of its
+    /// replacements has a kind and marks a placeholder, and the counts per kind add up to the
+    /// plain pass's count. (Every other test of this module checks the same through
+    /// [`Compiled::text`] and [`Compiled::toml`].)
+    #[test] // spec: QA-121
+    fn marked_pass_matches_the_plain_pass() {
+        let r = Redactor {
+            labels: vec!["Sample Label".into()],
+            profile_dir: Some(r"C:\Users\Fake\Sample Name".into()),
+            machine: Some("SAMPLE-PC".into()),
+            machine_names: vec!["sample-pc.example.test".into()],
+            names: vec![r"D:\claude\sample-dir".into()],
+        }
+        .compile_with(
+            |_| None,
+            |dir| {
+                dir.ends_with("Sample Name")
+                    .then(|| r"C:\Users\Fake\SAMPLE~1".into())
+            },
+        );
+        let ghp = format!("ghp_{}", "A1".repeat(18));
+        let mut corpus: Vec<String> = vec![
+            "Sample Label wrote to C:\\Users\\Fake\\Sample Name\\x.txt as Sample Name".into(),
+            r"C:\Users\Fake\SAMPLE~1\AppData and S-1-5-21-1-2-3-1001 on SAMPLE-PC".into(),
+            "lil://open/c2VjcmV0 and lil:deny/cf_0123456789abcdef/0123456789abcdef0123456789abcdef"
+                .into(),
+            format!("token {ghp} for LILITH/sample-target and someone@example.test"),
+            "api_key=\"value\" --password hunter2 Authorization: Bearer abc def".into(),
+            "%5CUsers%5CFake%5CSample%20Name and \\u0040 \\u005cUsers\\u005cFake\\u005cSample Name"
+                .into(),
+            format!(
+                "\u{1b}[31m{}\u{1b}[0m{} at sample-pc.example.test",
+                &ghp[..20],
+                &ghp[20..]
+            ),
+            r#"{"m":"C:\\Users\\Fake\\Sample Name\\D:\\claude\\sample-dir\\a.json","key":"x"}"#
+                .into(),
+            "nothing to redact here".into(),
+        ];
+        corpus.extend(split_cases().into_iter().map(|(_, text)| text));
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../lil-notes/tests/data/scrub-vectors.json"
+        ))
+        .unwrap();
+        for case in vectors["cases"].as_array().unwrap() {
+            corpus.push(case[0].as_str().unwrap().to_string());
+        }
+        let mut kinds = std::collections::BTreeSet::new();
+        for s in &corpus {
+            let (plain, n) = r.text(s);
+            let (marked, marks) = r.marked(s, Vec::new());
+            assert_eq!(marked, plain, "{s:?}");
+            let mut counts = std::collections::BTreeMap::<&str, u32>::new();
+            for m in &marks {
+                *counts.entry(m.kind).or_default() += 1;
+                kinds.insert(m.kind);
+            }
+            assert_eq!(counts.values().sum::<u32>(), n, "{s:?}: {counts:?}");
+        }
+        for k in [
+            kind::NAME,
+            kind::PROFILE,
+            kind::SID,
+            kind::LINK,
+            kind::TOKEN,
+            kind::SECRET,
+            kind::CREDENTIAL,
+            kind::EMAIL,
+            kind::USER,
+            kind::MACHINE,
+            kind::KEY,
+        ] {
+            assert!(kinds.contains(k), "no {k} in the corpus: {kinds:?}");
+        }
+        // suite.toml, as TOML and broken: the TOML pass's values are marked as the rules' are.
+        let docs = [
+            "[[claude_code.profiles]]\nid = \"p1\"\nlabel = \"Sample Label\"\nconfig_dir = 'D:\\claude\\sample-dir'\n[auth]\ntoken = \"t\"\n[x]\napi_key = \"<redacted>\"\nother = { password = \"p\", n = 1 }\n# Sample Name wrote this\n",
+            "x = = broken\n[claude_code.profiles]\nlabel = \"Sample Label\"\napi_key = \"\"\"\nline\n\"\"\"\nkept = 1\n",
+        ];
+        for doc in docs {
+            let (plain, n) = r.toml(doc);
+            let (marked, marks) = r.toml_marked(doc).unwrap();
+            assert_eq!(marked, plain, "{doc:?}");
+            assert_eq!(marks.len(), n as usize, "{doc:?}: {marks:?}");
+            assert!(marks.iter().any(|m| m.kind == kind::NAME), "{marks:?}");
+            assert!(marks.iter().any(|m| m.kind == kind::KEY), "{marks:?}");
+            for m in &marks {
+                assert!(
+                    plain[m.start..m.start + m.len].contains(REDACTED)
+                        || PLACEHOLDERS
+                            .iter()
+                            .any(|p| plain[m.start..m.start + m.len].contains(p)),
+                    "{m:?} in {plain}"
+                );
+            }
+        }
+    }
+
+    /// Each replacement of the marked pass spans its placeholder exactly, in bytes of the text
+    /// it returns, with its kind, after text of more than one byte a character.
+    #[test] // spec: QA-121
+    fn removed_spans_are_marked_in_place() {
+        let r = Redactor {
+            labels: Vec::new(),
+            profile_dir: Some(r"C:\Users\Fake\Sample Name".into()),
+            machine: Some("SAMPLE-PC".into()),
+            machine_names: Vec::new(),
+            names: Vec::new(),
+        }
+        .compile_with(|_| None, |_| None);
+        let s = "é C:\\Users\\Fake\\Sample Name\\a.txt — someone@example.test on SAMPLE-PC";
+        let (text, marks) = r.marked(s, Vec::new());
+        assert_eq!(text, "é %USERPROFILE%\\a.txt — <redacted> on <machine>");
+        let shown: Vec<(&str, &str)> = marks
+            .iter()
+            .map(|m| (m.kind, &text[m.start..m.start + m.len]))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (kind::PROFILE, "%USERPROFILE%"),
+                (kind::EMAIL, "<redacted>"),
+                (kind::MACHINE, "<machine>"),
+            ]
+        );
+        // Marks made before the pass move with its edits.
+        let before = vec![Removed {
+            kind: kind::PATH,
+            start: s.len() - 9,
+            len: 9,
+        }];
+        let (_, marks) = r.marked(s, before);
+        assert_eq!(marks.len(), 4, "{marks:?}");
+        assert!(
+            marks
+                .iter()
+                .any(|m| m.kind == kind::PATH && &text[m.start..m.start + m.len] == "<machine>"),
+            "{marks:?}"
+        );
+    }
+
+    /// Marks move with the edits after them, and one an edit takes in spans its replacement.
+    #[test] // spec: QA-121
+    fn marks_move_with_the_edits() {
+        let mut marks = [
+            Removed {
+                kind: kind::KEY,
+                start: 2,
+                len: 3,
+            },
+            Removed {
+                kind: kind::PATH,
+                start: 10,
+                len: 2,
+            },
+            Removed {
+                kind: kind::USER,
+                start: 20,
+                len: 0,
+            },
+        ];
+        // 0..1 becomes 4 bytes; 9..14 (the second mark inside) becomes 1 byte.
+        move_marks(&mut marks, &[(0, 1, 4), (9, 14, 1)]);
+        assert_eq!((marks[0].start, marks[0].len), (5, 3));
+        assert_eq!((marks[1].start, marks[1].len), (12, 1));
+        assert_eq!((marks[2].start, marks[2].len), (19, 0));
+    }
 }
 
 /// The vectors `lil-notes`' scrub checks too (a note's capture, Task 8 of plan 4e): both must make
@@ -3548,7 +4022,7 @@ mod shared_vectors {
             machine_names: names[1..].to_vec(),
             names: list("names"),
         };
-        let compiled = redactor.compile_with(|_| None);
+        let compiled = redactor.compile_with(|_| None, |_| None);
         let cases = v["cases"].as_array().unwrap();
         assert!(cases.len() >= 20, "{}", cases.len());
         for case in cases {

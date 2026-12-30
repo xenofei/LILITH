@@ -46,6 +46,8 @@ struct State {
     records: Vec<ToastRecord>,
     power_held: bool,
     power_available: bool,
+    /// Setting the request fails though it is available (`test.desktop {power_refused}`).
+    power_refused: bool,
     polls: u32,
     /// Posts fail (`test.desktop {post_fails}`).
     post_fails: bool,
@@ -81,6 +83,7 @@ impl FakeDesktop {
                 records: Vec::new(),
                 power_held: false,
                 power_available: true,
+                power_refused: false,
                 polls: 0,
                 post_fails: false,
                 not_shown: NotShownEnd::default(),
@@ -138,6 +141,12 @@ impl FakeDesktop {
     /// While it doesn't, setting the request fails and holds nothing.
     pub fn set_power_available(&self, available: bool) {
         self.lock().power_available = available;
+    }
+
+    /// Whether setting the power request fails while it stays available: a PC that says it
+    /// can keep awake and then refuses.
+    pub fn set_power_refused(&self, refused: bool) {
+        self.lock().power_refused = refused;
     }
 
     /// How many times the fullscreen state was read.
@@ -213,7 +222,7 @@ impl Desktop for FakeDesktop {
 
     fn set_power_request(&self, held: bool) -> std::io::Result<()> {
         let mut state = self.lock();
-        if !state.power_available {
+        if !state.power_available || state.power_refused {
             return Err(std::io::Error::other(
                 "the fake PC refuses the power request",
             ));

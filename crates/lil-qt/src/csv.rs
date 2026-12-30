@@ -25,7 +25,10 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use lil_protocol::codes::APP_UPKEEP_FAILED;
 use serde_json::Value;
+
+use crate::diagnostics::{self, At};
 
 /// What [`export`] writes before the text.
 const BOM: &str = "\u{FEFF}";
@@ -161,8 +164,18 @@ fn write_kept_unless(path: &Path, bytes: &[u8], stop: &dyn Fn() -> bool) -> io::
     let existed = path.try_exists().unwrap_or(false);
     match crate::layout_file::write_replacing_stoppable(path, bytes, backup_name, stop) {
         Ok(()) => {
+            // The file is yours, so its name isn't sent: the place is the app's process.
+            let at = At::process("export.remove_backup");
             if existed && let Err(e) = std::fs::remove_file(&backup) {
                 tracing::warn!(error = %e, "the old file's backup wasn't deleted");
+                diagnostics::report(
+                    &APP_UPKEEP_FAILED,
+                    &at,
+                    "The hidden backup of a file an export replaced wasn't deleted.",
+                    diagnostics::io_data(&e),
+                );
+            } else {
+                diagnostics::passed(&APP_UPKEEP_FAILED, &at);
             }
             Ok(())
         }

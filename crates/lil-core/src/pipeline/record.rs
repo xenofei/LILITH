@@ -50,6 +50,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use lil_protocol::codes;
 use lil_schema::{
     Actor, Bump, CandidateFile, LinkRef, Manifest, ManifestView, Reason, SCHEME, Status, StatusBy,
     StatusEvent, Version, carry_derived_trust, change_status,
@@ -58,7 +59,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::events::EventBus;
+use crate::events::{EventBus, Op};
 use crate::graph::is_stale;
 use crate::index::Index;
 use crate::projects::{
@@ -135,12 +136,22 @@ impl std::fmt::Debug for RecordPlan {
 /// second `set` replaces the first. A tool may also leave work for after a successful Record
 /// stage ([`RecordSlot::after`]): the tool path's Record stage (`tools::record_stage`'s
 /// `WorkspaceRecord`) starts it once [`apply_record`] returned `Ok`, in its own task, and drops
-/// it otherwise. A job's Record step (`jobs::runner`) never takes it.
+/// it otherwise. And work for a Record stage that fails ([`RecordSlot::on_failed`]), which the
+/// same stage runs with the error's code when [`apply_record`] fails, and drops otherwise. A
+/// job's Record step (`jobs::runner`) never takes either.
 #[derive(Default)]
-pub struct RecordSlot(Mutex<Option<RecordPlan>>, Mutex<Option<AfterRecord>>);
+pub struct RecordSlot(
+    Mutex<Option<RecordPlan>>,
+    Mutex<Option<AfterRecord>>,
+    Mutex<Option<OnRecordFailed>>,
+);
 
 /// Work a tool leaves for after its Record stage (the pick log's sign-off lines, CORE-176).
 pub type AfterRecord = futures_util::future::BoxFuture<'static, ()>;
+
+/// Work a tool leaves for a Record stage that fails, given the error's code (a restore's
+/// `restore_failed` event, CORE-177).
+pub type OnRecordFailed = Box<dyn FnOnce(&str) + Send>;
 
 impl std::fmt::Debug for RecordSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -176,6 +187,17 @@ impl RecordSlot {
     /// The work left for after the Record stage, if any.
     pub fn take_after(&self) -> Option<AfterRecord> {
         self.1.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Leaves `work` for a Record stage that fails (a second call replaces the first): only
+    /// the tool path's `WorkspaceRecord` (`tools::record_stage`) runs it, with the error's code.
+    pub fn on_failed(&self, work: OnRecordFailed) {
+        *self.2.lock().unwrap_or_else(PoisonError::into_inner) = Some(work);
+    }
+
+    /// The work left for a Record stage that fails, if any.
+    pub fn take_on_failed(&self) -> Option<OnRecordFailed> {
+        self.2.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 
@@ -336,7 +358,7 @@ async fn style_of(store: &Store, project: &str, warnings: &mut Vec<String>) -> O
     };
     tracing::warn!(project, why, "the run gets no style input");
     warnings.push(format!(
-        "the run has no style input: the style version of {project} can't be read ({why})"
+        "the run has no style input: the project's style version can't be read ({why})"
     ));
     None
 }
@@ -465,8 +487,21 @@ async fn release_handles(store: &Store, dirs: BTreeSet<PathBuf>) {
         let Some(id) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if let Err(e) = store.release_handle(StagingHandle { id, dir }).await {
+        let released = store.release_handle(StagingHandle { id, dir }).await;
+        if released.is_ok() {
+            store.diagnostics().passed(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("pipeline.release_staging"),
+            );
+        }
+        if let Err(e) = released {
             tracing::warn!(error = %e, "a staging handle of a recorded call stays");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, Op::of("pipeline.release_staging"),
+                &format!("A staging folder of a recorded call could not be given back; it stays as an orphan for the orphans check: {e}"),
+                json!({}),
+            );
         }
     }
 }

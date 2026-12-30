@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use lil_platform::fs::{FileIdentity, Probe, RetryClass, classify};
 use lil_platform::names::{
     BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
@@ -43,7 +44,7 @@ use lil_protocol::codes::{
     TRASH_RESTORE_CONFLICT, TRASH_UNKNOWN, VERSION_EXISTS, WORKSPACE_READ_ONLY,
     YAML_UNSUPPORTED_EDIT,
 };
-use lil_protocol::{Detail, ErrorBody};
+use lil_protocol::{Detail, ErrorBody, codes};
 use lil_schema::paths::check_component;
 use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, sha256_hex};
 use serde_json::{Value, json};
@@ -53,6 +54,7 @@ use super::failpoints::FailPoints;
 use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
 use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
+use crate::events::{Op, PlacedSink};
 use crate::write_gate;
 
 /// The first pause of a retry.
@@ -143,6 +145,13 @@ pub enum StoreError {
         path: WsPath,
         expected: String,
         found: String,
+    },
+    /// A seal failed with `error`, and its undo couldn't take everything back: `folder` (its
+    /// `seal-*` sealing folder) stays as an orphan, listed for review, with nothing lost. The
+    /// code and data are `error`'s, with `orphan` naming the folder.
+    LeftOrphan {
+        error: Box<StoreError>,
+        folder: WsPath,
     },
 }
 
@@ -280,6 +289,15 @@ impl StoreError {
                 Some(json!({ "path": path.as_str() })),
             ),
             StoreError::Invalid(_) => (&PARAMS_INVALID, None),
+            StoreError::LeftOrphan { error, folder } => {
+                let mut body = error.to_error(trace_id);
+                body.message = self.to_string();
+                let data = body.data.get_or_insert_with(|| json!({}));
+                if let Some(data) = data.as_object_mut() {
+                    data.insert("orphan".to_string(), Value::from(folder.as_str()));
+                }
+                return body;
+            }
         };
         let mut body = ErrorBody::new(spec, self.to_string(), trace_id);
         body.data = data;
@@ -294,6 +312,9 @@ impl StoreError {
 }
 
 impl std::fmt::Display for StoreError {
+    /// The words and the advice come first, and the path last on its line, after `: `: the
+    /// diagnostics store cuts a path to the end of its line, so the words stay (Appendix M "App
+    /// reports"). Each part that names a path is a line of its own.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::HashConflict {
@@ -302,38 +323,40 @@ impl std::fmt::Display for StoreError {
                 ..
             } => write!(
                 f,
-                "`{path}` is a cloud-only file, which the suite never reads or overwrites: make \
-                 it available offline first"
+                "a cloud-only file, which the suite never reads or overwrites, so make it \
+                 available offline first: `{path}`"
             ),
             StoreError::HashConflict {
                 path, backup, kept, ..
             } => {
                 write!(
                     f,
-                    "`{path}` changed outside LILITH, so it was not overwritten"
+                    "a file changed outside LILITH, so it was not overwritten: `{path}`"
                 )?;
                 if !kept.is_empty() {
                     let names: Vec<String> = kept.iter().map(|k| format!("`{k}`")).collect();
                     write!(
                         f,
-                        "; outside versions are kept beside it as {}",
+                        "\noutside versions are kept beside it: {}",
                         names.join(" and ")
                     )?;
                 }
                 if let Some(backup) = backup {
                     write!(
                         f,
-                        "; the outside version is kept in `{backup}` and is put back when the \
-                         workspace is next opened"
+                        "\nthe outside version is kept in a backup, which is put back when the \
+                         workspace is next opened: `{backup}`"
                     )?;
                 }
                 Ok(())
             }
             StoreError::Busy(path) => write!(
                 f,
-                "`{path}` is held open by another program; close it and try again"
+                "a file is held open by another program; close it and try again: `{path}`"
             ),
-            StoreError::PathInvalid { path, why } => write!(f, "`{path}` can't be written: {why}"),
+            StoreError::PathInvalid { path, why } => {
+                write!(f, "a path can't be written ({why}): `{path}`")
+            }
             // The name is free text a file brought in: it goes in the error's `detail`, marked
             // untrusted (ARCH-060), never in the message.
             StoreError::InstructionSurface { .. } => f.write_str(
@@ -341,9 +364,14 @@ impl std::fmt::Display for StoreError {
                  or settings, so only you can write it, from LILITH; its text is in `detail`, as \
                  untrusted data",
             ),
-            StoreError::DiskFull(path) => write!(f, "the disk is full; `{path}` was not changed"),
-            StoreError::Io { path, why } => write!(f, "`{path}`: {why}"),
-            StoreError::Locked(path) => write!(f, "`{path}` is locked in its manifest"),
+            StoreError::DiskFull(path) => {
+                write!(f, "the disk is full, so a file was not changed: `{path}`")
+            }
+            StoreError::Io { path, why } if path.is_empty() => f.write_str(why),
+            StoreError::Io { path, why } => write!(f, "{why}: `{path}`"),
+            StoreError::Locked(path) => {
+                write!(f, "a file is locked in its manifest: `{path}`")
+            }
             StoreError::GitBusy => f.write_str(
                 "git is still working on the workspace after 60 s; try again when it has finished",
             ),
@@ -352,13 +380,14 @@ impl std::fmt::Display for StoreError {
             }
             StoreError::NeedsRepair(path) => write!(
                 f,
-                "`{path}` needs repair: it can't be edited as a manifest, so it was left as it is"
+                "a manifest needs repair: it can't be edited as one, so it was left as it is: \
+                 `{path}`"
             ),
             StoreError::LocksUnreadable(path) => write!(
                 f,
-                "`{path}` doesn't parse, so the locks it may hold can't be read, and nothing \
+                "a manifest doesn't parse, so the locks it may hold can't be read, and nothing \
                  under its folder is moved to the trash. Fix it by hand or take it back from git \
-                 (project.status lists it), then try again."
+                 (project.status lists it), then try again: `{path}`"
             ),
             StoreError::YamlUnsupported(why) => write!(f, "this YAML edit isn't supported: {why}"),
             StoreError::VersionExists(v) => write!(f, "version {v} already exists"),
@@ -369,15 +398,20 @@ impl std::fmt::Display for StoreError {
             ),
             StoreError::Changed { path, .. } => write!(
                 f,
-                "`{path}` changed outside LILITH since the suite recorded it, so it was not \
-                 used; start a new run with the changed file, or put the recorded one back"
+                "a file changed outside LILITH since the suite recorded it, so it was not used; \
+                 start a new run with the changed file, or put the recorded one back: `{path}`"
             ),
             StoreError::RestoreConflict(path) => write!(
                 f,
-                "`{path}` is taken, so the trash entry was not restored; move or rename what is \
-                 there first, then restore it again"
+                "a trash entry's original place is taken, so it was not restored; move or rename \
+                 what is there first, then restore it again: `{path}`"
             ),
             StoreError::Invalid(why) => f.write_str(why),
+            StoreError::LeftOrphan { error, folder } => write!(
+                f,
+                "{error}\nthe failed seal couldn't take everything back, so its folder stays as \
+                 an orphan, listed for review, with nothing in it lost: `{folder}`"
+            ),
         }
     }
 }
@@ -495,6 +529,13 @@ pub struct RecoveryReport {
     /// made), for [`Store::orphans_with_conflicts`]: the open lists its orphans without walking
     /// the tree again.
     pub conflict_copies: Vec<WsPath>,
+    /// The orphans put back because every file of each matched an open run (CORE-038,
+    /// PDF-R19; [`Store::put_back_orphan`]): each is a fix run its caller records, which can be
+    /// undone.
+    pub put_back: Vec<super::PutBack>,
+    /// Folders the walk couldn't list, skipped (reported as `core.upkeep_failed`): what is in
+    /// them is recovered at a later open.
+    pub unlisted: Vec<WsPath>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -774,6 +815,14 @@ where
 /// so `n + 1` (the second backup) never collides with another write's `n`.
 static NEXT_N: AtomicU64 = AtomicU64::new(1);
 
+/// A write's removal of its own temp file, keyed on the temp file's path (QA-114): each write's
+/// temp is its own, so one that stays is removed, and its key settled, only by recovery
+/// (`recover.remove_temp`).
+const REMOVE_TEMP: &str = "write.remove_temp";
+/// A write's clearing of its target's pending row, keyed on the target's path (QA-114);
+/// recovery's resolution of the row (`recover.resolve_row`) settles it.
+const CLEAR_PENDING: &str = "write.clear_pending";
+
 /// The names beside one target for one write.
 #[derive(Debug, Clone)]
 struct Names {
@@ -891,16 +940,19 @@ struct Scanned {
     /// orphan list's conflict files ([`Store::orphans`]), so the open walks the tree once
     /// (plan-2b Minor 9).
     conflicts: Vec<PathBuf>,
+    /// The folders that couldn't be listed, each with why.
+    unlisted: Vec<(PathBuf, String)>,
 }
 
 /// Every temp and backup file under `root`, skipping `.git`, the root's `.trash` and legacy
 /// workspace data folder (R4: nothing in it is moved or deleted), and links; and in the same
 /// walk every conflict copy outside the root's workspace data folders (a link with such a name
 /// counts, as in the orphan scan). Folders are listed through `probe`. A folder that can't be
-/// listed is logged and skipped.
+/// listed is skipped and named in `unlisted`.
 fn scan_leftovers(root: &Path, probe: &dyn Probe) -> io::Result<Scanned> {
     let mut found = Vec::new();
     let mut conflicts = Vec::new();
+    let mut unlisted = Vec::new();
     // Each folder, and whether it is in the root's workspace data folder (no orphans there).
     let mut folders = vec![(root.to_path_buf(), false)];
     while let Some((dir, in_data_dir)) = folders.pop() {
@@ -908,7 +960,7 @@ fn scan_leftovers(root: &Path, probe: &dyn Probe) -> io::Result<Scanned> {
             Ok(entries) => entries,
             Err(e) if dir == root => return Err(e),
             Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "recovery can't list a folder");
+                unlisted.push((dir, e.to_string()));
                 continue;
             }
         };
@@ -949,6 +1001,7 @@ fn scan_leftovers(root: &Path, probe: &dyn Probe) -> io::Result<Scanned> {
     Ok(Scanned {
         leftovers: found,
         conflicts,
+        unlisted,
     })
 }
 
@@ -1111,6 +1164,14 @@ pub struct Store {
     pub(super) version_locks: Mutex<HashMap<String, Weak<PathLock>>>,
     /// Write step 2: writes wait while git works on the workspace (ARCH-083).
     git_gate: Arc<GitGate>,
+    /// Where the store reports a background failure: the core's reporting route, at the
+    /// workspace's place ([`Store::with_diagnostics`]); unrouted until then.
+    diagnostics: PlacedSink,
+    /// The put-backs recovery doesn't make again; `None`: it makes none
+    /// ([`Store::with_undone_put_backs`]).
+    undone_put_backs: Option<Vec<super::PutBack>>,
+    /// Since when those are known, ms since the Unix epoch ([`Store::with_undone_known_since`]).
+    pub(super) undone_known_since: Option<i64>,
 }
 
 impl std::fmt::Debug for Store {
@@ -1147,8 +1208,39 @@ impl Store {
             live_handles: Mutex::new(HashSet::new()),
             version_locks: Mutex::new(HashMap::new()),
             git_gate: Arc::new(GitGate::new(&root)),
+            diagnostics: PlacedSink::default(),
+            undone_put_backs: Some(Vec::new()),
+            undone_known_since: None,
             root,
         }
+    }
+
+    /// This store reporting its background failures to `diagnostics` (the core's route, at
+    /// `workspace:<workspace id>`). A `.git` file the git gate couldn't follow is reported
+    /// here, the first time a route is known.
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: PlacedSink) -> Store {
+        self.diagnostics = diagnostics;
+        if let Some(problem) = self.git_gate.problem() {
+            tracing::warn!(workspace = %self.root.display(), problem, "git is watched at .git");
+            let diagnostics = self.diagnostics.file(".git");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                Op::of("store.watch_git"),
+                &format!("Git is watched at .git, not where the .git file points: {problem}"),
+                json!({"file": ".git"}),
+            );
+        } else {
+            self.diagnostics
+                .file(".git")
+                .passed(&codes::STORE_FILE_UNUSABLE, Op::of("store.watch_git"));
+        }
+        self
+    }
+
+    /// Where the store reports a background failure ([`Store::with_diagnostics`]).
+    pub fn diagnostics(&self) -> &PlacedSink {
+        &self.diagnostics
     }
 
     /// This store with `access`: a [`Access::ReadOnly`] store refuses every write
@@ -1157,6 +1249,27 @@ impl Store {
     pub fn with_access(mut self, access: Access) -> Store {
         self.access = access;
         self
+    }
+
+    /// This store with the put-backs you undid: recovery doesn't put the same orphan, holding
+    /// the same files, back again. `None` when a put-back can't be recorded or the records
+    /// can't be read: recovery puts nothing back.
+    #[must_use]
+    pub fn with_undone_put_backs(mut self, undone: Option<Vec<super::PutBack>>) -> Store {
+        self.undone_put_backs = undone;
+        self
+    }
+
+    /// This store when the put-backs undone before `since` (ms since the Unix epoch) aren't known,
+    /// their record lost: recovery puts back only an orphan made after it.
+    #[must_use]
+    pub fn with_undone_known_since(mut self, since: Option<i64>) -> Store {
+        self.undone_known_since = since;
+        self
+    }
+
+    pub(super) fn undone_put_backs(&self) -> Option<&[super::PutBack]> {
+        self.undone_put_backs.as_deref()
     }
 
     /// This store with `machine` as the `<machine>` of its append logs (`Env::machine_id`).
@@ -1262,7 +1375,7 @@ impl Store {
                 }
             }
         };
-        held.lock_owned().await
+        lil_platform::timing::waited("path lock", held.lock_owned()).await
     }
 
     /// One blocking file call, after the fail point `point` (whose error stands for the
@@ -1314,6 +1427,22 @@ impl Store {
         T: Send + 'static,
         F: Fn() -> io::Result<T> + Send + Sync + 'static,
     {
+        self.fs_retry_move_until(point, from, &|| false, f).await
+    }
+
+    /// [`Store::fs_retry_move`], giving up before its next pause once `stop` returns true (the
+    /// last error is returned then): a maintenance pass ends soon after its workspace closes.
+    pub(super) async fn fs_retry_move_until<T, F>(
+        &self,
+        point: Option<&'static str>,
+        from: &Path,
+        stop: &(dyn Fn() -> bool + Send + Sync),
+        f: F,
+    ) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: Fn() -> io::Result<T> + Send + Sync + 'static,
+    {
         let folder = {
             let from = from.to_path_buf();
             blocking(move || {
@@ -1331,6 +1460,7 @@ impl Store {
                 Err(e)
                     if lil_platform::fs::classify_move(&e, folder)
                         == RetryClass::SharingViolation
+                        && !stop()
                         && backoff.wait().await => {}
                 done => return done,
             }
@@ -1404,11 +1534,34 @@ impl Store {
     /// Ends a failed write before the target changed: the temp file is removed and the pending
     /// row cleared.
     async fn abandon(&self, rel: &WsPath, names: &Names) {
-        if let Err(e) = self.remove(&names.temp).await {
-            tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
+        let done = self.remove(&names.temp).await;
+        let temp = self.rel_of(&names.temp);
+        let op = Op::new(REMOVE_TEMP, temp.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
         }
-        if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
+        if let Err(e) = done {
+            tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, op,
+                &format!("A temporary file of a failed write could not be removed; recovery removes it later: {e}"),
+                json!({"path": rel.as_str()}),
+            );
+        }
+        let done = self.state.finish_pending(rel.as_str(), None).await;
+        let op = Op::new(CLEAR_PENDING, rel.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+        }
+        if let Err(e) = done {
             tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, op,
+                &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
+                json!({"path": rel.as_str()}),
+            );
         }
     }
 
@@ -1417,10 +1570,22 @@ impl Store {
     /// path, or `recover()`). Returns the call's error, which names the backup when one holds
     /// the earlier content.
     async fn stop(&self, rel: &WsPath, names: &Names, error: StoreError) -> StoreError {
-        if let Err(e) = self.remove(&names.temp).await {
-            tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
+        let done = self.remove(&names.temp).await;
+        let temp = self.rel_of(&names.temp);
+        let op = Op::new(REMOVE_TEMP, temp.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
         }
-        tracing::warn!(path = %rel, "a write stopped mid-swap; recovery resolves it");
+        if let Err(e) = done {
+            tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, op,
+                &format!("A temporary file of a failed write could not be removed; recovery removes it later: {e}"),
+                json!({"path": rel.as_str()}),
+            );
+        }
+        tracing::info!(path = %rel, "a write stopped mid-swap; recovery resolves it");
         if !self.path_exists(&names.b1).await {
             return error;
         }
@@ -1431,7 +1596,7 @@ impl Store {
         StoreError::Io {
             path: rel.as_str().to_string(),
             why: format!(
-                "{why}; the earlier content is kept in `{}` until recovery puts it back",
+                "{why}\nthe earlier content is kept until recovery puts it back: `{}`",
                 self.rel_of(&names.b1)
             ),
         }
@@ -1865,7 +2030,7 @@ impl Store {
                     match Manifest::parse(text) {
                         Ok((manifest, _warnings)) => manifest,
                         Err(e) => {
-                            tracing::warn!(path = %rel, error = %e, "manifest doesn't parse");
+                            tracing::warn!(answered = true, path = %rel, error = %e, "manifest doesn't parse");
                             return Err(StoreError::NeedsRepair(rel.clone()));
                         }
                     }
@@ -2116,13 +2281,23 @@ impl Store {
         let Some(bytes) = self.read(&manifest).await? else {
             return Ok(());
         };
+        let read_locks = Op::new("write.read_locks", manifest.as_str());
         let Some((m, _)) = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|t| Manifest::parse(t).ok())
         else {
             tracing::warn!(manifest = %manifest, "a manifest that doesn't parse; its locks aren't known");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::MANIFEST_NEEDS_REPAIR,
+                read_locks,
+                "A manifest doesn't parse, so the files it locks aren't known.",
+                json!({"manifest": manifest.as_str()}),
+            );
             return Ok(());
         };
+        self.diagnostics
+            .passed(&codes::MANIFEST_NEEDS_REPAIR, read_locks);
         let locks = m.view().locks;
         let locked = locks.iter().any(|entry| {
             let entry = super::paths::path_key(&super::paths::lock_entry_path(entry));
@@ -2146,7 +2321,7 @@ impl Store {
     /// (`probe.long_form`), so an entry recorded as an 8.3 alias comes back by its long name.
     /// Each component is read as Win32 opens it first (`PROMPT~1.` is `PROMPT~1`). An empty
     /// entry and the manifest itself are left out, and an entry that isn't a valid path is
-    /// skipped with a warning.
+    /// skipped and logged.
     ///
     /// # Errors
     /// `store.io` (naming the manifest) or `store.path_invalid` when a long form can't be read.
@@ -2166,7 +2341,7 @@ impl Store {
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    tracing::warn!(manifest = %manifest, entry = %entry, "a locks entry that isn't a workspace path is skipped");
+                    tracing::info!(manifest = %manifest, entry = %entry, "a locks entry that isn't a workspace path is skipped");
                 }
             }
         }
@@ -2214,14 +2389,19 @@ impl Store {
 
     /// Steps 1–8 without telling the sink; returns what the write was to the index. It runs
     /// under a permit of the core's write gate (ARCH-084), so a backup's pause holds it back.
-    pub(crate) async fn write_quiet(
-        &self,
-        rel: &WsPath,
+    /// Boxed: its body is large, and [`Store::write`] and the edit loop, which await it, are
+    /// awaited from many places. A plain `fn` compiles it once instead of again in each codegen
+    /// unit that reaches it.
+    pub(crate) fn write_quiet<'a>(
+        &'a self,
+        rel: &'a WsPath,
         bytes: Vec<u8>,
         expect: Expect,
         who: Writer,
-    ) -> Result<(Written, ChangeKind), StoreError> {
-        write_gate::writing(self.write_quiet_held(rel, bytes, expect, who)).await
+    ) -> BoxFuture<'a, Result<(Written, ChangeKind), StoreError>> {
+        Box::pin(write_gate::writing(
+            self.write_quiet_held(rel, bytes, expect, who),
+        ))
     }
 
     /// [`Store::write_quiet`], under the write gate's permit.
@@ -2531,9 +2711,20 @@ impl Store {
                 return Err(
                     match self.move_aside(&names.b1, &names.dir, &names.name).await {
                         Ok(kept) => {
-                            tracing::warn!(path = %rel, kept = %kept, "an outside file took the target name; the old content was set aside");
-                            if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
+                            tracing::info!(path = %rel, kept = %kept, "an outside file took the target name; the old content was set aside");
+                            let done = self.state.finish_pending(rel.as_str(), None).await;
+                            let op = Op::new(CLEAR_PENDING, rel.as_str());
+                            if done.is_ok() {
+                                self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+                            }
+                            if let Err(e) = done {
                                 tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
+                                let diagnostics = &self.diagnostics;
+                                diagnostics.report(
+                                    &codes::CORE_UPKEEP_FAILED, op,
+                                    &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
+                                    json!({"path": rel.as_str()}),
+                                );
                             }
                             StoreError::HashConflict {
                                 path: rel.clone(),
@@ -2576,13 +2767,13 @@ impl Store {
             Ok(true) => Ok(true),
             Ok(false) => Err(self.put_back(rel, abs, names, fallback).await),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                tracing::warn!(path = %rel, "the backup of a replace vanished before it was checked");
+                tracing::info!(path = %rel, "the backup of a replace vanished before it was checked");
                 Ok(true)
             }
             Err(e) => {
                 // Unchecked: the backup may hold an outside edit. It stays, with the row, and
                 // the error names it.
-                tracing::warn!(path = %rel, error = %e, "the backup could not be checked; recovery checks it");
+                tracing::warn!(answered = true, path = %rel, error = %e, "the backup could not be checked; recovery checks it");
                 Err(StoreError::held_backup(rel, self.rel_of(&names.b1)))
             }
         }
@@ -2599,7 +2790,7 @@ impl Store {
         fallback: bool,
     ) -> StoreError {
         let held = || StoreError::held_backup(rel, self.rel_of(&names.b1));
-        tracing::warn!(path = %rel, "an outside edit landed during a write; putting it back");
+        tracing::info!(path = %rel, "an outside edit landed during a write; putting it back");
         if !fallback {
             let mut backoff = Backoff::new();
             loop {
@@ -2723,7 +2914,7 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Ok(false) => match self.move_aside(&names.b2, &names.dir, &names.name).await {
                 Ok(kept) => {
-                    tracing::warn!(path = %rel, kept = %kept, "a newer outside save met the put-back; kept beside the target");
+                    tracing::info!(path = %rel, kept = %kept, "a newer outside save met the put-back; kept beside the target");
                     vec![kept]
                 }
                 Err(e) => {
@@ -2736,8 +2927,19 @@ impl Store {
                 return StoreError::held_backup(rel, self.rel_of(&names.b2));
             }
         };
-        if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
+        let done = self.state.finish_pending(rel.as_str(), None).await;
+        let op = Op::new(CLEAR_PENDING, rel.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+        }
+        if let Err(e) = done {
             tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, op,
+                &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
+                json!({"path": rel.as_str()}),
+            );
         }
         StoreError::HashConflict {
             path: rel.clone(),
@@ -2760,6 +2962,12 @@ impl Store {
     ///
     /// Then the staging handles are swept ([`Store::sweep_staging`]): under `core.lock` every
     /// handle is a dead core's, so empty ones are removed and the rest are kept as orphans.
+    /// Last, every orphan whose every file matches one open run is put back
+    /// ([`Store::put_back_orphan`]; PDF-R19), and the report lists it; the others stay listed.
+    ///
+    /// A step that fails (a folder the walk can't list, a temp file, row or backup that can't
+    /// be resolved, the orphans that can't be listed) is reported as `core.upkeep_failed` and
+    /// left for the next open.
     ///
     /// No content is deleted that isn't the core's own or a duplicate. A read-only store
     /// recovers nothing (`workspace.read_only`).
@@ -2776,19 +2984,61 @@ impl Store {
         let Scanned {
             leftovers,
             conflicts,
+            unlisted,
         } = blocking(move || scan_leftovers(&root, probe.as_ref()))
             .await
             .map_err(|e| StoreError::io(&root_rel, &e))?;
+        if unlisted.is_empty() {
+            self.diagnostics
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("recover.list"));
+        } else {
+            report.unlisted = unlisted.iter().map(|(dir, _)| self.rel_of(dir)).collect();
+            tracing::warn!(?unlisted, "recovery can't list some folders");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("recover.list"),
+                &format!(
+                    // Each folder on its own line, its path last (Appendix M "App reports").
+                    "Recovery couldn't list {} folder(s), so what they hold is recovered at a later open:\n{}",
+                    unlisted.len(),
+                    unlisted
+                        .iter()
+                        .map(|(dir, why)| format!("{why}: {}", self.rel_of(dir)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+                json!({"folders": report.unlisted.iter().map(WsPath::as_str).collect::<Vec<_>>()}),
+            );
+        }
 
         for temp in leftovers.iter().filter(|l| l.kind == LeftoverKind::Temp) {
             let pid = temp.pid;
             if blocking(move || Ok(pid_alive(pid))).await.unwrap_or(true) {
                 continue;
             }
+            let rel = self.rel_of(&temp.path);
+            // Once removed, a temp file is gone for good: its one removal settles it, and the
+            // failed write's removal of it too.
+            let op = Op::new("recover.remove_temp", rel.as_str());
             match self.remove(&temp.path).await {
-                Ok(()) => report.temps_removed.push(self.rel_of(&temp.path)),
+                Ok(()) => {
+                    self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
+                    self.diagnostics.settled(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(REMOVE_TEMP, rel.as_str()),
+                    );
+                    report.temps_removed.push(rel);
+                }
                 Err(e) => {
-                    tracing::warn!(path = %temp.path.display(), error = %e, "a stale temp file stays")
+                    tracing::warn!(path = %rel, error = %e, "a stale temp file stays");
+                    let diagnostics = &self.diagnostics;
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        op,
+                        &format!("A stale temporary file couldn't be removed; the next open tries again: {e}"),
+                        json!({"path": rel.as_str()}),
+                    );
                 }
             }
         }
@@ -2816,8 +3066,24 @@ impl Store {
             else {
                 continue;
             };
+            // Once resolved, the row is gone for good: its one resolution settles it.
+            let op = Op::new("recover.resolve_row", rel.as_str());
             if let Err(e) = self.resolve_row(&row, &mut report).await {
                 tracing::warn!(path = %rel, error = %e, "a pending replace stays for the next open");
+                let diagnostics = &self.diagnostics;
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    op,
+                    &format!("A write that was stopped couldn't be resolved; it stays for the next open: {e}"),
+                    json!({"path": rel.as_str()}),
+                );
+            } else {
+                // Resolved, the row is cleared: the write's clearing of it is settled too.
+                self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
+                self.diagnostics.settled(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new(CLEAR_PENDING, rel.as_str()),
+                );
             }
         }
 
@@ -2841,11 +3107,22 @@ impl Store {
                 continue;
             }
             let _held = self.lock_path(&rel).await;
+            // Once resolved, the backup is gone for good: its one resolution settles it.
+            let op = Op::new("recover.resolve_backup", rel.as_str());
             if let Err(e) = self
                 .resolve_loose_backup(&backup.path, &target, &dir, &backup.target, &mut report)
                 .await
             {
                 tracing::warn!(path = %rel, error = %e, "a backup stays for the next open");
+                let diagnostics = &self.diagnostics;
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    op,
+                    &format!("A backup left by a stopped write couldn't be resolved; it stays for the next open: {e}"),
+                    json!({"path": rel.as_str()}),
+                );
+            } else {
+                self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
             }
         }
 
@@ -2870,12 +3147,51 @@ impl Store {
         copies.extend(report.conflicts_kept.iter().cloned());
         copies.sort();
         copies.dedup();
+        // The orphans whose every file matches an open run go back where they belong (PDF-R19).
+        let put_back = match self.orphans_with_conflicts(copies.clone()).await {
+            Ok(walk) => self.put_back_listed(&walk.orphans).await,
+            Err(e) => Err(e.to_string()),
+        };
+        match put_back {
+            Ok(put_back) => {
+                self.diagnostics
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("recover.put_back"));
+                report.put_back = put_back;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the orphans can't be listed; none is put back at this open");
+                let diagnostics = &self.diagnostics;
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("recover.put_back"),
+                    &format!(
+                        "The orphans couldn't be listed, so none was put back at this open: {e}"
+                    ),
+                    json!(null),
+                );
+            }
+        }
+        let gone: Vec<String> = report
+            .put_back
+            .iter()
+            .map(|p| super::paths::path_key(&p.orphan))
+            .collect();
+        copies.retain(|c| !gone.contains(&c.key()));
         report.conflict_copies = copies;
         Ok(report)
     }
 
-    /// The five rules for one pending row; the row is cleared at the end.
-    async fn resolve_row(
+    /// The five rules for one pending row; the row is cleared at the end. Boxed for the same
+    /// reason as [`Store::write_quiet`].
+    fn resolve_row<'a>(
+        &'a self,
+        row: &'a Pending,
+        report: &'a mut RecoveryReport,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.resolve_row_unboxed(row, report))
+    }
+
+    async fn resolve_row_unboxed(
         &self,
         row: &Pending,
         report: &mut RecoveryReport,
@@ -2893,7 +3209,7 @@ impl Store {
         // A row whose target the store wouldn't write (it never journals one): nothing is
         // restored onto it; its backups are set aside and the row cleared (audit H-2).
         if let Err(problem) = check_component(&name) {
-            tracing::warn!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
+            tracing::info!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
             for backup in backups {
                 let kept = self
                     .move_aside(&backup, &dir, &name)
@@ -2936,7 +3252,7 @@ impl Store {
                     continue;
                 }
                 // It changed since it was hashed: what it holds now is resolved below.
-                tracing::warn!(backup = %backup.display(), "a backup changed while recovery looked at it; it is kept");
+                tracing::info!(backup = %backup.display(), "a backup changed while recovery looked at it; it is kept");
                 if let Some(now) = self
                     .hash_of(&backup)
                     .await
@@ -2983,7 +3299,7 @@ impl Store {
                         continue;
                     }
                     // It changed since it was hashed: an outside edit, put back below.
-                    tracing::warn!(backup = %backup.display(), "a backup changed while recovery looked at it; it is an outside edit");
+                    tracing::info!(backup = %backup.display(), "a backup changed while recovery looked at it; it is an outside edit");
                 }
                 // An outside edit: the core's bytes are set aside, the edit goes back.
                 if self.path_exists(&abs).await {
@@ -3043,7 +3359,7 @@ impl Store {
                 .map(|e| e.to_string()),
         };
         if let Some(why) = refused {
-            tracing::warn!(backup = %backup.display(), path = %rel, why = %why, "a backup whose target the store wouldn't write is set aside, not restored");
+            tracing::info!(backup = %backup.display(), path = %rel, why = %why, "a backup whose target the store wouldn't write is set aside, not restored");
             let kept = self
                 .move_aside(backup, dir, name)
                 .await
@@ -3238,5 +3554,101 @@ mod tests {
         );
         assert!(pauses.iter().all(|p| *p <= RETRY_CAP));
         assert_eq!(last - start, RETRY_BUDGET);
+    }
+
+    /// Every store error keeps its words through the diagnostics store's path cut: one that
+    /// names a path gives it last on its line, after `: ` (Appendix M "App reports"). The match
+    /// lists every variant, so a new one must be placed here.
+    #[test] // spec: QA-117, QA-118
+    fn store_errors_keep_their_words_through_the_path_cut() {
+        const SAMPLE: &str = "projects/Sample Title/a.png";
+        let p = || WsPath::from_disk(SAMPLE.to_string());
+        let all = vec![
+            StoreError::HashConflict {
+                path: p(),
+                backup: None,
+                cloud_only: true,
+                kept: Vec::new(),
+            },
+            StoreError::HashConflict {
+                path: p(),
+                backup: Some(p()),
+                cloud_only: false,
+                kept: vec![p(), p()],
+            },
+            StoreError::Busy(p()),
+            StoreError::PathInvalid {
+                path: SAMPLE.to_string(),
+                why: "the path is 181 characters long; the budget is 180".to_string(),
+            },
+            StoreError::InstructionSurface {
+                path: SAMPLE.to_string(),
+                component: "CLAUDE.md".to_string(),
+            },
+            StoreError::DiskFull(p()),
+            StoreError::Io {
+                path: SAMPLE.to_string(),
+                why: "Access is denied. (os error 5)".to_string(),
+            },
+            StoreError::Locked(p()),
+            StoreError::GitBusy,
+            StoreError::ReadOnly,
+            StoreError::NeedsRepair(p()),
+            StoreError::LocksUnreadable(p()),
+            StoreError::YamlUnsupported("a flow mapping".to_string()),
+            StoreError::VersionExists("1.0.0".to_string()),
+            StoreError::InvalidTransition("draft can't become final".to_string()),
+            StoreError::TrashUnknown("te_00000000000000a1".to_string()),
+            StoreError::RestoreConflict(p()),
+            StoreError::Invalid("not valid for the file".to_string()),
+            StoreError::Changed {
+                path: p(),
+                expected: "aa".to_string(),
+                found: "bb".to_string(),
+            },
+            StoreError::LeftOrphan {
+                error: Box::new(StoreError::Busy(p())),
+                folder: p(),
+            },
+        ];
+        for e in all {
+            let names_path = match &e {
+                StoreError::HashConflict { .. }
+                | StoreError::Busy(_)
+                | StoreError::PathInvalid { .. }
+                | StoreError::DiskFull(_)
+                | StoreError::Io { .. }
+                | StoreError::Locked(_)
+                | StoreError::NeedsRepair(_)
+                | StoreError::LocksUnreadable(_)
+                | StoreError::RestoreConflict(_)
+                | StoreError::Changed { .. }
+                | StoreError::LeftOrphan { .. } => true,
+                // Its path is in `detail`, never in the message.
+                StoreError::InstructionSurface { .. }
+                | StoreError::GitBusy
+                | StoreError::ReadOnly
+                | StoreError::YamlUnsupported(_)
+                | StoreError::VersionExists(_)
+                | StoreError::InvalidTransition(_)
+                | StoreError::TrashUnknown(_)
+                | StoreError::Invalid(_) => false,
+            };
+            let text = e.to_string();
+            assert_eq!(text.contains(SAMPLE), names_path, "{text}");
+            // Each line keeps all it says before its path; the path, last, is all that goes.
+            let kept: Vec<String> = text
+                .lines()
+                .map(|line| match line.split_once(&format!(": `{SAMPLE}`")) {
+                    Some((words, _)) => format!("{words}: <path>"),
+                    None => line.to_string(),
+                })
+                .collect();
+            assert_eq!(
+                crate::diagnostics::paths_cut(&text),
+                kept.join("\n"),
+                "{e:?}"
+            );
+        }
     }
 }

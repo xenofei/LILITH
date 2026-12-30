@@ -242,7 +242,7 @@ async fn create(ctx: &CallCtx, args: CreateArgs) -> Result<(CreateResult, String
     if name.is_empty() || name.chars().any(char::is_control) {
         return Err(invalid(
             ctx,
-            format!("a project name is one non-empty line, not {:?}", args.name),
+            "a project name is one non-empty line".to_string(),
         ));
     }
     let kind = args.kind.as_deref().unwrap_or("custom");
@@ -258,7 +258,7 @@ async fn create(ctx: &CallCtx, args: CreateArgs) -> Result<(CreateResult, String
     let exists = || {
         let mut e = ErrorBody::new(
             &PROJECT_EXISTS,
-            format!("There is a project `{slug}` already; pick another slug."),
+            "There is a project with this slug already; pick another.",
             ctx.trace_id.clone(),
         );
         e.data = Some(json!({ "project": slug }));
@@ -344,7 +344,7 @@ async fn set_status(
         ProjectFile::Parsed(_) => {}
         ProjectFile::Unreadable(why) => {
             return Err(error(StoreError::YamlUnsupported(format!(
-                "{yaml_rel} doesn't parse ({why}); fix it first"
+                "The project file doesn't parse; fix it first: {yaml_rel}\n{why}"
             ))));
         }
     };
@@ -353,7 +353,11 @@ async fn set_status(
     // the status edit. A retry after a failed edit finds the status already set and the
     // assets already marked stay as they are.
     let plan = if args.status != StatusArg::Archived {
-        Some(plan_staleness(open, &slug).await.map_err(error)?)
+        Some(
+            plan_staleness(open, &slug)
+                .await
+                .map_err(|e| traced(ctx, e))?,
+        )
     } else {
         None
     };
@@ -383,7 +387,8 @@ async fn set_status(
                     json!({"kind": "status", "status": Status::Stale.as_str()}),
                 );
             }
-            None => tracing::warn!(r = %r, "a ref the staleness check gave names no asset"),
+            // Not a finding: the project's own event below still tells every app.
+            None => tracing::info!(r = %r, "a ref the staleness check gave names no asset"),
         }
     }
     ctx.events.publish(

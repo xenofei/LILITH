@@ -20,7 +20,8 @@ pub mod text;
 
 pub use comfy_meta::{ComfyMeta, MetaError, comfy_meta};
 pub use lil_url::{
-    LilUrl, UrlRefusal, confirm_url, deny_url, open_url, parse_lil_url, strip_argument, task_url,
+    LilUrl, UrlRefusal, confirm_url, deny_url, finding_url, findings_url, open_url, parse_lil_url,
+    strip_argument, task_url,
 };
 pub use model_header::{Family, HeaderError, gguf_family, safetensors_family};
 pub use png_text::{

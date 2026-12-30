@@ -362,6 +362,31 @@ mod tests {
         );
         assert!(!text.ends_with('\n'));
         assert_eq!(instructions_text(&[]), "");
+        // The owner's own words are copied as written: slash words and paths stay.
+        let words =
+            r"Swap and/or on 12/20, see models\loras\x.safetensors and C:\Users\Fake\Pictures";
+        let note = ShownNote {
+            id: "n_00000001".into(),
+            text: words.into(),
+            state: "open".into(),
+            by_kind: "owner".into(),
+            untrusted: false,
+            counted: true,
+            region: None,
+            from_version: None,
+            file: None,
+            version: Some("1.3.0".into()),
+            run_id: None,
+            utc: String::new(),
+        };
+        let on = Target::Version {
+            version: "1.3.0".parse().unwrap(),
+            file: Some("cut.png".into()),
+        };
+        assert_eq!(
+            instructions_text(&[(on, note)]),
+            format!("On version 1.3.0, file cut.png:\n1. whole picture: {words}")
+        );
     }
 
     #[test] // spec: APP-165

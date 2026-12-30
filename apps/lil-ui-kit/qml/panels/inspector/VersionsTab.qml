@@ -12,8 +12,32 @@
 //     one opens Review's comparison: `shell.openPanelOn("review", "compareVersions", {ref: <the
 //     asset's key>, versions: [<current>, <chosen>]}, true)`;
 //   - "Restore as new version": the restore dialog (RestoreDialog), which sends
-//     `asset.restore_version` through the actions area's one helper (`panel.actions.run`). After a
-//     success, the new version's row becomes current once a read lists it.
+//     `asset.restore_version` through the actions area's one helper (`panel.actions.run`), as a
+//     long call (PDF-R22). After a success, the new version's row becomes current once a read lists
+//     it. After CoreCall.SLOW_WAIT_MS with no answer the dialog says "This is taking longer than
+//     usual." with "Stop waiting" (PDF-R23), which closes it; the dialog closed in any way while
+//     the restore is out lets go of the wait (`panel.actions.stopWaiting()`), so the Inspector's
+//     and Notes' writes come back and the asset is read again. The restore's late answer is said
+//     on the actions line: "The restore you stopped waiting for finished: version <v> is restored
+//     as version <new>. The restore made it the approved version." (a restore adds a version,
+//     approves it and changes nothing else; the core holds the asset's version lock for the whole
+//     restore, the writes that take the lock wait for it, and `app/asset.trust` and
+//     `app/asset.ai_edit`, which don't, are hash-checked and re-applied, so no write overwrites
+//     another), or "Version <v> wasn't restored: <words>". A lost connection says neither,
+//     whether the dialog is still open (it closes) or not: "Version <v>: the connection was lost
+//     before the answer came, so it may or may not be restored. The asset's versions will show
+//     it." on the actions line. Once the core is ready again the asset is read (InspectorActions'
+//     read-back): a version that wasn't there at the send, signed off by a run restored from <v>,
+//     is "Version <v> is restored as version <new>." (with "It is the approved version." while it
+//     is); none, when the core restarted since (the restore ended with it; a sealed leftover is
+//     adopted only by restoring it again, CORE-177), is "Version <v> wasn't restored."; none from
+//     the same core, which may still be at it, is "Version <v> isn't restored yet, and the core
+//     may still be working on it. The asset's versions will show it." That isn't the last word:
+//     the asset is read again on its topic's `restored` event for <v>, on its snapshot and at
+//     each ready, until a read finds the version or a core that restarted doesn't (the words
+//     above); the topic's `restore_failed` event for <v> settles it at once as "Version <v>
+//     wasn't restored: <words>", the words plain ones for its code (`restoreFailedWords`). A
+//     restore that never reached the core gets no event, so it settles only at a restart.
 // A cloud-only version offers neither, and says why.
 //
 // Hand edits: `summary.human_edits`, newest first, at most 50: the file, who (a hand edit, an AI
@@ -68,6 +92,8 @@ Flickable {
     property bool _kept: false
     // The version a restore made, made current once a read lists it.
     property string _selectAfter
+    // A restore is out that the dialog waits for.
+    property bool _restoreOut: false
     // What the open menu was opened on.
     property string _menuFrom
     property var _menuTargets: []
@@ -348,6 +374,22 @@ Flickable {
         return list.visible && list.count > 0 ? give(list) : false
     }
 
+    // Plain words for the code of a `restore_failed` event (it carries the code only).
+    function restoreFailedWords(code) {
+        switch (code) {
+        case "version.exists":
+            return "a version with the number it would take was made meanwhile."
+        case "store.hash_conflict":
+            return "its files were changed outside LILITH."
+        case "manifest.needs_repair":
+            return "the asset needs repair."
+        case "asset.unknown":
+            return "that version isn't there any more."
+        default:
+            return "the core couldn't finish it."
+        }
+    }
+
     // Sends the restore; its answer goes to the dialog it came from while that is still open. Not
     // sent: the dialog says why.
     function restore(version, bump) {
@@ -355,10 +397,20 @@ Flickable {
         const into = () => restoreDialog.visible && restoreDialog.serial === serial
         const shown = panel.shownText(version, 40)
         const n = panel.nameOf(panel.assetRef)
+        // A lost connection: the restore may or may not have gone through.
+        const lost = () => "Version " + shown + ": the connection was lost before the answer came, so it may or may "
+                           + "not be restored. The asset's versions will show it."
         // Said away from the dialog: the version asked named.
-        const late = words => "Version " + shown + " wasn't restored: " + words
+        const late = words => words === panel.actions.unreachableText ? lost()
+                              : "Version " + shown + " wasn't restored: " + words
+        // The versions there at the send: a read-back looks for one that is new.
+        const before = []
+        for (let i = 0; i < _count(); ++i)
+            before.push(rowAt(i).version)
         const sent = panel.actions.run("asset.restore_version", {version: version, bump: bump}, {
+            long: true,
             ok: r => {
+                _restoreOut = false
                 const s = r || {}
                 _selectAfter = String(s.version || "")
                 _selectRestored()
@@ -369,6 +421,14 @@ Flickable {
                        + (warnings.length > 0 ? " " + warnings.join(" ") : "")
             },
             failed: (e, words) => {
+                _restoreOut = false
+                // A lost connection: on the actions line, which its read-back replaces.
+                if (words === panel.actions.unreachableText) {
+                    if (into())
+                        restoreDialog.close()
+                    panel.actions.say(lost(), true)
+                    return true
+                }
                 if (into()) {
                     restoreDialog.error = words
                     return true
@@ -376,10 +436,57 @@ Flickable {
                 panel.actions.say(panel.shownText(n ? n.asset_id : "", 100) + ": " + late(words), true)
                 return true
             },
-            late: late
+            late: late,
+            // Its answer after the wait was let go of (the dialog closed).
+            stopped: {
+                ok: r => "The restore you stopped waiting for finished: version " + shown + " is restored as version "
+                         + panel.shownText(String((r || {}).version || ""), 40) + ". The restore made it the approved version.",
+                failed: late,
+                lost: lost,
+                readBack: (s, restarted) => {
+                    const a = s || {}
+                    const listed = (Array.isArray(a.versions) ? a.versions : []).map(v => String(v && v.version))
+                    const runs = Array.isArray(a.candidate_runs) ? a.candidate_runs : []
+                    const made = runs.map(r => r && r.signed_off && String(r.restored_from || "") === version
+                                               ? String(r.signed_off.version || "") : "")
+                                     .find(v => v !== "" && listed.indexOf(v) >= 0 && before.indexOf(v) < 0)
+                    if (made)
+                        return {words: "Version " + shown + " is restored as version " + panel.shownText(made, 40) + "."
+                                       + (a.approved_version === made ? " It is the approved version." : ""),
+                                warning: false}
+                    if (restarted)
+                        return {words: "Version " + shown + " wasn't restored.", warning: true}
+                    // The same core may still be at it: read again when it says (InspectorActions).
+                    return {words: "Version " + shown + " isn't restored yet, and the core may still be working on it. "
+                                   + "The asset's versions will show it.", warning: true, open: true}
+                },
+                // Read again on `restored` for this version; said at once on `restore_failed`.
+                settles: d => {
+                    if (!d)
+                        return false
+                    if (d.kind === "restored")
+                        return String(d.restored_from || "") === version
+                    if (d.kind === "restore_failed" && String(d.version || "") === version)
+                        return {words: "Version " + shown + " wasn't restored: "
+                                       + restoreFailedWords(d.error ? String(d.error.code || "") : ""),
+                                warning: true}
+                    return false
+                }
+            }
         })
         if (!sent)
             restoreDialog.error = panel.actions.blockText || "It wasn't sent."
+        else
+            _restoreOut = true
+    }
+
+    // The restore dialog closed while its restore is out: the Inspector stops waiting for it.
+    function _restoreDialogClosed() {
+        if (!_restoreOut)
+            return
+        _restoreOut = false
+        if (panel.actions)
+            panel.actions.stopWaiting()
     }
 
     Component.onCompleted: refresh()
@@ -743,11 +850,13 @@ Flickable {
         objectName: "restoreDialog"
         core: tab.panel.core
         busy: !!tab.panel.actions && tab.panel.actions.busy
+        slow: !!tab.panel.actions && tab.panel.actions.slow
         canWrite: tab.panel.canWrite
         writeBlock: tab.panel.writeBlock
         // Followed while it is open: a re-read updates the versions each bump gives.
         approved: tab.approved
         nextVersions: tab.panel.detail.nextVersions
         onRestoreRequested: (version, bump) => tab.restore(version, bump)
+        onClosed: tab._restoreDialogClosed()
     }
 }

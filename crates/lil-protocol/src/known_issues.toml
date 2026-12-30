@@ -1,0 +1,45 @@
+# Known issues (QA-119, PDF-R14; Appendix M "Known issues"): problems that can still happen on a
+# PC, each with its fix and its state. A finding that matches one shows that fix and state.
+#
+#   [[issue]]
+#   id = "KI-<n>"            # never reused
+#   title = "The problem in plain words."
+#   fix = "What to do."
+#   state = "confirmed"      # it can happen, with no workaround yet
+#         | "mitigated"      # a workaround exists (the fix)
+#         | "resolved"       # fixed in the suite version `resolved_in`
+#   resolved_in = "0.3.0"    # for a resolved one only, and required for it
+#
+#   [issue.matches]
+#   codes = ["<error code>", ...]          # at least one; the finding's code is one of them
+#   environment = [                        # optional: every condition holds on one
+#     { field = "torch.cuda", below = "13" },  # occurrence's environment record
+#   ]
+#
+# A condition names one field of the environment record by its dotted path (suite.version,
+# suite.commit, windows_build, driver, comfyui.version, torch.version, torch.cuda, git or
+# git_lfs) and one test: `equals` (the same text), `below` or `at_least` (a version, compared
+# part by part as numbers). A field the record doesn't have, or a version that can't be read,
+# never matches; an issue with conditions matches nothing without a record. A match never
+# holds a user path.
+#
+# Ids are never reused, and `last` is never lowered: removing an issue means retiring its id
+# (moving it to `retired`), never deleting it.
+#
+# `last` is the highest id ever given. Every id from KI-1 to KI-<last> is an entry or is listed
+# in `retired`, and none is above `last`. An entry taken out of the list moves its id to
+# `retired`, so no id is ever given to another problem; a new entry takes KI-<last + 1> and
+# raises `last` to match.
+
+last = 1
+retired = []
+
+[[issue]]
+id = "KI-1"
+title = "Image models stored in 8-bit integers run about 2.5 to 3 times slower when ComfyUI's PyTorch is built for a CUDA version below 13, because ComfyUI's optimised GPU code needs CUDA 13."
+fix = "Install ComfyUI's CUDA 13 build of PyTorch, then choose Run the check again."
+state = "mitigated"
+
+[issue.matches]
+codes = ["check.torch_build"]
+environment = [{ field = "torch.cuda", below = "13" }]

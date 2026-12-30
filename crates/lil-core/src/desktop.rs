@@ -50,7 +50,7 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent, panics};
 use crate::jobs::{Jobs, Lane, PauseReason};
 use crate::session::Session;
 use crate::store::FailPoints;
@@ -386,7 +386,7 @@ impl DesktopSettingsStore {
         events: Arc<EventBus>,
         failpoints: Arc<FailPoints>,
     ) -> Arc<DesktopSettingsStore> {
-        let toml = read_desktop_toml(&env);
+        let toml = read_desktop_toml(&env, &events.diagnostics_sink());
         let path = Arc::new(PathCache {
             desktop: desktop.clone(),
             env: env.clone(),
@@ -441,12 +441,29 @@ impl DesktopSettingsStore {
             (desktop.power_request_available(), path.get(fresh))
         })
         .await;
+        let sink = self.events.diagnostics_sink();
         match read {
             Ok((available, path)) => {
                 settings.keep_awake_available = available;
                 settings.notification_path = path;
+                sink.passed(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("desktop.read_state"),
+                );
             }
-            Err(e) => tracing::error!(error = %e, "reading the desktop failed"),
+            Err(e) => {
+                tracing::error!(error = %e, "reading the desktop failed");
+                sink.report(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("desktop.read_state"),
+                    &format!("Reading the desktop's state failed: {e}"),
+                    panics::joined(&e, serde_json::Value::Null),
+                );
+            }
         }
         settings
     }
@@ -518,22 +535,54 @@ impl DesktopSettingsStore {
 }
 
 /// The desktop settings of `env`'s `suite.toml`: the defaults for no file, and for a file that
-/// can't be read or doesn't parse, which is logged (a malformed file never turns a setting off
-/// silently).
-fn read_desktop_toml(env: &Env) -> DesktopToml {
+/// can't be read or doesn't parse, which is logged and reported to `diagnostics` (a malformed
+/// file never turns a setting off silently).
+fn read_desktop_toml(env: &Env, diagnostics: &DiagnosticsSink) -> DesktopToml {
     let path = env.suite_toml_to_read();
     let text = match env.read_suite_toml() {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DesktopToml::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            diagnostics.passed(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
+            );
+            return DesktopToml::default();
+        }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "suite.toml can't be read; the desktop settings' defaults apply");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
+                &format!("suite.toml can't be read, so the desktop settings' defaults apply: {e}"),
+                json!({"file": "suite.toml", "section": "[desktop]"}),
+            );
             return DesktopToml::default();
         }
     };
     match SuiteToml::parse(&text) {
-        Ok(suite) => suite.desktop(),
+        Ok(suite) => {
+            diagnostics.passed(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
+            );
+            suite.desktop()
+        }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "suite.toml doesn't parse; the desktop settings' defaults apply");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
+                &format!("suite.toml doesn't parse, so the desktop settings' defaults apply: {e}"),
+                json!({"file": "suite.toml", "section": "[desktop]"}),
+            );
             DesktopToml::default()
         }
     }
@@ -597,6 +646,8 @@ pub struct KeepAwake {
 struct PowerHold {
     desktop: Arc<dyn Desktop>,
     state: Mutex<HoldState>,
+    /// Where a refused hold is reported (the core's route).
+    diagnostics: DiagnosticsSink,
 }
 
 #[derive(Default)]
@@ -621,11 +672,35 @@ impl PowerHold {
                 s.held = want;
                 s.refused = false;
                 tracing::info!(held = want, "keep-awake: the power request changed");
+                if want {
+                    self.diagnostics.passed(
+                        &codes::DESKTOP_KEEP_AWAKE_FAILED,
+                        PlaceComponent::Process,
+                        CORE_PROCESS,
+                        Op::of("desktop.keep_awake"),
+                    );
+                }
                 true
             }
             Err(e) => {
+                // Once per refusal streak. A hold refused while the PC says the request is
+                // available is a finding: `desktop.get` shows keep-awake as working, and the PC
+                // may sleep mid-job. Not a finding: a refused release (tried again), or a PC
+                // where the request isn't available (`desktop.get` says so).
                 if !s.refused {
-                    tracing::warn!(held = want, error = %e, "keep-awake: the power request can't be set on this PC");
+                    if want && self.desktop.power_request_available() {
+                        tracing::warn!(error = %e, "keep-awake: the PC refused the power request though it says it is available");
+                        let diagnostics = &self.diagnostics;
+                        diagnostics.report(
+                            &codes::DESKTOP_KEEP_AWAKE_FAILED,
+                            PlaceComponent::Process,
+                            CORE_PROCESS, Op::of("desktop.keep_awake"),
+                            &format!("Windows refused keep-awake's power request, so the PC may sleep during a GPU-heavy job: {e}"),
+                            serde_json::Value::Null,
+                        );
+                    } else {
+                        tracing::info!(held = want, error = %e, "keep-awake: the power request can't be set on this PC");
+                    }
                 }
                 s.refused = true;
                 false
@@ -640,8 +715,9 @@ impl PowerHold {
         s.stopped = true;
         match self.desktop.set_power_request(false) {
             Ok(()) => s.held = false,
+            // Not a finding: Windows releases the request when the core exits.
             Err(e) if s.held => {
-                tracing::warn!(error = %e, "keep-awake: the power request could not be released");
+                tracing::info!(error = %e, "keep-awake: the power request could not be released");
             }
             Err(_) => {}
         }
@@ -674,15 +750,18 @@ impl Drop for KeepAwake {
 /// is `running` and `keep_awake_gpu` is on, and released as soon as either ends. The request
 /// is set only when that changes; a release that failed is tried again every
 /// [`RELEASE_RETRY_EVERY`] (a hold that failed waits for the next change). A PC that refuses
-/// it is logged once per refusal streak.
+/// it is logged once per refusal streak; a hold refused while the request is available is
+/// reported to `diagnostics` as `desktop.keep_awake_failed`, once per streak.
 pub fn start_keep_awake(
     d: Arc<dyn Desktop>,
     jobs: Arc<Jobs>,
     s: watch::Receiver<DesktopSettings>,
+    diagnostics: DiagnosticsSink,
 ) -> Arc<KeepAwake> {
     let power = Arc::new(PowerHold {
         desktop: d,
         state: Mutex::new(HoldState::default()),
+        diagnostics,
     });
     let task = {
         let (power, mut settings) = (power.clone(), s);

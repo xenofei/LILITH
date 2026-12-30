@@ -31,9 +31,22 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-/// The protocol this build speaks: 1.5 (Appendix D; plan 6c, Appendix L). 1.0 to 1.4 clients
-/// keep working.
-pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
+/// The protocol this build speaks: 1.6 (Appendix D; plan DF, Appendix M): a `lil/event` may
+/// carry `v` and `span`, which an older client ignores. 1.0 to 1.5 clients keep working.
+pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 6 };
+
+/// The protocol that brought the topic `*` ([`crate::ALL_TOPICS`]; plan DF, Appendix M): a core
+/// of an older protocol refuses a subscribe that names it. It moves with plan DF's protocol
+/// number, and is the one place that number is pinned for `*`.
+pub const ALL_TOPICS_SINCE: ProtocolVersion = ProtocolVersion { major: 1, minor: 6 };
+
+/// Whether a core whose hello says `protocol` takes the topic `*` ([`ALL_TOPICS_SINCE`]);
+/// `false` for one that doesn't read as `"M.m"`.
+pub fn takes_all_topics(protocol: &str) -> bool {
+    protocol
+        .parse::<ProtocolVersion>()
+        .is_ok_and(|v| (v.major, v.minor) >= (ALL_TOPICS_SINCE.major, ALL_TOPICS_SINCE.minor))
+}
 
 /// The capabilities this build offers. A minor version adds features only as new strings:
 /// 1.0 had `events.v1` and `tools.v1`; 1.1 adds `jobs.v1`, `confirmations.v1` and `caps.v1`
@@ -44,7 +57,8 @@ pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 /// (no call needs it: `core/prove` comes before a hello can share anything); 1.4 adds
 /// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it); 1.5
 /// adds `backups.v1` (`backup/password`, `backup/reconnect`, `backup/sheet_shown` and
-/// `backup/add_state` need it, Appendix L).
+/// `backup/add_state` need it, Appendix L); 1.6 adds `diagnostics.v1` (`app/diagnostics.report`
+/// needs it, Appendix M).
 pub const CAPABILITIES: &[&str] = &[
     "events.v1",
     "tools.v1",
@@ -57,6 +71,7 @@ pub const CAPABILITIES: &[&str] = &[
     "proof.v1",
     "assets.v1",
     "backups.v1",
+    "diagnostics.v1",
 ];
 
 /// `<CARGO_PKG_VERSION>+<LIL_BUILD_ID or "local">`; the suffix is fixed at compile time by
@@ -208,6 +223,11 @@ pub fn schema_hash() -> String {
             schemars::schema_for!(crate::backup::BackupSheetShownResult),
             schemars::schema_for!(crate::backup::BackupAddStateParams),
             schemars::schema_for!(crate::backup::BackupAddStateResult),
+            // Protocol 1.6 (`EventParams` gained `v` and `span` above).
+            schemars::schema_for!(crate::app::DiagnosticsReportParams),
+            schemars::schema_for!(crate::app::DiagnosticsReportResult),
+            schemars::schema_for!(PingParams),
+            schemars::schema_for!(PingResult),
         ];
         let all = serde_json::Value::Array(
             schemas
@@ -382,6 +402,22 @@ pub struct DrainResult {
     pub draining: bool,
 }
 
+/// `core/ping` params: none (plan DF, PDF-R16; Appendix M "`core/ping`"). Unknown fields are
+/// refused (-32602).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PingParams {}
+
+/// `core/ping` result: `{"status":"ok"}` inside the `Outcome`. The connection's own task answers
+/// it, without the dispatcher: the app's cheap read of "Not answering" (APP-034).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PingResult {}
+
+/// The cheap read an app sends through the core's dispatcher while only long calls wait (plan
+/// DF, PDF-R22), on a core that shares `caps.v1`. The core keeps its refusals before it ran out of
+/// the recent errors; `lil_qt` sends it. One name for both.
+pub const PROBE_TOOL: &str = "caps.get";
+
 /// The frozen refusal for a major mismatch: `protocol.incompatible` with
 /// `data: {"core_protocol": "M.m"}`.
 pub fn incompatible_refusal(core: ProtocolVersion, trace_id: &str) -> ErrorBody {
@@ -524,20 +560,35 @@ mod tests {
         assert_eq!(serde_json::from_value::<HelloResult>(wire).unwrap(), result);
     }
 
-    /// Protocol 1.5 (Appendix D, Appendix L): 1.4's list, then `backups.v1`, by content and in
-    /// order; a 1.4 client keeps working and never shares `backups.v1`.
-    #[test] // spec: ARCH-029, OPS-050
-    fn protocol_is_1_5_and_offers_backups_v1() {
-        assert_eq!(PROTOCOL.to_string(), "1.5");
+    /// Protocol 1.6 (Appendix D, Appendix M): 1.5's list, then `diagnostics.v1`, by content and
+    /// in order; a 1.5 client keeps working and never shares `diagnostics.v1`. 1.6 also adds the
+    /// optional `v` and `span` on events.
+    #[test] // spec: ARCH-029, QA-107, QA-118
+    fn protocol_is_1_6_and_offers_diagnostics_v1() {
+        assert_eq!(PROTOCOL.to_string(), "1.6");
+        assert_eq!(CAPABILITIES[11..], ["diagnostics.v1"]);
+        let of_1_5: Vec<String> = CAPABILITIES[..11].iter().map(|s| s.to_string()).collect();
         assert_eq!(
-            CAPABILITIES.last(),
-            Some(&crate::backup::BACKUPS_CAPABILITY)
+            of_1_5.last().map(String::as_str),
+            Some(crate::backup::BACKUPS_CAPABILITY)
         );
+        let shared = shared_capabilities(&of_1_5, CAPABILITIES);
+        assert_eq!(shared, of_1_5, "a 1.5 client shares what it offers");
+        assert_eq!(
+            negotiate(v(1, 5), PROTOCOL),
+            Negotiation::Compatible { minor: 5 }
+        );
+    }
+
+    /// Protocol 1.5 (Appendix D, Appendix L): 1.4's list, then `backups.v1` (later capabilities
+    /// follow it); a 1.4 client keeps working and never shares `backups.v1`.
+    #[test] // spec: ARCH-029, OPS-050, APP-039, APP-043
+    fn protocol_1_5_offers_backups_v1() {
+        assert_eq!(CAPABILITIES[10], crate::backup::BACKUPS_CAPABILITY);
         let of_1_4: Vec<String> = CAPABILITIES[..10].iter().map(|s| s.to_string()).collect();
         assert_eq!(of_1_4.last().map(String::as_str), Some("assets.v1"));
         let shared = shared_capabilities(&of_1_4, CAPABILITIES);
         assert_eq!(shared, of_1_4, "a 1.4 client shares what it offers");
-        assert!(!shared.iter().any(|c| c == "backups.v1"));
         assert_eq!(
             negotiate(v(1, 4), PROTOCOL),
             Negotiation::Compatible { minor: 4 }
@@ -749,8 +800,13 @@ mod tests {
         // (`5500c619fc99c432` with `repo_id` alone). Then `backup/add_state`'s
         // `BackupAddStateParams` and `BackupAddStateResult` (with `AddState`), `3fb2c27cf38da4e6`
         // before. Then `BackupAddStateResult`'s optional `reason` (`AddStateReason`),
-        // `6aed95f30d1a9663` before.
-        assert_eq!(h, "540b1c6ac1aac273");
+        // `6aed95f30d1a9663` before. 1.6 (plan DF, Appendix M) added `EventParams`' optional `v`
+        // and `span` (`SpanFields`, `SpanKind`, `SpanStatus`), `app/diagnostics.report`'s
+        // `DiagnosticsReportParams` (a report `AppReport`, a pass `AppPass`, a heartbeat
+        // `AppHeartbeat` or a finished session `AppSession`, with `AppSessionRun` and `AppMet`)
+        // and `DiagnosticsReportResult`, and `core/ping`'s `PingParams` and `PingResult`,
+        // `540b1c6ac1aac273` before.
+        assert_eq!(h, "361f811f2751563a");
     }
 
     #[test] // spec: ARCH-029

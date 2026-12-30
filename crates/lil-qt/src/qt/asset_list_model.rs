@@ -80,6 +80,7 @@ use crate::asset_list::{
     Ask, AssetList, Field, GET_TOOL, ROLES, Retired, Source, THUMB_ROLE, ThumbWant, bad_answer,
     bad_property, object_arg,
 };
+use crate::requests::Logged;
 use crate::thumbs::{ListenerId, ThumbKey, ThumbSize};
 
 /// One frame: how long events, re-reads and thumbnail changes gather before they are acted on.
@@ -930,7 +931,11 @@ impl qobject::AssetListModel {
             return;
         };
         core_cancel(&self.link, id);
-        tracing::warn!(pending = %pending_json, "an asset list call asked for a confirmation");
+        let said = Logged::of(&pending_json.to_string());
+        tracing::warn!(
+            confirmation = said.confirmation_id,
+            "an asset list call asked for a confirmation"
+        );
         self.as_mut().failed(req, pending_json);
         self.after_change();
     }
@@ -938,7 +943,12 @@ impl qobject::AssetListModel {
     fn failed(mut self: Pin<&mut Self>, req: Req, error_json: &QString) {
         match req {
             Req::Page(serial) => {
-                tracing::warn!(error = %error_json, "an asset list page failed");
+                let said = Logged::of(&error_json.to_string());
+                tracing::warn!(
+                    code = said.code,
+                    trace_id = said.trace_id,
+                    "an asset list page failed"
+                );
                 self.page_failed(serial, error_json);
             }
             Req::Facets(serial) => {

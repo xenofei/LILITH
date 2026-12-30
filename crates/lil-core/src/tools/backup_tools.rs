@@ -142,15 +142,16 @@ use super::registry::{
     CallCtx, CallEnd, ConfirmPolicy, FinishedCall, Registry, ToolMeta, facts_fn, typed_tool,
 };
 use crate::backup::drive::{self, BACKUPS_FOLDER, Found, MARKER_FILE, Marker, Protected, WhyNot};
-use crate::backup::pin;
-use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, Record, RunOutcome};
+use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, LastBackup, Record, RunOutcome};
 use crate::backup::restic::{self, End, Message, RepoAddr, Restic};
 use crate::backup::run::{self, Cancelled, Phase, RunCtx, RunResult, Setup, TAG_MANUAL};
 use crate::backup::secret::{self, Secret, entry};
 use crate::backup::stage::StageMap;
 use crate::backup::status::{self, Known, Running, Status};
 use crate::backup::{BackupGuard, Shared, adding, restore, stage};
-use crate::events::EventBus;
+use crate::events::{
+    CORE_PROCESS, EventBus, FailureLatch, Op, PlaceComponent, PlacedSink, spawn_watched,
+};
 use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Lane,
     Priority, cancelled_error,
@@ -158,6 +159,9 @@ use crate::jobs::{
 use crate::state::{StateDb, StateError, StateRegistry, WorkspaceRef};
 use crate::store::{Access, FailPoints, fsops};
 use crate::workspace::WorkspaceHub;
+
+mod doctor;
+pub(crate) use doctor::{DRIVE_CHECK, DoctorLine};
 
 /// The module every backup tool declares.
 pub const BACKUP_MODULE: &str = "backup";
@@ -475,7 +479,8 @@ impl Drop for UnsavedAdd {
                 let (backups, release) = (self.backups.clone(), self.release.take());
                 let (stands, released) = (self.stands, self.released);
                 // Not armed again: a fault in this task leaves the add to the next start.
-                rt.spawn(async move {
+                let sink = backups.events.diagnostics_sink();
+                spawn_watched(&rt, sink, "backup.end_dropped_add", async move {
                     let decided = if stands {
                         Decided::Stands
                     } else {
@@ -573,6 +578,9 @@ pub struct Backups {
     /// The marks couldn't be read at this start ([`Backups::hide_unseen`]): every add is
     /// refused till the next start.
     marks_unread: AtomicBool,
+    /// `suite.toml` lists a destination that isn't valid: only the first read that finds one is
+    /// reported ([`Backups::all_records`]), as a running backup's status is read every 5 s.
+    left_out: FailureLatch,
     /// The idempotency keys of the adds a stopped core left marked that this start couldn't
     /// release, and of the adds undone whose key couldn't be released ([`Backups::undo_add`]),
     /// as `(scope, key, destination id, label)`, the label `None` when no record gave one: a
@@ -586,6 +594,10 @@ pub struct Backups {
     /// look of [`Backups::retry_left`], at most [`Setup::away_poll`] ago: the words for them
     /// ([`Backups::still_checking`]) read this, never the volumes.
     away_here: Mutex<Vec<String>>,
+    /// The ids of the removed drives whose password's entry couldn't be removed, for the left
+    /// drives' retry ([`Backups::retry_passwords`]). A core that stops forgets them: the entry
+    /// then stays in Credential Manager.
+    passwords_left: Mutex<Vec<String>>,
     /// By destination id: each add that made the password whose entry left `open_adds`, for a
     /// late `backup/sheet_shown` ([`Backups::sheet_shown`]).
     settled_sheets: Mutex<std::collections::HashMap<String, SettledSheet>>,
@@ -838,18 +850,6 @@ pub const RECONNECT_WRONG_PASSWORD: &str =
 pub const RECONNECT_PASSWORD_DIFFERS: &str = "These backups use another password than \
     LILITH's other backups on this PC, and LILITH keeps one password for all of them. Nothing \
     was changed.";
-/// A failure's message inside a `lil doctor` line: its plain line ([`run::plain`]; restic's
-/// text is never in a doctor line), with no full stop, as the line goes on after it.
-fn doctor_words(message: &str) -> String {
-    run::plain(message).trim_end_matches('.').to_string()
-}
-
-/// `lil doctor`'s line for a drive whose password here doesn't open its backups.
-const DOCTOR_WRONG_PASSWORD: &str =
-    "the password on this PC doesn't open its backups; run lil backup reconnect";
-/// `lil doctor`'s words, after a drive's label and after "last backup:", when the record of a
-/// destination's backups can't be read from the state database (Appendix L).
-const DOCTOR_HISTORY_UNREAD: &str = "LILITH's record of its backups can't be read";
 /// `backup/reconnect`'s `backup.wrong_password` for a password without a recovery sheet's
 /// shape, refused before restic runs (Appendix L).
 pub const RECONNECT_NOT_A_SHEET_PASSWORD: &str = "That isn't a recovery sheet's password, which \
@@ -913,6 +913,7 @@ pub const STATE_UNREAD: &str = "LILITH couldn't read what it knows about backups
 /// only its kind.
 pub(super) fn state_error(e: &StateError, trace_id: &str) -> ErrorBody {
     tracing::warn!(
+        answered = true,
         kind = e.kind(),
         "a state database failed a backup or integrity tool"
     );
@@ -1197,9 +1198,11 @@ impl Backups {
             unseen_hidden: Mutex::new(Vec::new()),
             unseen_left: Mutex::new(Vec::new()),
             marks_unread: AtomicBool::new(false),
+            left_out: FailureLatch::default(),
             held_keys: Mutex::new(Vec::new()),
             blind: Mutex::new(Vec::new()),
             away_here: Mutex::new(Vec::new()),
+            passwords_left: Mutex::new(Vec::new()),
             settled_sheets: Mutex::new(std::collections::HashMap::new()),
             open_adds: Mutex::new(Vec::new()),
             fresh_adds: Arc::new(AtomicUsize::new(0)),
@@ -1246,10 +1249,43 @@ impl Backups {
             .collect()
     }
 
+    /// Where a background failure of the backups is reported (QA-106): the core's own place, as
+    /// a backup drive belongs to no workspace.
+    fn diagnostics(&self) -> PlacedSink {
+        self.events
+            .diagnostics_sink()
+            .at(PlaceComponent::Process, CORE_PROCESS)
+    }
+
     /// Every destination in `suite.toml`, hidden ones too: for the checks of a drive's and an
     /// id's identity.
     fn all_records(&self, trace_id: &str) -> Result<Vec<Record>, ErrorBody> {
-        records::load(&self.env).map_err(|e| e.to_error(trace_id))
+        self.all_listed(trace_id).map(|(records, _)| records)
+    }
+
+    /// [`Self::all_records`], with the ids of the drives whose entry there isn't valid
+    /// ([`records::read_all`]).
+    fn all_listed(&self, trace_id: &str) -> Result<(Vec<Record>, Vec<String>), ErrorBody> {
+        let (records, left_out) = records::load_all(&self.env).map_err(|e| e.to_error(trace_id))?;
+        let path = self.env.suite_toml_to_read();
+        let diagnostics = self.diagnostics().file(&path.to_string_lossy());
+        let op = Op::of("backup.read_destinations");
+        if left_out.is_empty() {
+            self.left_out.succeeded();
+            diagnostics.passed(&codes::STORE_FILE_UNUSABLE, op);
+        } else if self.left_out.failed() {
+            tracing::warn!(
+                count = left_out.len(),
+                "suite.toml: backup destination records aren't valid, so they are left out"
+            );
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                op,
+                "A backup drive's entry in suite.toml isn't valid, so the drive isn't listed.",
+                json!({"destinations": &left_out}),
+            );
+        }
+        Ok((records, left_out))
     }
 
     fn hidden(&self) -> Vec<String> {
@@ -1297,21 +1333,36 @@ impl Backups {
 
     /// Each destination with what runs learned, the newest backup of `workspace` to it (with
     /// none, of any workspace), and whether its drive is here now; a drive found here is
-    /// recorded as seen.
+    /// recorded as seen. And the last such backup to the drives whose entry isn't valid.
     async fn known(
         &self,
         workspace: Option<&str>,
         trace_id: &str,
-    ) -> Result<Vec<Known>, ErrorBody> {
-        let records = self.shown(trace_id)?;
+    ) -> Result<(Vec<Known>, LastBackup), ErrorBody> {
+        let (records, damaged) = self.all_listed(trace_id)?;
+        let records = self.visible(records);
         let volumes = self.volumes().await;
         let db = self.states.suite();
         let now = self.now();
         let mut known = Vec::with_capacity(records.len());
         for (record, checking) in records {
             let seen = matches!(drive::find(&record.drive(), &volumes), Found::Here(_));
-            if seen && let Err(e) = records::set_seen(db, &record.id, now).await {
-                tracing::warn!(destination = %record.id, kind = e.kind(), "the backup drive's last sighting can't be recorded");
+            if seen {
+                if let Err(e) = records::set_seen(db, &record.id, now).await {
+                    tracing::warn!(destination = %record.id, kind = e.kind(), "the backup drive's last sighting can't be recorded");
+                    let diagnostics = self.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_RECORD_FAILED,
+                        Op::new("backup.record_seen", &record.id),
+                        "When a backup drive was last connected couldn't be written down.",
+                        json!({"destination": record.id, "error": e.kind()}),
+                    );
+                } else {
+                    self.diagnostics().passed(
+                        &codes::CORE_RECORD_FAILED,
+                        Op::new("backup.record_seen", &record.id),
+                    );
+                }
             }
             let learned = records::learned(db, &record.id)
                 .await
@@ -1330,7 +1381,10 @@ impl Backups {
                 workspace_ok,
             });
         }
-        Ok(known)
+        let damaged = records::last_backup(db, &damaged, workspace)
+            .await
+            .map_err(|e| state_error(&e, trace_id))?;
+        Ok((known, damaged))
     }
 
     /// The status of `workspace`'s backups (with none, of any workspace's: module docs of
@@ -1341,9 +1395,15 @@ impl Backups {
         paths: bool,
         trace_id: &str,
     ) -> Result<Status, ErrorBody> {
-        let known = self.known(workspace, trace_id).await?;
+        let (known, damaged) = self.known(workspace, trace_id).await?;
         let running = self.slot().as_ref().map(|s| s.running.clone());
-        Ok(status::status(&known, running.as_ref(), self.now(), paths))
+        Ok(status::status(
+            &known,
+            damaged,
+            running.as_ref(),
+            self.now(),
+            paths,
+        ))
     }
 
     /// `backup_changed` on `backups`, with the status as an agent with no workspace gets it
@@ -1398,7 +1458,9 @@ impl Backups {
         let queue = self.changes.get_or_init(|| {
             let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<Change>();
             let me = self.me.clone();
-            tokio::spawn(async move {
+            let rt = tokio::runtime::Handle::current();
+            let sink = self.events.diagnostics_sink();
+            spawn_watched(&rt, sink, "backup.send_changes", async move {
                 while let Some(c) = queued.recv().await {
                     let Some(backups) = me.upgrade() else {
                         break;
@@ -1466,8 +1528,8 @@ impl Backups {
         running: Option<&Running>,
     ) {
         match self.known(None, "").await {
-            Ok(known) => {
-                let s = status::status(&known, running, self.now(), false);
+            Ok((known, damaged)) => {
+                let s = status::status(&known, damaged, running, self.now(), false);
                 self.events.publish(
                     TOPIC,
                     json!({
@@ -1479,9 +1541,18 @@ impl Backups {
                         "job": job,
                     }),
                 );
+                self.diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.send_changed"));
             }
             Err(e) => {
                 tracing::warn!(code = %e.code, "backup_changed couldn't be sent: the status can't be read");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("backup.send_changed"),
+                    "A change of the backups couldn't be told to the apps, because what LILITH knows about them couldn't be read.",
+                    json!({"code": e.code}),
+                );
             }
         }
     }
@@ -2021,6 +2092,7 @@ impl Backups {
                 cancel: cancel.clone(),
                 drain_within: self.setup.drain_within,
                 restic_within: self.setup.restic_within,
+                diagnostics: self.diagnostics(),
                 while_paused: self.setup.while_paused.clone(),
             };
             let run = run::backup_holding(ctx, guard.clone(), destination, &args.tag);
@@ -2318,6 +2390,13 @@ impl Backups {
                 // retry as an undo whose record stays; one that took the existing password
                 // keeps its record and empty repository, for you to remove in the panel.
                 tracing::error!(destination = %id, code = %e.code(), "a backup destination whose password couldn't be saved couldn't be forgotten: nothing else is removed");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new("backup.forget_destination", &id),
+                    "A backup drive that couldn't be added stays in the list of backup drives, because it couldn't be taken out of it.",
+                    json!({"destination": id}),
+                );
                 if fresh {
                     let mut left = self
                         .unseen_left
@@ -2333,6 +2412,7 @@ impl Backups {
                 // announced as any change of the destinations is.
                 self.changed(Some(&id), None, None).await;
             } else {
+                self.listing_settled(&id);
                 let folders = self
                     .undo(&plan.volume.guid, Some(&record.repo_id), &id, existed)
                     .await;
@@ -2463,7 +2543,9 @@ impl Backups {
                 .expect("the backup tools outlive their calls");
             let delivery = call.delivery;
             let closed = delivery.closed();
-            tokio::spawn(async move {
+            let rt = tokio::runtime::Handle::current();
+            let sink = self.events.diagnostics_sink();
+            spawn_watched(&rt, sink, "backup.settle_add", async move {
                 // A test may hold the add here, its answer stored and not yet known to have
                 // reached the app. Till the add stands or is undone, a retry with its key is
                 // refused ([`Backups::refuse_replay`]).
@@ -2519,10 +2601,8 @@ impl Backups {
                 // sent again. A retry past the ask waits for the lock, which the undo takes again
                 // and holds till it is done.
                 let released = unsaved.release_key().await;
-                if released
-                    && let Err(e) = records::set_key_released(backups.states.suite(), &id).await
-                {
-                    tracing::warn!(destination = %id, kind = e.kind(), "an undone add's released key can't be recorded");
+                if released {
+                    backups.record_key_released(&id).await;
                 }
                 if let Some(undo) = unsaved.undo() {
                     backups.undo_add(undo, released).await;
@@ -2711,6 +2791,13 @@ impl Backups {
                             kind,
                             "a new backup drive's mark can't be cleared at its acknowledgement: it is read back"
                         );
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::new("backup.clear_mark", destination),
+                            "The mark that an add of a backup drive isn't settled yet couldn't be cleared.",
+                            json!({"destination": destination, "error": kind}),
+                        );
                         self.mark_on_disk(destination).await
                     }
                 };
@@ -2773,6 +2860,7 @@ impl Backups {
             }
             Heard::Undoing => {
                 tracing::warn!(
+                    answered = true,
                     destination,
                     "a new backup drive's sheet was acknowledged too late: refused, the add is undone"
                 );
@@ -2780,6 +2868,7 @@ impl Backups {
             }
             Heard::Undone(label) => {
                 tracing::warn!(
+                    answered = true,
                     destination,
                     "a new backup drive's sheet was acknowledged after its add was undone: refused"
                 );
@@ -2791,6 +2880,7 @@ impl Backups {
             }
             Heard::NotYours => {
                 tracing::warn!(
+                    answered = true,
                     destination,
                     "backup/sheet_shown refused: another session's add"
                 );
@@ -2922,6 +3012,13 @@ impl Backups {
     /// never answered with its stored `ok`.
     fn keep_key_refused(&self, undo: &AddUndo) {
         tracing::warn!(destination = %undo.id, "an undone add's key couldn't be released; a retry with it is refused till a later start releases it");
+        let diagnostics = self.diagnostics();
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.release_key", &undo.id),
+            "An undone add of a backup drive couldn't be cleared up yet, so asking for the same add again is refused meanwhile.",
+            json!({"destination": undo.id}),
+        );
         let (scope, key) = undo.open.call.clone();
         self.held_keys
             .lock()
@@ -2979,12 +3076,23 @@ impl Backups {
             Err(_) => Err("io"),
         };
         match read {
-            Ok(marks) => Some(marks.iter().any(|m| m.id == id)),
+            Ok(marks) => {
+                self.diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.read_marks"));
+                Some(marks.iter().any(|m| m.id == id))
+            }
             Err(kind) => {
                 tracing::error!(
                     destination = id,
                     kind,
                     "a new backup drive's mark can't be read, so whether its add stands isn't known"
+                );
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("backup.read_marks"),
+                    "Which backup drives are still being added couldn't be read.",
+                    json!({"destination": id, "error": kind}),
                 );
                 None
             }
@@ -3026,6 +3134,13 @@ impl Backups {
         *undo.changing.lock().unwrap_or_else(PoisonError::into_inner) = Some(changing);
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
             tracing::error!(destination = %id, code = %e.code(), "the add whose sheet would never be seen couldn't be undone: its record stays, and the left drives' retry undoes it");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.undo_add", id),
+                "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                json!({"destination": id, "code": e.code()}),
+            );
             if !released {
                 self.keep_key_refused(undo);
             }
@@ -3045,6 +3160,13 @@ impl Backups {
             Ok(_) => false,
             Err(e) => {
                 tracing::error!(destination = %id, error = %e.0, "an undone add's password entry couldn't be removed; the left drives' retry removes it");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new("backup.undo_add", id),
+                    "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                    json!({"destination": id}),
+                );
                 true
             }
         };
@@ -3065,16 +3187,102 @@ impl Backups {
             }
             self.set_remnant(id, remnant);
         } else if released {
+            self.add_undone(id);
             self.forget_unseen(id).await;
         } else {
+            self.add_undone(id);
             self.keep_key_refused(undo);
             if let Err(e) = records::flag_removed(self.states.suite(), id).await {
                 tracing::error!(destination = %id, kind = e.kind(), "an undone add's mark can't be recorded as removed; the next start checks it again");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new("backup.flag_mark", id),
+                    "That an undone add of a backup drive is over couldn't be written down; the core's next start looks at it again.",
+                    json!({"destination": id, "error": e.kind()}),
+                );
+            } else {
+                self.mark_flagged(id);
             }
             self.unhide(id);
         }
         self.changed(Some(id), None, None).await;
         true
+    }
+
+    /// The mark of the undone add of `id` was recorded as done with (QA-114).
+    fn mark_flagged(&self, id: &str) {
+        self.diagnostics()
+            .settled(&codes::CORE_UPKEEP_FAILED, Op::new("backup.flag_mark", id));
+    }
+
+    /// Nothing is left to undo of the add of `id`: what stopped its undo before is over, its
+    /// record that couldn't be taken out of the list too (QA-114).
+    fn add_undone(&self, id: &str) {
+        self.diagnostics()
+            .settled(&codes::CORE_UPKEEP_FAILED, Op::new("backup.undo_add", id));
+        self.listing_settled(id);
+    }
+
+    /// The drive `id` is out of the list, or rightly in it: that it couldn't be taken out before
+    /// is over (QA-114).
+    fn listing_settled(&self, id: &str) {
+        self.diagnostics().settled(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.forget_destination", id),
+        );
+    }
+
+    /// Removes the password's entry of the removed drive `id`; one that can't be removed is
+    /// left to [`Backups::retry_passwords`].
+    fn remove_password(&self, id: &str) {
+        let diagnostics = self.diagnostics();
+        let op = Op::new("backup.remove_password", id);
+        let removed = self.shared.secrets.remove(&entry(id));
+        {
+            let mut left = self
+                .passwords_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            left.retain(|l| l != id);
+            if removed.is_err() {
+                left.push(id.to_string());
+            }
+        }
+        if let Err(e) = removed {
+            tracing::warn!(destination = %id, error = %e.0, "a removed backup destination's password entry couldn't be removed; the left drives' retry removes it");
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                op,
+                "The password of a backup drive you removed is still in Windows' Credential Manager, because it couldn't be removed.",
+                json!({"destination": id}),
+            );
+        } else {
+            diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
+        }
+    }
+
+    /// Tries the entries [`Backups::remove_password`] left again. One whose drive `suite.toml`
+    /// lists (put back there by hand, valid or not) is rightly there, so it is left no more, and
+    /// what was reported of it is over; none goes while that can't be read.
+    fn retry_passwords(&self, left: Vec<String>) {
+        let Ok((records, damaged)) = records::read_all(&self.env) else {
+            return;
+        };
+        for id in left {
+            if !damaged.contains(&id) && !records.iter().any(|r| r.id == id) {
+                self.remove_password(&id);
+                continue;
+            }
+            self.passwords_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|l| *l != id);
+            self.diagnostics().settled(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.remove_password", &id),
+            );
+        }
     }
 
     /// Forgets the mark of the new drive `id` ([`records::clear_unseen`]): its sheet was
@@ -3087,8 +3295,37 @@ impl Backups {
                 kind = e,
                 "a new backup drive's mark can't be cleared; the next start checks it again"
             );
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.clear_mark", id),
+                "The mark that an add of a backup drive isn't settled yet couldn't be cleared.",
+                json!({"destination": id, "error": e}),
+            );
         }
         self.unhide(id);
+    }
+
+    /// Records that the key of the undone add of `id` was released
+    /// ([`records::set_key_released`]); one that can't be recorded is released again later.
+    async fn record_key_released(&self, id: &str) {
+        let diagnostics = self.diagnostics();
+        let op = Op::new("backup.record_key_released", id);
+        if let Err(e) = records::set_key_released(self.states.suite(), id).await {
+            tracing::warn!(
+                destination = id,
+                kind = e.kind(),
+                "an undone add's released key can't be recorded"
+            );
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                op,
+                "That an undone add of a backup drive is over couldn't be written down; it is tried again.",
+                json!({"destination": id, "error": e.kind()}),
+            );
+        } else {
+            diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
+        }
     }
 
     /// Clears the new drive `id`'s mark (the fail point `backup.unseen_clear` errs it); its
@@ -3097,9 +3334,12 @@ impl Backups {
         match self.fp.hit("backup.unseen_clear") {
             Ok(()) => records::clear_unseen(self.states.suite(), id)
                 .await
-                .map_err(|e| e.kind()),
-            Err(_) => Err("io"),
+                .map_err(|e| e.kind())?,
+            Err(_) => return Err("io"),
         }
+        self.diagnostics()
+            .settled(&codes::CORE_UPKEEP_FAILED, Op::new("backup.clear_mark", id));
+        Ok(())
     }
 
     /// At the core's start, before anything is served: hides each new drive whose add made the
@@ -3125,8 +3365,17 @@ impl Backups {
             tracing::error!(
                 "the new backup drives whose sheet nobody saw can't be read; no drive is added till the next start reads them"
             );
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("backup.read_marks"),
+                "Which backup drives are still being added couldn't be read. No backup drive can be added until LILITH's core has started again.",
+                Value::Null,
+            );
             return Vec::new();
         };
+        self.diagnostics()
+            .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.read_marks"));
         // A remove flags the mark before it drops the record: a record still there (or one
         // that can't be read) means the remove didn't happen, and the mark is checked.
         for mark in &mut marks {
@@ -3147,9 +3396,7 @@ impl Backups {
             match self.release_key(hub, mark).await {
                 Release::Done => {
                     mark.key_released = true;
-                    if records::set_key_released(db, &mark.id).await.is_err() {
-                        tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
-                    }
+                    self.record_key_released(&mark.id).await;
                     continue;
                 }
                 Release::Pending => continue,
@@ -3353,7 +3600,8 @@ impl Backups {
     /// undo failed or whose add's key couldn't be released is decided again every
     /// [`Setup::left_retry`] ([`Backups::decide_left`]). It runs for as long as the core
     /// serves, so a drive left later (a live undo whose record couldn't be removed,
-    /// [`Backups::undo_add`]) is retried too, within [`Setup::left_retry`] after it was left;
+    /// [`Backups::undo_add`]) is retried too, within [`Setup::left_retry`] after it was left, as
+    /// is the password a removed drive left ([`Backups::retry_passwords`]);
     /// it ends when `stop` (the core's drain) is cancelled. Whether a retry is due is read on
     /// the core's clock (QA-031), so a test moves it; each look first hits the fail point
     /// `backup.left_look`, so a test counts the looks.
@@ -3367,13 +3615,19 @@ impl Backups {
             // A test counts the looks here; an error changes nothing.
             let _ = self.fp.hit("backup.left_look");
             let now = self.clock.monotonic();
-            if self.left().is_empty() {
+            let passwords = self
+                .passwords_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if self.left().is_empty() && passwords.is_empty() {
                 since = now;
                 continue;
             }
             let due = now.saturating_sub(since) >= self.setup.left_retry;
             if due {
                 since = now;
+                self.retry_passwords(passwords);
             }
             self.decide_left(hub, due).await;
         }
@@ -3419,8 +3673,17 @@ impl Backups {
             .unwrap_or_else(PoisonError::into_inner) = here;
         let Ok(marks) = records::unseen(self.states.suite()).await else {
             tracing::warn!("the new backup drives left checking can't be read; tried again soon");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("backup.read_marks"),
+                "Which backup drives are still being added couldn't be read.",
+                Value::Null,
+            );
             return;
         };
+        self.diagnostics()
+            .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.read_marks"));
         // A live add whose mark couldn't be read ([`Left::Unknown`]) and whose mark is absent:
         // the acknowledgement's clear committed, so it stands.
         let stood = |marks: &[records::Unseen]| -> Vec<String> {
@@ -3466,8 +3729,17 @@ impl Backups {
         let _ = self.fp.hit("backup.before_left_retry");
         let Ok(marks) = records::unseen(self.states.suite()).await else {
             tracing::warn!("the new backup drives left checking can't be read; tried again soon");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("backup.read_marks"),
+                "Which backup drives are still being added couldn't be read.",
+                Value::Null,
+            );
             return;
         };
+        self.diagnostics()
+            .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.read_marks"));
         for id in stood(&marks) {
             tracing::info!(destination = %id, "a new backup drive's mark is cleared, so its acknowledgement was heard: the add stands");
             self.decided(&id, false).await;
@@ -3484,12 +3756,7 @@ impl Backups {
                     Release::Pending => {}
                     Release::Done => {
                         mark.key_released = true;
-                        if records::set_key_released(self.states.suite(), &id)
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!(destination = %id, "an undone add's released key can't be recorded");
-                        }
+                        self.record_key_released(&id).await;
                         self.held_keys
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -3528,6 +3795,13 @@ impl Backups {
                 destination = id,
                 "an add whose sheet nobody saw can't be undone till the destinations can be read"
             );
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.undo_add", id),
+                "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                json!({"destination": id}),
+            );
             return Err(Left::Unreadable);
         };
         if saved
@@ -3559,6 +3833,13 @@ impl Backups {
                             destination = id,
                             "a new backup drive's backups can't be read; it stays as it is, and is checked again soon"
                         );
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::new("backup.undo_add", id),
+                            "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                            json!({"destination": id}),
+                        );
                         return Err(Left::Failed);
                     }
                     Some(true) => {
@@ -3578,6 +3859,13 @@ impl Backups {
                         destination = id,
                         "an add whose sheet nobody saw keeps its record till it is checked again"
                     );
+                    let diagnostics = self.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new("backup.undo_add", id),
+                        "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                        json!({"destination": id}),
+                    );
                     return Err(Left::Unremoved);
                 } else {
                     true
@@ -3589,6 +3877,13 @@ impl Backups {
             tracing::error!(
                 destination = id,
                 "an undone add's password entry can't be removed; it is tried again soon"
+            );
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.undo_add", id),
+                "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                json!({"destination": id}),
             );
             return Err(Left::Remnants);
         }
@@ -3612,6 +3907,13 @@ impl Backups {
                     destination = id,
                     "an undone add's folders can't be read; they are tried again soon"
                 );
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new("backup.undo_add", id),
+                    "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                    json!({"destination": id}),
+                );
                 return Err(Left::Remnants);
             }
             Some(true) => {
@@ -3630,8 +3932,16 @@ impl Backups {
                 destination = id,
                 "an undone add's folders can't all be removed; they are tried again soon"
             );
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.undo_add", id),
+                "An add of a backup drive that didn't finish couldn't be undone yet; it is tried again.",
+                json!({"destination": id}),
+            );
             return Err(Left::Remnants);
         }
+        self.new_folder_gone(id);
         Ok(true)
     }
 
@@ -3642,6 +3952,7 @@ impl Backups {
     /// way it is unhidden and announced. A live undo's settled sheet ([`Backups::add_state`])
     /// says it stood once it is kept.
     async fn decided(&self, id: &str, undone: bool) {
+        self.add_undone(id);
         if undone {
             if let Err(e) = records::drive_undone(self.states.suite(), id).await {
                 tracing::error!(
@@ -3649,6 +3960,15 @@ impl Backups {
                     kind = e.kind(),
                     "an undone add's mark can't be recorded as done with; the next start checks it again"
                 );
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new("backup.flag_mark", id),
+                    "That an undone add of a backup drive is over couldn't be written down; the core's next start looks at it again.",
+                    json!({"destination": id, "error": e.kind()}),
+                );
+            } else {
+                self.mark_flagged(id);
             }
             self.unhide(id);
         } else {
@@ -4010,6 +4330,13 @@ impl Backups {
                 if let Err(e) = self.shared.secrets.set(&entry(&id), &password) {
                     if let Err(e) = records::remove(&self.env, &id, &self.fp).await {
                         tracing::error!(destination = %id, code = %e.code(), "a reconnected destination whose password couldn't be saved couldn't be forgotten");
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::new("backup.forget_destination", &id),
+                            "A backup drive that couldn't be reconnected stays in the list of backup drives, because it couldn't be taken out of it.",
+                            json!({"destination": id}),
+                        );
                     }
                     return Err(saved_entry(e));
                 }
@@ -4017,6 +4344,7 @@ impl Backups {
             }
         };
         drop(password);
+        self.listing_settled(&id);
         tracing::info!(destination = %id, added, "a backup drive was reconnected");
         self.changed(Some(&id), None, None).await;
         Ok(BackupReconnectResult {
@@ -4024,219 +4352,6 @@ impl Backups {
             label,
             added,
         })
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // workspace.doctor's backup checks
-    // -----------------------------------------------------------------------------------------
-
-    /// `lil doctor`'s backup checks (Appendix L "`lil doctor`'s backup checks"), as
-    /// `(id, state, detail)`: `backup.restic`, then `backup.destinations` when there is no
-    /// destination, one `backup.drive.<destination id>` per destination, and `backup.age`, the
-    /// newest backup of `workspace` (the doctor's) on any of them. A drive's repository is
-    /// opened with `snapshots` (its operation open, a stale lock unlocked once), except while a
-    /// run or restore is out. No path is in any detail.
-    pub(crate) async fn doctor_checks(
-        &self,
-        workspace: &str,
-    ) -> Vec<(String, &'static str, String)> {
-        let mut checks = Vec::new();
-        let (exe, pin) = (self.setup.restic_exe.clone(), self.setup.restic_pin.clone());
-        let version = pin.version.clone();
-        let state = blocking(move || pin::check(&exe, &pin)).await;
-        checks.push(match state {
-            pin::ExeState::Matches => (
-                "backup.restic".to_string(),
-                "ok",
-                format!("backup tool: restic {version}, matching its pin"),
-            ),
-            pin::ExeState::Missing => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::MISSING),
-            ),
-            pin::ExeState::Mismatch => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::MISMATCH),
-            ),
-            pin::ExeState::Unreadable => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::UNREADABLE),
-            ),
-            pin::ExeState::Linked => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::LINKED),
-            ),
-        });
-        let shown = match records::read(&self.env) {
-            Ok(records) => self.visible(records),
-            Err(why) => {
-                checks.push((
-                    "backup.destinations".to_string(),
-                    "problem",
-                    format!("backups: {}", why.words()),
-                ));
-                return checks;
-            }
-        };
-        if shown.is_empty() {
-            checks.push((
-                "backup.destinations".to_string(),
-                "warning",
-                "backups: no backup drive yet; add one in the Backups panel".to_string(),
-            ));
-        }
-        let volumes = self.volumes().await;
-        let db = self.states.suite();
-        let mut newest_ok = None;
-        let mut unread = false;
-        for (record, checking) in shown {
-            let read = match self.fp.hit("backup.learned_read") {
-                Ok(()) => records::learned(db, &record.id).await,
-                Err(e) => Err(StateError::Io(e.to_string())),
-            };
-            let learned = match read {
-                Ok(learned) => learned,
-                Err(e) => {
-                    tracing::warn!(destination = %record.id, kind = e.kind(), "what this backup drive's runs learned can't be read");
-                    unread = true;
-                    checks.push((
-                        format!("backup.drive.{}", record.id),
-                        "problem",
-                        format!("backup drive {}: {DOCTOR_HISTORY_UNREAD}", record.label),
-                    ));
-                    continue;
-                }
-            };
-            match records::workspace_ok(db, &record.id, workspace).await {
-                Ok(at) => newest_ok = newest_ok.max(at),
-                Err(e) => {
-                    tracing::warn!(destination = %record.id, kind = e.kind(), "this workspace's backups to the drive can't be read");
-                    unread = true;
-                }
-            }
-            let (state, detail) = if checking {
-                (
-                    "warning",
-                    "LILITH is checking this drive's backups".to_string(),
-                )
-            } else {
-                self.drive_check(&record, &learned, &volumes).await
-            };
-            checks.push((
-                format!("backup.drive.{}", record.id),
-                state,
-                format!("backup drive {}: {detail}", record.label),
-            ));
-        }
-        let now = self.now();
-        checks.push(match newest_ok {
-            _ if unread => (
-                "backup.age".to_string(),
-                "problem",
-                format!("last backup: {DOCTOR_HISTORY_UNREAD}"),
-            ),
-            None => (
-                "backup.age".to_string(),
-                "warning",
-                "last backup: none yet".to_string(),
-            ),
-            Some(at) if now - at >= status::WARN_AFTER_SECS => (
-                "backup.age".to_string(),
-                "warning",
-                format!("last backup: {} days ago; back up now", (now - at) / 86_400),
-            ),
-            Some(at) => (
-                "backup.age".to_string(),
-                "ok",
-                format!("last backup: {}", status::when(now - at)),
-            ),
-        });
-        checks
-    }
-
-    /// One destination's doctor line, its state and the words after its label.
-    async fn drive_check(
-        &self,
-        record: &Record,
-        learned: &records::Learned,
-        volumes: &[Volume],
-    ) -> (&'static str, String) {
-        let check_failed = || {
-            let message = learned
-                .check_message
-                .as_deref()
-                .or_else(|| learned.last_run.as_ref().and_then(|r| r.message.as_deref()))
-                .map(doctor_words)
-                .unwrap_or_default();
-            (
-                "problem",
-                format!(
-                    "its last check found a problem: {message}; back up again to check it again"
-                ),
-            )
-        };
-        let repo = match drive::find(&record.drive(), volumes) {
-            Found::Imposter => {
-                return (
-                    "problem",
-                    "the drive that holds its backups isn't the one that was added, so nothing \
-                     is written to it"
-                        .to_string(),
-                );
-            }
-            Found::Absent => return ("warning", "not connected".to_string()),
-            Found::Here(repo) => repo,
-        };
-        if !matches!(self.shared.secrets.get(&entry(&record.id)), Ok(Some(_))) {
-            return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
-        }
-        if self.busy_now() {
-            let detail = if self.shared.lock.reconnecting() {
-                "connected; its backups aren't opened while LILITH reconnects a backup drive"
-            } else {
-                "connected; its backups aren't opened while a backup or a restore runs"
-            };
-            return ("ok", detail.to_string());
-        }
-        let operation = self.shared.operations.open(&record.id, None);
-        let restic = self.probe(RepoAddr::Folder(repo), &record.id, &operation);
-        let outcome = blocking(move || restic.run_unlocking(&["snapshots"], |_| {})).await;
-        drop(operation);
-        match outcome {
-            restic::Outcome::Ok => {}
-            restic::Outcome::WrongPassword => {
-                return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
-            }
-            other => {
-                let message = restic_error(other, &record.label, "")
-                    .map(|e| doctor_words(&e.message))
-                    .unwrap_or_default();
-                return ("problem", format!("its backups can't be read: {message}"));
-            }
-        }
-        if learned.check_failed {
-            return check_failed();
-        }
-        let cleanup = learned.last_run.as_ref().filter(|r| {
-            matches!(
-                r.failed_step,
-                Some(records::Step::Retention | records::Step::Prune)
-            )
-        });
-        if let Some(run) = cleanup {
-            return (
-                "warning",
-                format!(
-                    "old backups couldn't be removed: {}",
-                    doctor_words(run.message.as_deref().unwrap_or_default())
-                ),
-            );
-        }
-        ("ok", "connected, and its backups open".to_string())
     }
 
     /// The refusal ([`still_checking_message`], `backup.destination_missing`) for a new drive a
@@ -4316,9 +4431,20 @@ impl Backups {
             .await
             .is_ok();
         if forgot {
+            self.diagnostics().settled(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.release_key", &mark.id),
+            );
             Release::Done
         } else {
             tracing::warn!(destination = %mark.id, "an undone add's key can't be released yet; it is tried again soon");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.release_key", &mark.id),
+                "An undone add of a backup drive couldn't be cleared up yet, so asking for the same add again is refused meanwhile.",
+                json!({"destination": mark.id}),
+            );
             Release::Failed
         }
     }
@@ -4344,12 +4470,21 @@ impl Backups {
                 workspace,
                 "the new backup drives' marks can't be read as a workspace opens; a retry of an add there is refused till they can"
             );
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("backup.read_marks"),
+                "Which backup drives are still being added couldn't be read.",
+                json!({"workspace": workspace}),
+            );
             let mut blind = self.blind.lock().unwrap_or_else(PoisonError::into_inner);
             if !blind.iter().any(|b| b == workspace) {
                 blind.push(workspace.to_string());
             }
             return;
         };
+        self.diagnostics()
+            .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.read_marks"));
         for mark in marks
             .iter()
             .filter(|m| m.workspace == workspace && !m.key_released)
@@ -4358,6 +4493,13 @@ impl Backups {
                 && state.idem_forget(&mark.scope, &mark.key).await.is_ok();
             if !forgot {
                 tracing::warn!(destination = %mark.id, "an undone add's key can't be released as its workspace opens; a retry with it is refused, and it is tried again soon");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new("backup.release_key", &mark.id),
+                    "An undone add of a backup drive couldn't be cleared up yet, so asking for the same add again is refused meanwhile.",
+                    json!({"destination": mark.id}),
+                );
                 let label = records::find(&self.env, &mark.id)
                     .ok()
                     .flatten()
@@ -4374,9 +4516,11 @@ impl Backups {
                 }
                 continue;
             }
-            if let Err(e) = records::set_key_released(suite, &mark.id).await {
-                tracing::warn!(destination = %mark.id, kind = e.kind(), "an undone add's released key can't be recorded");
-            }
+            self.diagnostics().settled(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.release_key", &mark.id),
+            );
+            self.record_key_released(&mark.id).await;
             self.held_keys
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -4586,7 +4730,10 @@ impl Backups {
             return Ok(());
         }
         let Ok(marks) = records::unseen(self.states.suite()).await else {
-            tracing::warn!("the new backup drives left checking can't be read; the add is refused");
+            tracing::warn!(
+                answered = true,
+                "the new backup drives left checking can't be read; the add is refused"
+            );
             return Err(refused());
         };
         let volumes = [volume.clone()];
@@ -4669,14 +4816,30 @@ impl Backups {
         };
         let (root, repo_id, owned) = (volume.root, repo_id.map(str::to_string), id.to_string());
         if blocking(move || adding::undo(&root, &owned, repo_id.as_deref(), existed)).await {
+            self.new_folder_gone(id);
             Folders::Gone
         } else {
             tracing::warn!(
                 destination = id,
                 "a failed backup drive add couldn't remove its new folder"
             );
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.remove_new_folder", id),
+                "The new folder of a backup drive that couldn't be added is still on the drive.",
+                json!({"destination": id}),
+            );
             Folders::Stay
         }
+    }
+
+    /// The folders the add of `id` made are gone from its drive (QA-114).
+    fn new_folder_gone(&self, id: &str) {
+        self.diagnostics().settled(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.remove_new_folder", id),
+        );
     }
 
     /// Leaves the new drive `id`, its mark kept, to the left drives' retry as `remnant`
@@ -4767,7 +4930,7 @@ impl Backups {
             (_, Err(_)) => Err("io"),
         };
         if let Err(e) = flagged {
-            tracing::error!(destination = %record.id, kind = e, "a backup drive's remove can't be recorded; nothing is removed");
+            tracing::error!(answered = true, destination = %record.id, kind = e, "a backup drive's remove can't be recorded; nothing is removed");
             return Err(ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
                 remove_unrecorded(&record.label),
@@ -4783,9 +4946,10 @@ impl Backups {
                 trace,
             ));
         }
-        if let Err(e) = self.shared.secrets.remove(&entry(&record.id)) {
-            tracing::warn!(destination = %record.id, error = %e.0, "a removed backup destination's password entry couldn't be removed");
-        }
+        self.remove_password(&record.id);
+        // Nothing of an add of this drive is left to undo, nor its mark to record.
+        self.add_undone(&record.id);
+        self.mark_flagged(&record.id);
         // A mark a stopped core left for it goes too, its drive left as it is; one whose add's
         // key isn't released yet stays, flagged, for the start that releases it.
         match marked {

@@ -19,6 +19,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::paths::PathProblem;
 use crate::version::Version;
 
 /// The scheme every ref is written with (map row 20).
@@ -123,22 +124,31 @@ fn name_matches(s: &str, max: usize, first: fn(u8) -> bool, rest: fn(u8) -> bool
     !b.is_empty() && b.len() <= max && first(b[0]) && b[1..].iter().all(|&c| rest(c))
 }
 
+// Why a link or a ref isn't valid never quotes it, nor a part of it: it holds the names of a
+// project, an asset and a file, and a caller that shows or keeps the reason has the text itself.
+
+/// A link's or a ref's version.
+fn version_of(s: &str) -> Result<Version, String> {
+    s.parse()
+        .map_err(|_| "the version is not major.minor.patch".to_string())
+}
+
 /// `<name>@<version>`, with exactly one `@`.
 fn split_version(s: &str) -> Result<(&str, Version), String> {
     let Some((name, version)) = s.split_once('@') else {
-        return Err(format!("`{s}` has no `@<version>`"));
+        return Err("it has no `@<version>`".to_string());
     };
     if version.contains('@') {
-        return Err(format!("`{s}` has more than one `@`"));
+        return Err("it has more than one `@`".to_string());
     }
-    Ok((name, version.parse()?))
+    Ok((name, version_of(version)?))
 }
 
 impl FromStr for LinkRef {
     type Err = String;
 
     fn from_str(s: &str) -> Result<LinkRef, String> {
-        let invalid = |why: &str| format!("`{s}` is not a link: {why}");
+        let invalid = |why: &str| format!("This is not a valid link: {why}.");
         if let Some(n) = s.strip_prefix("style@")
             && !n.is_empty()
             && n.bytes().all(|b| b.is_ascii_digit())
@@ -152,7 +162,9 @@ impl FromStr for LinkRef {
         if let Some(rest) = s.strip_prefix("proj:") {
             let (target, version) = split_version(rest).map_err(|e| invalid(&e))?;
             let Some((slug, asset)) = target.split_once('/') else {
-                return Err(invalid("a `proj:` link names `<slug>/<asset_id>`"));
+                return Err(invalid(
+                    "a `proj:` link names a project slug and an asset id",
+                ));
             };
             if !is_slug(slug) {
                 return Err(invalid("the project slug is not valid"));
@@ -206,12 +218,12 @@ impl FromStr for AssetRef {
     type Err = String;
 
     fn from_str(s: &str) -> Result<AssetRef, String> {
-        let invalid = |why: &str| format!("`{s}` is not a lil:// ref: {why}");
+        let invalid = |why: &str| format!("This is not a valid ref: {why}.");
         let Some(rest) = s
             .strip_prefix(SCHEME)
             .or_else(|| s.strip_prefix(LEGACY_SCHEME))
         else {
-            return Err(invalid("it must start with `lil://`"));
+            return Err(invalid("it doesn't start with the suite's lil scheme"));
         };
         let (body, fragment) = match rest.split_once('#') {
             Some((body, fragment)) => (body, Some(fragment)),
@@ -220,7 +232,9 @@ impl FromStr for AssetRef {
         let mut parts = body.splitn(3, '/');
         let (Some(ws), Some(project), Some(tail)) = (parts.next(), parts.next(), parts.next())
         else {
-            return Err(invalid("it names `<workspace>/<project>/<asset_id>@…`"));
+            return Err(invalid(
+                "it doesn't name a workspace, a project and an asset with its version",
+            ));
         };
         let Some((asset, after)) = tail.split_once('@') else {
             return Err(invalid("it has no `@<version>`"));
@@ -245,12 +259,25 @@ impl FromStr for AssetRef {
                 ));
             }
             let Some((run, file)) = candidate.split_once('/') else {
-                return Err(invalid("a candidate ref names `candidate/<run_id>/<file>`"));
+                return Err(invalid(
+                    "a candidate ref names a run id and a file after `@candidate`",
+                ));
             };
             if !is_run_id(run) {
                 return Err(invalid("the run id is not valid"));
             }
-            crate::paths::check_rel_path(file).map_err(|p| invalid(&p.to_string()))?;
+            crate::paths::check_rel_path(file).map_err(|p| {
+                invalid(match p {
+                    PathProblem::TooLong(_) => "the file's path is too long",
+                    PathProblem::Reserved(_) => "the file's path holds a reserved Windows name",
+                    PathProblem::BadComponent(_) => {
+                        "the file's path holds a part that is not a valid file or folder name"
+                    }
+                    PathProblem::NotRelative => {
+                        "the file's path must be relative to the run's folder and use `/`"
+                    }
+                })
+            })?;
             return Ok(AssetRef::Candidate {
                 ws: ws.into(),
                 project: project.into(),
@@ -259,7 +286,7 @@ impl FromStr for AssetRef {
                 file: file.into(),
             });
         }
-        let version: Version = after.parse().map_err(|e: String| invalid(&e))?;
+        let version = version_of(after).map_err(|e| invalid(&e))?;
         let sha256 = match fragment {
             None => None,
             Some(f) => {
@@ -476,8 +503,17 @@ mod tests {
             // Ruling Q7: no leading zeros.
             "lil://0123456789abcdef/sketchbook/chr_paper_crane@01.0.0".to_string(),
         ];
+        // A reason never holds what was given (`version`, `file` and the like are its own words).
+        let quotes = |why: &str| {
+            [
+                "chr", "Chr", "con.png", "a#b", "1.0", "01.0", "0123", "harbor", "Harbor", "ember",
+            ]
+            .into_iter()
+            .find(|part| why.contains(part))
+        };
         for text in &bad_asset_refs {
-            assert!(text.parse::<AssetRef>().is_err(), "{text} parsed");
+            let why = text.parse::<AssetRef>().expect_err(text);
+            assert_eq!(quotes(&why), None, "{text}: {why}");
         }
         for text in [
             "Chr@1.0.0",
@@ -499,7 +535,8 @@ mod tests {
             "chr@1.00.0",
             "style@99999999999",
         ] {
-            assert!(text.parse::<LinkRef>().is_err(), "{text} parsed");
+            let why = text.parse::<LinkRef>().expect_err(text);
+            assert_eq!(quotes(&why), None, "{text}: {why}");
         }
 
         let long_slug = format!("a{}", "b".repeat(62));

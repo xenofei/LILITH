@@ -364,9 +364,11 @@ function collectionEvent(id, previous, replacedEntryId) {
     return e
 }
 
-// The core's words for a name in use (pipeline/collections.rs name_taken).
+// The core's words for a name in use (pipeline/collections.rs name_taken), after the name the
+// app puts before them from the error's data (lil-qt requests.rs named).
 function nameTaken(name) {
-    return refusal("collection.name_taken", "A saved search or collection is already called " + name + ".")
+    return refusalWith("collection.name_taken", "“" + name + "”: A saved search or collection has this name already.",
+                       {name: name, collection: name})
 }
 
 // lil_protocol::app::ConfirmationView, and `app/confirmations.list`'s answer.
@@ -388,10 +390,24 @@ function confirmationEvent(kind, row) {
 // defaults of lil_schema::suite (every category on, quiet on, auto-pause off, keep-awake on).
 function desktopSettings(over) {
     return Object.assign({notifications: {job_finished: true, job_failed: true, confirmation_waiting: true,
-                                          cap_alert: true, director_decision: true, agent_activity: true},
+                                          cap_alert: true, director_decision: true, agent_activity: true,
+                                          diagnostics: true},
                           quiet_while_fullscreen: true, fullscreen_autopause: false, keep_awake_gpu: true,
                           show_point_and_note: true, keep_awake_available: true,
                           notification_path: {toasts: "ready", shortcut: "ok", handlers: "ok"}}, over || {})
+}
+
+// lil_core::diagnostics::Health: what `diagnostics.health` answers (and a `diagnostics` `health`
+// event's fields), on the file and with nothing wrong, with `over` merged in.
+function diagnosticsHealth(over) {
+    const beat = (id, interval) => ({id: id, last_run: "2026-12-20T10:00:00.000Z", interval_s: interval, late: false})
+    return Object.assign({dropped: {client_queue_full: 0, payload_too_large: 0, store_queue_full: 0},
+                          unknown_kinds: 0, store_write_failures: 0,
+                          store_bytes: 12300000, store_cap: 100000000,
+                          pinned_bytes: 1500000, pinned_cap: 50000000,
+                          heartbeats: [beat("disk_filling", 60), beat("git_floor", 21600),
+                                       beat("ui:image/frozen_interface", 600)],
+                          clock_jumps: 0, store: "ok"}, over || {})
 }
 
 // The `desktop` topic's `{kind: "settings", settings}` (lil_core::desktop).
@@ -695,8 +711,8 @@ function trashFacts(dependents, total, versions, locked, lockedTotal) {
 // `store.hash_conflict` (asset_tools.rs restore_files), `manifest.needs_repair` (store/write.rs
 // StoreError::NeedsRepair), `asset.in_use` (ASSET_IN_USE_MESSAGE, `data {by}`).
 function restoreVersionExists(id, version) {
-    return refusal("version.exists", "Version " + version + " of `" + id + "` has a folder already (`v" + version
-                   + "/`); confirm another bump.")
+    return refusal("version.exists", "Version " + version + " of `" + id + "` has a folder already; confirm another "
+                   + "bump. The folder: `v" + version + "/`")
 }
 
 function repairNotNeeded() {
@@ -705,14 +721,15 @@ function repairNotNeeded() {
 }
 
 function hashConflict(project, id, version) {
-    return refusal("store.hash_conflict", "`projects/" + project + "/assets/" + id + "/v" + version + "/a.png` "
-                   + "can't be read: the sealed version " + version + " was changed outside LILITH, so it can't be "
-                   + "restored as it was.")
+    return refusal("store.hash_conflict", "The sealed version " + version + " was changed outside LILITH, so it can't "
+                   + "be restored as it was; a file can't be read: `projects/" + project + "/assets/" + id + "/v"
+                   + version + "/a.png`")
 }
 
 function needsRepair(project, id, version) {
-    return refusal("manifest.needs_repair", "`projects/" + project + "/assets/" + id + "/v" + version
-                   + "/manifest.snapshot.json` needs repair: it can't be edited as a manifest, so it was left as it is")
+    const path = "projects/" + project + "/assets/" + id + "/v" + version + "/manifest.snapshot.json"
+    return refusalWith("manifest.needs_repair", "a manifest needs repair: it can't be edited as one, so it was left as "
+                       + "it is: `" + path + "`", {path: path})
 }
 
 function inUse() {
@@ -784,10 +801,12 @@ function resolvedOutside() {
     return resolved("outside")
 }
 
-// The refusals, each in the core's words and with its `data` (projects/resolve.rs).
+// The refusals, each in the core's words and with its `data` (projects/resolve.rs); one whose data
+// names an asset or a ref comes with that before it (lil-qt requests.rs named).
 function hashMismatch(ref, name, version, redirectedFrom) {
-    return refusalWith("ref.hash_mismatch", "The ref names " + name + "@" + version + " with a content hash that version "
-                       + "doesn't have: it was renumbered or its files changed. asset.get lists its versions with their hashes.",
+    return refusalWith("ref.hash_mismatch", "Ref " + ref + ": The ref names a version with a content hash that "
+                       + "version doesn't have: it was renumbered or its files changed. asset.get lists its versions with their hashes. The "
+                       + "version: " + name + "@" + version,
                        {ref: ref, expected: "a".repeat(64), found: "b".repeat(64), redirected_from: redirectedFrom || []})
 }
 
@@ -797,23 +816,25 @@ function assetTrashed(entryId) {
 }
 
 function assetUnknownName(project, id) {
-    return refusalWith("asset.unknown", "There is no asset `" + id + "` in the project `" + project + "`, no redirect from "
-                       + "it and nothing of it in the trash; assets.query lists the assets there are.",
+    return refusalWith("asset.unknown", "Asset " + project + "/" + id + ": There is no such asset in this project, no "
+                       + "redirect from it and nothing of it in the trash; assets.query lists the assets there are.",
                        {project: project, asset_id: id})
 }
 
 function redirectBroken(from, to) {
-    return refusalWith("ref.redirect_broken", "The redirect for " + from + " leads nowhere: " + to + " has no folder and "
-                       + "nothing of it is in the trash.", {chain: [from, to], reason: "target_missing", to: to})
+    return refusalWith("ref.redirect_broken", "A redirect leads nowhere: its chain ends at a name with no asset folder "
+                       + "that isn't in the trash. The chain: " + from + " → " + to,
+                       {chain: [from, to], reason: "target_missing", to: to})
 }
 
 function refInvalid(ref, why) {
-    return refusalWith("ref.invalid", why, {ref: ref})
+    return refusalWith("ref.invalid", "Ref " + ref + ": " + why, {ref: ref})
 }
 
 function redirectsNeedRepair(why) {
-    return refusalWith("manifest.needs_repair", "registry/redirects.yaml needs repair: " + why + ". No ref can be "
-                       + "resolved through it until it is fixed by hand (or taken back from git); project.status lists it.",
+    return refusalWith("manifest.needs_repair", "The redirects file needs repair: no ref can be resolved through it "
+                       + "until it is fixed by hand (or taken back from git); project.status lists it: "
+                       + "registry/redirects.yaml\n" + why,
                        {path: "registry/redirects.yaml", why: why})
 }
 
@@ -1005,4 +1026,137 @@ const restoreRefusals = {
 function restoreRefusal(which) {
     const r = restoreRefusals[which]
     return refusal(r[0], r[1])
+}
+
+// lil_core::diagnostics::Finding, as `diagnostics.findings` lists it and `diagnostics.finding`
+// answers it (findings.rs): an open finding at the core, new, once, with `over` merged in.
+// `explanation` is the code's page (the core fills it in from lil_protocol::explanations; the panel
+// reads pages through Core.explanationPage, so here it is left empty).
+function finding(over) {
+    return Object.assign({id: "F-0a1b2c", code: "store.orphan", place: "workspace:0123456789abcdef", state: "new",
+                          needs_you: true, first_at: "2026-12-20T09:00:00.000Z", last_at: "2026-12-20T10:00:00.000Z",
+                          occurrences: 1, causes: [], explanation: null}, over || {})
+}
+
+// One of a finding's fixes, as `diagnostics.finding`'s `fixes` names it (fixes.rs FixOffer): `undo`
+// is "none", "nothing" or "undoable".
+function fixOffer(id, label, asks, undo) {
+    return {id: id, label: label, asks: asks, undo: undo}
+}
+
+// `diagnostics.finding`'s answer (tools.rs FindingAnswer) for `f`, with `over` merged in: its
+// occurrences, no fix runs, no known issue, "what changed" with no earlier good run, and `fixes`.
+function findingDetail(f, fixes, over) {
+    return Object.assign({finding: f,
+                          occurrences: [{finding: f.id, at: f.last_at, seq: 1, message: "Something went wrong.", repeats: 1}],
+                          what_changed: {against: null, fields: [], reason: "no_earlier_good_run"},
+                          fixes: fixes || []}, over || {})
+}
+
+// A fix run (fixes.rs FixRun): `result` "done", "failed" or "undone".
+function fixRun(id, findingId, fix, result) {
+    return {id: id, finding: findingId, fix: fix, at: "2026-12-20T10:05:00.000Z", result: result}
+}
+
+// One `diagnostics.checks` row (checks.rs CheckInfo), with `over` merged in; `suggestion` only
+// while its last run is `info` and an offer completes it.
+function checkInfo(over) {
+    return Object.assign({id: "claude.rules", code: "check.claude.rules", runs: "start", needs_engine: false,
+                          interval_s: 21600, last_run: "2026-12-20T10:00:00.000Z", state: "ok"}, over || {})
+}
+
+// The suggestion the `claude.rules` check makes while its last run is `info` (fixes.rs
+// Suggestion; the text and the offer as the core gives them).
+function claudeRulesSuggestion() {
+    return {text: "Claude Code is missing permission rules for the suite's tools in this workspace, so it asks you before it uses them.",
+            fix: fixOffer("claude_rules", "Add the Claude Code rules", true, "none")}
+}
+
+// The quiet panel's findings as the grabs and the owner-facing words test show them: one at the
+// core that doesn't need you, ComfyUI out of memory come back, an orphan at a workspace with the
+// workspace's orphans check it caused, and the Git floor check snoozed.
+function quietFindings() {
+    return [
+        finding({id: "F-0a1b2e", code: "confirm.denied", place: "process:lil-core", needs_you: false, state: "ongoing"}),
+        finding({id: "F-0a1b30", code: "comfyui.out_of_memory", place: "engine:comfyui", state: "came_back", occurrences: 4}),
+        finding(),
+        finding({id: "F-0a1b2f", code: "check.workspace.orphans", place: "check:workspace.orphans", caused_by: "F-0a1b2c"}),
+        finding({id: "F-0a1b2d", code: "check.git_floor", place: "check:git_floor", state: "snoozed",
+                 snoozed_until: "2026-12-21T10:00:00.000Z", occurrences: 2})
+    ]
+}
+
+// `workspaces.list`'s rows (workspace_tools.rs) for the quiet findings' workspace.
+function quietWorkspaces() {
+    return [{id: "0123456789abcdef", path: "D:/art/sketchbook", name: "Sketchbook", default: true, served: true, missing: false}]
+}
+
+// Findings at places the core doesn't look at any more (findings.rs, "Not checked any more"): a
+// workspace that is neither open nor the default, a drive that holds none of the folders, and a
+// backup drive that was removed.
+function notCheckedFindings() {
+    return [
+        finding({id: "F-0a1b40", place: "workspace:fedcba9876543210", state: "ongoing", not_checked: true}),
+        finding({id: "F-0a1b41", code: "disk.filling", place: "volume:0a1b2c3d-0000-4000-8000-00000000000a", not_checked: true}),
+        finding({id: "F-0a1b42", code: "check.backup.drive", place: "check:backup.drive.dst_0a1b2c3d", not_checked: true})
+    ]
+}
+
+// `workspaces.list`'s rows with the workspace of those findings.
+function workspacesWithAnOldOne() {
+    return quietWorkspaces().concat([{id: "fedcba9876543210", path: "D:/art/harbor", name: "Harbor", default: false,
+                                      served: false, missing: false}])
+}
+
+// `diagnostics.finding`'s answer for the quiet findings' orphan (`f`): its two fixes, one occurrence
+// and what changed since the last run that worked.
+function quietDetail(f) {
+    return findingDetail(f, [fixOffer("orphan_put_back", "Put the orphan back", false, "undoable"),
+                             fixOffer("orphan_trash", "Move the orphan to the trash", true, "undoable")], {
+        occurrences: [{finding: f.id, at: "2026-12-20T10:00:00.000Z", seq: 1, repeats: 1,
+                       message: "A file in the workspace isn't in any asset: projects/sketchbook/stray.png"}],
+        what_changed: {against: {kind: "core_start", key: "s", ended: "2026-12-19T18:00:00.000Z"},
+                       fields: [{field: "suite.version", change: "changed", was: "0.4.0", now: "0.5.0"}]}})
+}
+
+// What the Suggested setup's confirmation says it will do, as the core words it
+// (doctor_tools.rs claude_rules_will) for a build without the test channel's tools, its default
+// workspace "Sketchbook" in D:\art\sketchbook.
+function claudeRulesWill() {
+    return "Add the Claude Code rules. It adds permission rules for the suite's tools to the Claude Code settings of "
+        + "the default workspace \"Sketchbook\", in the file D:\\art\\sketchbook\\.claude\\settings.json. Claude Code may use "
+        + "without asking 79 tools: "
+        + "asset (accept move, collect, deprecate, get, get version, import, make independent, mark, pin input, request signoff, "
+        + "restore version, signoff); assets (query); caps (get); collection (get, save); collections (list); desktop (get); "
+        + "diagnostics (bundle, check run, checks, clear thumbs, dismiss, events, finding, findings, fix, health, mark fixed, "
+        + "recent, seen, snooze, thumbs, undo); doc (list open); engines (environment, start, status); handlers (for); "
+        + "inbox (dismiss, keep, list); job (cancel, estimate, move, retry, wait); jobs (list); lilref (write); models (report); "
+        + "note (add, remove, update); notify (claude code); orphan (put back); project (context, create, set status, status); "
+        + "projects (list); ref (resolve); resource (get, list, save); telemetry (energy, jobs, series, snapshot); "
+        + "trash (list, restore); ui (show); usage (summary); watch (notify); workspace (create, doctor, set default); "
+        + "workspaces (list); the suite's status; opening things in another app. It asks you each time before using 7 tools: "
+        + "asset (trash); collection (delete); engines (comfyui install node, restart, stop); orphan (trash); resource (delete). "
+        + "Each rule is added under both names Claude Code gives the suite's tools. Your own rules and everything else in the "
+        + "file are kept, and your user-level Claude Code settings are not touched. Nothing changes unless you approve."
+}
+
+// The arguments `diagnostics.fix` sends with a finding's fix that asks first (fixes.rs
+// Diagnostics::ask): the finding, the fix and what it will do, in the core's words.
+function fixAskArguments(findingId, fix, will) {
+    return {finding: findingId, fix: fix, will: will}
+}
+
+// What "Move the orphan to the trash" says it will do (fixes.rs, the orphans' scope), for one
+// orphan of the workspace "Sketchbook" in D:\art\sketchbook.
+function orphanTrashWill() {
+    return "Move the orphan to the trash. It moves 1 orphan of the workspace \"Sketchbook\" in the folder "
+        + "D:\\art\\sketchbook to the workspace trash, from where it can be restored: "
+        + "projects/sketchbook/assets/chr_paper_crane/candidates/r_stray."
+}
+
+// What "Restart the core" says it will do while jobs are queued or running (fixes.rs RestartCore,
+// RestartByDrain::interrupts).
+function restartCoreWill() {
+    return "Restart the core. What the core is running is interrupted and not run again: the queued and running "
+        + "jobs. Open documents keep working and keep autosaving; AI and workspace actions wait until the core is back."
 }

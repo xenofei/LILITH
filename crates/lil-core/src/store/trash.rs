@@ -40,8 +40,16 @@
 //! - purges the entries whose `purge_after` has passed. This purge is one of the only hard
 //!   deletes in `lil-core` (CORE-110), with stale temps and settled backups, empty staging
 //!   handles, a failed seal's own copies and the index rebuild. `fsops::remove_dir_all` clears
-//!   the read-only attribute first, so a sealed payload is purged too. An entry whose record
-//!   can't be read, or is a cloud-only placeholder (never downloaded), is kept;
+//!   the read-only attribute first, so a sealed payload is purged too. An entry's `payload`
+//!   is first renamed to `payload.purging` in one step, retried while a file in it is held
+//!   (`Store::fs_retry_move`); until it is, the entry stays whole and restorable. From then on
+//!   the entry is being purged: not listed, not restorable (so no restore brings back part of
+//!   it), and finished by the next pass if this one stops. The renamed folder goes, then any
+//!   stray file in the entry folder, and `restore.json` last, only once the rest is gone: the
+//!   record is the entry's commit marker, so a purge stopped part-way leaves an entry that the
+//!   next pass still finds. A folder an older purge left with neither record nor payload is
+//!   removed once its day is 30 days past. An entry whose record can't be read, or is a cloud-only placeholder (never
+//!   downloaded), is kept;
 //! - moves the folders of `rejected` runs to the trash 90 days after their version's sign-off
 //!   date, unless `pinned` (CORE-032), and records `trashed_utc` on the run with
 //!   `edit_manifest` (the one change I5 allows on a signed-off run). A run's sign-off date is
@@ -58,20 +66,22 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lil_protocol::codes;
 use lil_schema::{CandidateRun, Manifest, ManifestView, Version};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::order::{list, version_folder};
-use super::paths::{Writer, WsPath, alias_shaped, instruction_ok, path_key, writable};
+use super::paths::{Writer, WsPath, alias_shaped, instruction_ok, long_rel, path_key, writable};
 use super::versions::{SNAPSHOT, files_under, instruction_entry, set_readonly_all};
 use super::write::{
     ChangeKind, Seen, Store, StoreError, StoreEvent, blocking, hash_file, link_refused, read_all,
     see,
 };
+use crate::events::{Op, PlacedSink};
 use lil_platform::fs::Probe;
 
 /// Days a trash entry is kept before it is purged (ARCH-058, CORE-037).
@@ -82,12 +92,20 @@ pub const REJECTED_KEEP_DAYS: i64 = 90;
 pub const TRASH_DIR: &str = ".trash";
 /// The `reason` of a whole asset moved to the trash by `asset.trash` (CORE-157).
 pub const ASSET_TRASH_REASON: &str = "asset.trash";
+/// The `reason` of an orphan moved to the trash (`orphan.trash`, CORE-038). With it, an entry
+/// whose `original_path` is an orphaned staging entry ([`Store::trash_staging_orphan`]) is
+/// restored to exactly that path, the one exception to the data folder refusal.
+pub const ORPHAN_TRASH_REASON: &str = "orphan.trash";
 /// A transform of a restored file's bytes ([`Store::trash_restore_to`]): a resource's new id
 /// written inside the file (CORE-037). Its `Err` refuses the restore with `params.invalid`.
 pub type RestoreRewrite = std::sync::Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 /// The record beside each entry's payload.
 pub(super) const RECORD: &str = "restore.json";
 pub(super) const PAYLOAD: &str = "payload";
+/// The name a purge renames an entry's `payload` folder to before it deletes it: an entry
+/// holding it is being purged, so it is neither listed nor restorable, and the next pass
+/// finishes it.
+pub(super) const PURGING: &str = "payload.purging";
 pub(super) const DAY: i64 = 86_400;
 
 /// A trash entry's `restore.json` (Appendix E "Workspace areas").
@@ -153,6 +171,9 @@ pub(super) struct Entry {
     pub(super) dir: PathBuf,
     pub(super) day: PathBuf,
     pub(super) record: TrashRecord,
+    /// Its payload was renamed to [`PURGING`]: a purge began and stopped before the end. It
+    /// isn't listed or restorable; the next maintenance pass finishes it.
+    pub(super) purging: bool,
 }
 
 /// Unix seconds of a `YYYY-MM-DD` date (the first ten characters of `s`), at 00:00 UTC.
@@ -238,11 +259,12 @@ pub(super) fn refuse_link_at(trash: &Path, probe: &dyn Probe) -> io::Result<()> 
             .reparse_tag(trash)?
             .is_some_and(lil_platform::fs::is_name_surrogate)
     {
-        tracing::warn!(trash = %trash.display(), "a folder in the trash path is a link, so the trash is not used; remove the link");
+        tracing::warn!(answered = true, trash = %trash.display(), "a folder in the trash path is a link, so the trash is not used; remove the link");
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{} is a link, so the trash is not used; remove the link",
+                "a folder in the trash path is a link, so the trash is not used; remove the \
+                 link: {}",
                 trash.display()
             ),
         ));
@@ -252,8 +274,13 @@ pub(super) fn refuse_link_at(trash: &Path, probe: &dyn Probe) -> io::Result<()> 
 
 /// Every entry under `<root>\.trash` whose `restore.json` parses. Links are never followed,
 /// and each `restore.json` goes through `probe.identity` first: a cloud-only placeholder (or a
-/// link) is skipped, never read, so listing the trash never downloads anything.
-pub(super) fn entries(root: &Path, probe: &dyn Probe) -> io::Result<Vec<Entry>> {
+/// link) is skipped, never read, so listing the trash never downloads anything. An entry
+/// skipped is reported to `diagnostics` (`store.file_unusable`).
+pub(super) fn entries(
+    root: &Path,
+    probe: &dyn Probe,
+    diagnostics: &PlacedSink,
+) -> io::Result<Vec<Entry>> {
     refuse_linked_trash(root, probe)?;
     let mut found = Vec::new();
     for day in list(&root.join(TRASH_DIR))?
@@ -262,22 +289,44 @@ pub(super) fn entries(root: &Path, probe: &dyn Probe) -> io::Result<Vec<Entry>> 
     {
         for entry in list(&day.path)?.into_iter().filter(|e| e.folder) {
             let record = entry.path.join(RECORD);
+            // Each entry's record is its own place's subject, so a pass is a good run of
+            // reading that one record (QA-114).
+            let diagnostics = diagnostics.file(&record.to_string_lossy());
             let parsed = match see(probe, &record, read_all) {
                 Ok(Seen::Found(bytes)) => serde_json::from_slice::<TrashRecord>(&bytes).ok(),
                 Ok(Seen::Placeholder) => {
                     tracing::warn!(entry = %entry.path.display(), "a trash entry whose restore.json is cloud-only is skipped; make it available offline to list it");
+                    diagnostics.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        Op::of("trash.read_record"),
+                        &format!("A trash entry's {RECORD} is only in the cloud, so the entry isn't listed; make it available offline to list it."),
+                        json!({"entry": entry.name}),
+                    );
                     continue;
                 }
                 _ => None,
             };
             match parsed {
-                Some(record) => found.push(Entry {
-                    dir: entry.path,
-                    day: day.path.clone(),
-                    record,
-                }),
+                Some(record) => {
+                    diagnostics.passed(&codes::STORE_FILE_UNUSABLE, Op::of("trash.read_record"));
+                    found.push(Entry {
+                        purging: lil_platform::fs::attributes(&entry.path.join(PURGING)).is_ok(),
+                        dir: entry.path,
+                        day: day.path.clone(),
+                        record,
+                    });
+                }
+                None if husk(&entry.path) => {
+                    tracing::debug!(entry = %entry.path.display(), "a trash entry folder with neither record nor payload is left for the purge");
+                }
                 None => {
                     tracing::warn!(entry = %entry.path.display(), "a trash entry without a readable restore.json is kept as it is");
+                    diagnostics.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        Op::of("trash.read_record"),
+                        &format!("A trash entry has no {RECORD} that can be read, so it isn't listed and is kept as it is."),
+                        json!({"entry": entry.name}),
+                    );
                 }
             }
         }
@@ -290,12 +339,22 @@ pub(super) fn entries(root: &Path, probe: &dyn Probe) -> io::Result<Vec<Entry>> 
 
 /// Whether `rel` is in a sealed version folder, `projects/<p>/assets/<a>/v<semver>/…`, or is
 /// that folder.
-fn in_version_folder(rel: &WsPath) -> bool {
+pub fn in_version_folder(rel: &WsPath) -> bool {
     let parts: Vec<&str> = rel.as_str().split('/').collect();
     parts.len() >= 5
         && parts[0].eq_ignore_ascii_case("projects")
         && parts[2].eq_ignore_ascii_case("assets")
         && version_folder(parts[4]).is_some()
+}
+
+/// The name of the staging entry `rel` is: `.lilith/staging/<name>` (the data folder's name in
+/// either case), else `None`.
+pub fn staging_entry(rel: &WsPath) -> Option<&str> {
+    let parts: Vec<&str> = rel.as_str().split('/').collect();
+    (parts.len() == 3
+        && parts[0].eq_ignore_ascii_case(lil_platform::names::WORKSPACE_DIR)
+        && parts[1].eq_ignore_ascii_case("staging"))
+    .then(|| rel.as_str().rsplit('/').next().unwrap_or_default())
 }
 
 /// The path `name` in `original`'s folder ("restore as…", CORE-037): one path component.
@@ -341,13 +400,16 @@ fn folder_manifest(probe: &dyn Probe, dir: &Path, ids: &[&str]) -> Option<Manife
 /// file in a version folder that the manifest's `hashes` lists is made read-only only when its
 /// SHA-256 matches; any other file in a version folder (the snapshot, a legacy version's) is
 /// made read-only as every restored sealed file is. `restored` is the folder's
-/// workspace-relative path, `ids` the asset ids its manifest may be named after.
+/// workspace-relative path, `ids` the asset ids its manifest may be named after. A file whose
+/// hash doesn't match is reported, not an error; whether one was is the answer.
 fn reseal_asset_folder(
     probe: &dyn Probe,
     dir: &Path,
     restored: &WsPath,
     ids: &[&str],
-) -> io::Result<()> {
+    diagnostics: &PlacedSink,
+) -> io::Result<bool> {
+    let mut left_out = false;
     let hashes = folder_manifest(probe, dir, ids)
         .map(|v| v.hashes)
         .unwrap_or_default();
@@ -367,13 +429,24 @@ fn reseal_asset_folder(
             };
             if found.as_deref() != Some(want.as_str()) {
                 tracing::warn!(path = %rel, "a restored sealed file doesn't match its recorded hash; it isn't made read-only");
+                diagnostics.report(
+                    &codes::STORE_SEAL_FAILED,
+                    Op::new(RESEAL, restored.as_str()),
+                    "A sealed file restored from the trash doesn't match the hash its manifest records, so it isn't made read-only again.",
+                    json!({"path": rel.as_str()}),
+                );
+                left_out = true;
                 continue;
             }
         }
         fsops::set_readonly(&file, true)?;
     }
-    Ok(())
+    Ok(left_out)
 }
+
+/// The re-seal of a restore's sealed files, keyed on the path restored (QA-114): a restore
+/// re-seals what it restored once, so its one clean re-seal settles that path.
+const RESEAL: &str = "trash.restore.reseal";
 
 /// The sign-off date (Unix seconds) that starts a rejected run's 90 days (module docs).
 /// `overridden` adds the sign-offs whose runs' records an override replaced, as (version,
@@ -445,11 +518,58 @@ pub(super) fn drop_rewritten_entry(payload: &Path, dir: &Path, day: &Path) -> io
     drop_empty_entry(dir, day)
 }
 
-/// The purge of one entry: its whole folder, then the day's when that is empty (CORE-110).
-///
-/// The trash path is checked for links again right before the delete (`.trash`, the day and the
-/// entry folder), so a link made since the entries were listed is never followed.
+/// The purge of one entry (CORE-110): [`purge_payload`], then [`finish_purge`], in one try.
 pub(super) fn purge_entry(
+    root: &Path,
+    probe: &dyn Probe,
+    dir: &Path,
+    day: &Path,
+) -> io::Result<()> {
+    purge_payload(root, probe, dir, day)?;
+    finish_purge(root, probe, dir, day)
+}
+
+/// A purge's first step: the entry's `payload` folder is renamed to [`PURGING`] in one step,
+/// then that folder is deleted (either already gone is fine). A file held in the payload makes
+/// the rename fail, and the entry stays whole: listed and restorable. Once renamed, the entry
+/// is being purged: no longer listed or restorable, so a restore can never bring back part of
+/// it, and a delete that stops part-way is finished by the next pass. The record stays either
+/// way.
+///
+/// The trash path is checked for links again right before the delete (`.trash`, the day, the
+/// entry folder, its `payload` and the renamed folder), so a link made since the entries were
+/// listed is never followed.
+pub(super) fn purge_payload(
+    root: &Path,
+    probe: &dyn Probe,
+    dir: &Path,
+    day: &Path,
+) -> io::Result<()> {
+    let (payload, purging) = (dir.join(PAYLOAD), dir.join(PURGING));
+    refuse_linked_trash(root, probe)?;
+    refuse_link_at(day, probe)?;
+    refuse_link_at(dir, probe)?;
+    refuse_link_at(&payload, probe)?;
+    refuse_link_at(&purging, probe)?;
+    match lil_platform::fs::attributes(&payload) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => fsops::move_new(&payload, &purging)?,
+    }
+    match fsops::remove_dir_all(&purging) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+/// A purge's last step, once [`purge_payload`] is done: anything else left in the entry folder
+/// (a stray temp; a stray link goes itself, never followed), then the record, the entry's
+/// commit marker, then the empty entry folder and the day's folder when that is empty. It is
+/// refused while the payload is still there, so the record never goes before the payload,
+/// whatever order the folder lists them in; and a stray file that can't be removed leaves the
+/// record too, so the entry is still listed and the next pass purges it. A record already gone
+/// (a [`husk`]) is fine. The links are checked again as in [`purge_payload`].
+pub(super) fn finish_purge(
     root: &Path,
     probe: &dyn Probe,
     dir: &Path,
@@ -458,9 +578,137 @@ pub(super) fn purge_entry(
     refuse_linked_trash(root, probe)?;
     refuse_link_at(day, probe)?;
     refuse_link_at(dir, probe)?;
-    fsops::remove_dir_all(dir)?;
+    for payload in [PAYLOAD, PURGING] {
+        match lil_platform::fs::attributes(&dir.join(payload)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "the payload of {} is still there, so its {RECORD} stays",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    const DIRECTORY: u32 = 0x10; // FILE_ATTRIBUTE_DIRECTORY
+    for left in list(dir)? {
+        if left.name.eq_ignore_ascii_case(RECORD) {
+            continue;
+        }
+        if left.folder {
+            fsops::remove_dir_all(&left.path)?;
+        } else if lil_platform::fs::attributes(&left.path)? & DIRECTORY != 0 {
+            // A linked folder (a junction, a directory symbolic link): the link itself goes,
+            // and what it points to is never followed.
+            fsops::remove_empty_dir(&left.path)?;
+        } else {
+            fsops::remove_file(&left.path)?;
+        }
+    }
+    match fsops::remove_file(&dir.join(RECORD)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fsops::remove_empty_dir(dir)?;
     remove_if_empty(day);
     Ok(())
+}
+
+/// The operation that purges one entry, keyed on its entry id: an entry purged is gone for
+/// good, so that one success settles it.
+pub(super) const PURGE: &str = "trash.purge";
+
+/// The operation that lists the trash for husks, whole.
+const LIST_HUSKS: &str = "trash.list_husks";
+
+/// The operation that removes one husk, keyed on its entry id: a husk removed is gone for good,
+/// so that one success settles it.
+const CLEAR_HUSK: &str = "trash.clear_husk";
+
+/// Reports what [`clear_husks`] met (`core.upkeep_failed`): a trash it couldn't list, or a husk
+/// it couldn't remove, is logged and reported, and the next pass tries again; a trash listed
+/// passes its operation, and a husk removed settles its own.
+pub(super) fn report_husks(
+    diagnostics: &PlacedSink,
+    husks: io::Result<Vec<(String, io::Result<()>)>>,
+) {
+    let husks = match husks {
+        Ok(husks) => husks,
+        Err(e) => {
+            tracing::warn!(error = %e, "the trash couldn't be searched for entry folders left without their record; the next run tries again");
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of(LIST_HUSKS),
+                &format!("The trash couldn't be searched for entry folders left without their record; the next upkeep tries again: {e}"),
+                json!({}),
+            );
+            return;
+        }
+    };
+    diagnostics.passed(&codes::CORE_UPKEEP_FAILED, Op::of(LIST_HUSKS));
+    for (entry, cleared) in husks {
+        match cleared {
+            Ok(()) => {
+                diagnostics.settled(&codes::CORE_UPKEEP_FAILED, Op::new(CLEAR_HUSK, &entry));
+            }
+            Err(e) => {
+                tracing::warn!(entry, error = %e, "a trash entry folder left without its record couldn't be removed; the next run tries again");
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new(CLEAR_HUSK, &entry),
+                    &format!("A trash entry folder left without its record couldn't be removed; the next upkeep tries again: {e}"),
+                    json!({"entry": entry}),
+                );
+            }
+        }
+    }
+}
+
+/// Whether the entry folder `dir` is a husk: neither its record nor its payload is there. A
+/// purge that stopped after the record went (before the record was the last file to go) left
+/// such folders; they are never listed, and [`clear_husks`] removes them.
+fn husk(dir: &Path) -> bool {
+    let gone = |name: &str| {
+        lil_platform::fs::attributes(&dir.join(name))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    gone(RECORD) && gone(PAYLOAD)
+}
+
+/// Removes the husks (no record, no payload) among the entry folders under `<root>\.trash`
+/// whose day is at least [`TRASH_KEEP_DAYS`] before `now_utc`, so a folder whose entry is still
+/// being made today is never one of them. Returns each one met, by its entry id, with whether
+/// it was removed; one that wasn't is tried again by the next pass.
+///
+/// # Errors
+/// When the trash can't be listed.
+pub(super) fn clear_husks(
+    root: &Path,
+    probe: &dyn Probe,
+    now_utc: i64,
+) -> io::Result<Vec<(String, io::Result<()>)>> {
+    refuse_linked_trash(root, probe)?;
+    let mut husks = Vec::new();
+    for day in list(&root.join(TRASH_DIR))?
+        .into_iter()
+        .filter(|d| d.folder)
+    {
+        if parse_date(&day.name).is_none_or(|d| d + TRASH_KEEP_DAYS * DAY > now_utc) {
+            continue;
+        }
+        for entry in list(&day.path)?.into_iter().filter(|e| e.folder) {
+            if !is_entry_id(&entry.name) || !husk(&entry.path) {
+                continue;
+            }
+            let cleared = purge_payload(root, probe, &entry.path, &day.path)
+                .and_then(|()| finish_purge(root, probe, &entry.path, &day.path));
+            if cleared.is_ok() {
+                tracing::info!(entry = %entry.name, "a trash entry left without its record removed");
+            }
+            husks.push((entry.name, cleared));
+        }
+    }
+    Ok(husks)
 }
 
 impl Store {
@@ -506,6 +754,69 @@ impl Store {
         self.refuse_links(rel).await?;
         self.git_gate().wait_clear(GIT_WAIT).await?;
         self.trash_now(rel, reason).await
+    }
+
+    /// Moves the orphaned staging entry `rel` to the trash with [`ORPHAN_TRASH_REASON`]
+    /// (CORE-038): `.lilith/staging/<name>`, a stray staging handle or a `seal-*` folder, that
+    /// no live handle of this store holds ([`Store::orphans`] lists it). [`Store::trash`]
+    /// refuses the workspace data folder; this is the one narrow way into it, and its entry is
+    /// restored to exactly `rel`, never over anything ([`Store::trash_restore_to`]).
+    ///
+    /// # Errors
+    /// `workspace.read_only`; `store.path_invalid` for any other path, a live handle, or a
+    /// link; `store.git_busy`; `store.io` when there is nothing at `rel` or the move fails.
+    pub async fn trash_staging_orphan(&self, rel: &WsPath) -> Result<TrashRecord, StoreError> {
+        self.writable_store()?;
+        let refused = |why: &str| StoreError::PathInvalid {
+            path: rel.as_str().to_string(),
+            why: why.to_string(),
+        };
+        // By its long name: an 8.3 alias of a live handle names the same folder.
+        let long = self.long_staging_entry(rel).await?;
+        // A handle is never issued over an existing entry (it is made with a new folder), so
+        // an entry that isn't live now can't become live.
+        if self.staging_live(rel, &long) {
+            return Err(refused("a live staging handle holds it"));
+        }
+        self.refuse_links(&long).await?;
+        self.git_gate().wait_clear(GIT_WAIT).await?;
+        self.trash_now(&long, ORPHAN_TRASH_REASON).await
+    }
+
+    /// The long form of the staging entry `rel` (every 8.3 short component expanded), itself a
+    /// staging entry ([`staging_entry`]).
+    ///
+    /// # Errors
+    /// `store.path_invalid` when `rel` is no staging entry, or its long form can't be read or
+    /// isn't one (fail closed).
+    async fn long_staging_entry(&self, rel: &WsPath) -> Result<WsPath, StoreError> {
+        let refused = |why: String| StoreError::PathInvalid {
+            path: rel.as_str().to_string(),
+            why,
+        };
+        if staging_entry(rel).is_none() {
+            return Err(refused(
+                "it is no entry of the workspace's staging folder".to_string(),
+            ));
+        }
+        let (root, owned, probe) = (self.root().to_path_buf(), rel.clone(), self.probe().clone());
+        let long = blocking(move || Ok(long_rel(&root, &owned, &|p| probe.long_form(p))))
+            .await
+            .map_err(|e| refused(format!("its long form can't be read: {e}")))??;
+        if staging_entry(&long).is_none() {
+            return Err(refused(format!(
+                "its long form {long} is no entry of the workspace's staging folder"
+            )));
+        }
+        Ok(long)
+    }
+
+    /// Whether a live staging handle holds the staging entry `rel`, by its name or by `long`'s.
+    fn staging_live(&self, rel: &WsPath, long: &WsPath) -> bool {
+        [rel, long]
+            .iter()
+            .filter_map(|r| staging_entry(r))
+            .any(|name| self.is_live(name))
     }
 
     /// Ruling P3-R7: `store.locked` when a manifest `locks` entry (CORE-035) and `long`, the
@@ -629,7 +940,7 @@ impl Store {
         .await
         .map_err(|e| StoreError::io(rel, &e))?;
         if let Some(entry) = conflict {
-            tracing::warn!(path = %rel, entry = %entry, "a locks entry with an 8.3 alias that names nothing on disk could name this path once restored; the restore is refused");
+            tracing::warn!(answered = true, path = %rel, entry = %entry, "a locks entry with an 8.3 alias that names nothing on disk could name this path once restored; the restore is refused");
             return Err(StoreError::Locked(rel.clone()));
         }
         Ok(())
@@ -669,7 +980,7 @@ impl Store {
                 .ok()
                 .and_then(|t| Manifest::parse(t).ok())
             else {
-                tracing::warn!(manifest = %manifest, "a manifest that doesn't parse; its locks aren't known, so its folder isn't trashed");
+                tracing::warn!(answered = true, manifest = %manifest, "a manifest that doesn't parse; its locks aren't known, so its folder isn't trashed");
                 return Err(StoreError::LocksUnreadable(manifest));
             };
             found.push((manifest, m.view().locks));
@@ -706,7 +1017,8 @@ impl Store {
         .map_err(|e| StoreError::io(&at, &e))
     }
 
-    /// [`Store::trash`] after its checks.
+    /// [`Store::trash`] after its checks. The wait for git may have been long, so a link on the
+    /// way is looked for again.
     async fn trash_now(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
         crate::write_gate::writing(self.trash_now_held(rel, reason)).await
     }
@@ -715,6 +1027,7 @@ impl Store {
     async fn trash_now_held(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
         let abs = rel.abs(self.root());
         let _held = self.lock_path(rel).await;
+        self.refuse_links(rel).await?;
         let (root, probe) = (self.root().to_path_buf(), self.probe().clone());
         blocking(move || refuse_linked_trash(&root, probe.as_ref()))
             .await
@@ -768,7 +1081,7 @@ impl Store {
         if reason == ASSET_TRASH_REASON
             && let Err(e) = self.failpoints().hit("store.after_asset_trash")
         {
-            tracing::warn!(path = %rel, error = %e, "fail point store.after_asset_trash");
+            tracing::info!(path = %rel, error = %e, "fail point store.after_asset_trash");
         }
         self.emit(vec![StoreEvent {
             path: rel.clone(),
@@ -1040,17 +1353,23 @@ impl Store {
     }
 
     /// The trash entries, oldest first. Entries whose record can't be read aren't listed (and
-    /// are never purged).
+    /// are never purged), nor are entries being purged (module docs), which can't be restored
+    /// either (`trash.unknown`).
     ///
     /// # Errors
     /// `store.io` when the trash can't be listed.
     pub async fn trash_list(&self) -> Result<Vec<TrashRecord>, StoreError> {
         let root = self.root().to_path_buf();
         let probe = self.probe().clone();
-        let found = blocking(move || entries(&root, probe.as_ref()))
+        let sink = self.diagnostics().clone();
+        let found = blocking(move || entries(&root, probe.as_ref(), &sink))
             .await
             .map_err(|e| StoreError::io(&WsPath::from_disk(TRASH_DIR.to_string()), &e))?;
-        Ok(found.into_iter().map(|e| e.record).collect())
+        Ok(found
+            .into_iter()
+            .filter(|e| !e.purging)
+            .map(|e| e.record)
+            .collect())
     }
 
     /// A rewritten restore's write (module docs): the claimed payload `claimed` read, rewritten
@@ -1104,11 +1423,13 @@ impl Store {
         }
         let root = self.root().to_path_buf();
         let probe = self.probe().clone();
-        let found = blocking(move || entries(&root, probe.as_ref()))
+        let sink = self.diagnostics().clone();
+        let found = blocking(move || entries(&root, probe.as_ref(), &sink))
             .await
             .map_err(|e| StoreError::io(&WsPath::from_disk(TRASH_DIR.to_string()), &e))?;
         found
             .into_iter()
+            .filter(|e| !e.purging)
             .find(|e| {
                 e.dir
                     .file_name()
@@ -1178,11 +1499,32 @@ impl Store {
                 "{original} is in a sealed version folder, restored only under its own name"
             )));
         }
+        // An orphaned staging entry (`trash_staging_orphan`) comes back to exactly where it was,
+        // and nowhere else: the one exception to the data folder refusal below.
+        let staging = entry.record.reason == ORPHAN_TRASH_REASON
+            && staging_entry(&original).is_some()
+            && rel == original
+            && rewrite.is_none();
+        if staging {
+            let long = self.long_staging_entry(&rel).await?;
+            if self.staging_live(&rel, &long) {
+                return Err(StoreError::PathInvalid {
+                    path: rel.as_str().to_string(),
+                    why: "a live staging handle holds this name".to_string(),
+                });
+            }
+        }
         // The trash's own refusals (by the long name too, so an 8.3 short name is refused like
         // the long one), then a write's, before anything moves; the entry stays as it is. A
         // sealed path is the one exception: it restores, read-only again (CORE-026).
-        let long = self.reserved_on_disk(&rel, "restored to").await?;
-        if in_version_folder(&rel) {
+        let long = if staging {
+            rel.clone()
+        } else {
+            self.reserved_on_disk(&rel, "restored to").await?
+        };
+        if staging {
+            // No manifest, lock or instruction file applies in the staging folder.
+        } else if in_version_folder(&rel) {
             instruction_ok(&rel, who)?;
             instruction_ok(&long, who).map_err(|e| e.naming(&rel))?;
         } else {
@@ -1192,10 +1534,12 @@ impl Store {
         // Manifest `locks` (CORE-035), by the path as recorded and by its long form; a folder
         // with a locked entry beneath it now is never restored either (ruling P3-R7); nor a
         // path an entry's unresolved 8.3 alias could name once it is back.
-        self.check_locks(&rel).await?;
-        self.check_long_locks(&rel, &long).await?;
-        self.refuse_locks_within(&rel, &long).await?;
-        self.refuse_unresolved_aliases(&rel, &long).await?;
+        if !staging {
+            self.check_locks(&rel).await?;
+            self.check_long_locks(&rel, &long).await?;
+            self.refuse_locks_within(&rel, &long).await?;
+            self.refuse_unresolved_aliases(&rel, &long).await?;
+        }
         let payload = {
             let dir = entry.dir.join(PAYLOAD);
             let probe = self.probe().clone();
@@ -1318,27 +1662,41 @@ impl Store {
             None => drop_empty_entry(&dir, &day),
         })
         .await;
+        if cleaned.is_ok() {
+            self.diagnostics().passed(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("trash.restore.drop_record"),
+            );
+        }
         if let Err(e) = cleaned {
             tracing::warn!(entry = %entry_id, error = %e, "a restored trash entry's record stays");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("trash.restore.drop_record"),
+                &format!("A file came back from the trash, but its trash entry's record couldn't be removed: {e}"),
+                json!({"entry": entry_id}),
+            );
         }
         // Every restored file in a sealed version folder is read-only again, whether the
         // restored path is the file, its version folder, or a folder above it; a whole asset
         // folder's listed sealed files only where their hashes match (module docs).
         let (path, restored, probe) = (target.clone(), rel.clone(), self.probe().clone());
+        let sink = self.diagnostics().clone();
         let ids = [
             rel.file_name().to_string(),
             original.file_name().to_string(),
         ];
         let sealed = blocking(move || {
             if in_version_folder(&restored) {
-                return set_readonly_all(&path, true);
+                return set_readonly_all(&path, true).map(|()| false);
             }
             if lil_platform::fs::attributes(&path)? & 0x10 == 0 {
-                return Ok(());
+                return Ok(false);
             }
             if is_asset_folder(&restored) {
                 let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                return reseal_asset_folder(probe.as_ref(), &path, &restored, &ids);
+                return reseal_asset_folder(probe.as_ref(), &path, &restored, &ids, &sink);
             }
             for (inside, file) in files_under(&path)? {
                 let rel = WsPath::from_disk(format!("{restored}/{inside}"));
@@ -1346,11 +1704,26 @@ impl Store {
                     fsops::set_readonly(&file, true)?;
                 }
             }
-            Ok(())
+            Ok(false)
         })
         .await;
+        // Sealed again with no file left out (a hash that didn't match is reported, not an
+        // error): this restore's one re-seal settles it (QA-114).
+        if matches!(sealed, Ok(false)) {
+            self.diagnostics()
+                .settled(&codes::STORE_SEAL_FAILED, Op::new(RESEAL, rel.as_str()));
+        }
         if let Err(e) = sealed {
             tracing::warn!(path = %rel, error = %e, "a restored sealed file couldn't be made read-only again");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::STORE_SEAL_FAILED,
+                Op::new(RESEAL, rel.as_str()),
+                &format!(
+                    "A sealed file restored from the trash couldn't be made read-only again: {e}"
+                ),
+                json!({"path": rel.as_str()}),
+            );
         }
         tracing::info!(path = %rel, entry = %entry_id, "restored from the trash");
         self.emit(vec![StoreEvent {
@@ -1376,7 +1749,9 @@ impl Store {
 
     /// [`Store::maintenance`], checking `stop` before each trash entry and each asset: once it
     /// returns true the pass ends there with what it did so far (the core passes its
-    /// workspace's "closed" flag, so a close never waits for a pass).
+    /// workspace's "closed" flag, so a close never waits for a pass). A purge waiting out a held
+    /// file gives up at its next pause once `stop` returns true; the entry stays whole for the
+    /// next pass.
     ///
     /// # Errors
     /// As [`Store::maintenance`].
@@ -1394,7 +1769,8 @@ impl Store {
         let found = {
             let root = root.clone();
             let probe = self.probe().clone();
-            blocking(move || entries(&root, probe.as_ref()))
+            let sink = self.diagnostics().clone();
+            blocking(move || entries(&root, probe.as_ref(), &sink))
                 .await
                 .map_err(|e| StoreError::io(&trash_rel, &e))?
         };
@@ -1406,30 +1782,76 @@ impl Store {
             if stop() {
                 return Ok(report);
             }
+            let record = self
+                .diagnostics()
+                .file(&entry.dir.join(RECORD).to_string_lossy());
             let Some(due) = parse_rfc3339(&entry.record.purge_after) else {
                 tracing::warn!(entry = %entry.dir.display(), "a trash entry whose purge_after can't be read is kept");
+                let diagnostics = record;
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("trash.read_purge_date"),
+                    &format!("A trash entry's {RECORD} has a purge date that can't be read, so the entry is kept."),
+                    json!({"entry": entry.record.entry_id}),
+                );
                 continue;
             };
-            if now_utc < due {
+            record.passed(&codes::STORE_FILE_UNUSABLE, Op::of("trash.read_purge_date"));
+            if now_utc < due && !entry.purging {
                 continue;
             }
             let (dir, day) = (entry.dir.clone(), entry.day.clone());
             let (root, probe) = (root.clone(), self.probe().clone());
-            let purged = crate::write_gate::writing(blocking(move || {
-                purge_entry(&root, probe.as_ref(), &dir, &day)
-            }))
+            // The payload first, retried while a file in it is held (a scanner, the indexer);
+            // the record last, only once the payload is gone (module docs). Both under one
+            // permit of the write gate (ARCH-084).
+            let purged = crate::write_gate::writing(async {
+                let from = dir.join(PAYLOAD);
+                {
+                    let (root, probe, dir, day) =
+                        (root.clone(), probe.clone(), dir.clone(), day.clone());
+                    self.fs_retry_move_until(None, &from, stop, move || {
+                        purge_payload(&root, probe.as_ref(), &dir, &day)
+                    })
+                    .await?;
+                }
+                blocking(move || finish_purge(&root, probe.as_ref(), &dir, &day)).await
+            })
             .await;
             match purged {
                 Ok(()) => {
+                    self.diagnostics().settled(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(PURGE, &entry.record.entry_id),
+                    );
                     tracing::info!(entry = %entry.record.entry_id, "trash entry purged");
                     report.purged.push(entry.record.entry_id.clone());
                     report.purged_assets.extend(PurgedAsset::of(&entry.record));
                 }
                 Err(e) => {
                     tracing::warn!(entry = %entry.dir.display(), error = %e, "a trash entry couldn't be purged; the next run tries again");
+                    let diagnostics = self.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(PURGE, &entry.record.entry_id),
+                        &format!("A trash entry past its date couldn't be removed; the next upkeep tries again: {e}"),
+                        json!({"entry": entry.record.entry_id}),
+                    );
                 }
             }
         }
+        // Entry folders an earlier purge left with neither record nor payload.
+        if stop() {
+            return Ok(report);
+        }
+        let husks = {
+            let (root, probe) = (root.clone(), self.probe().clone());
+            crate::write_gate::writing(blocking(move || {
+                clear_husks(&root, probe.as_ref(), now_utc)
+            }))
+            .await
+        };
+        report_husks(self.diagnostics(), husks);
         // Every entry seen (purged in this pass or not), for runs whose folder went to the
         // trash without `trashed_utc`.
         let seen: Vec<TrashRecord> = found.into_iter().map(|e| e.record).collect();
@@ -1465,9 +1887,22 @@ impl Store {
                     .trash_rejected_runs(&project.name, &asset.name, now_utc, &seen)
                     .await
                 {
-                    Ok(trashed) => report.runs_trashed.extend(trashed),
+                    Ok(trashed) => {
+                        self.diagnostics().passed(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::of("trash.check_rejected_runs"),
+                        );
+                        report.runs_trashed.extend(trashed);
+                    }
                     Err(e) => {
                         tracing::warn!(project = %project.name, asset = %asset.name, error = %e, "rejected runs of an asset weren't checked");
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::of("trash.check_rejected_runs"),
+                            &format!("An asset's rejected candidate runs weren't checked for the trash; the next upkeep tries again: {e}"),
+                            json!({"project": project.name, "asset_id": asset.name}),
+                        );
                     }
                 }
             }
@@ -1575,9 +2010,26 @@ impl Store {
                     Ok(()) => self.refuse_locks_within(&folder, &folder).await,
                     Err(e) => Err(e),
                 };
-                if let Err(e) = locked {
-                    tracing::warn!(run = %folder, error = %e, "a locked rejected run stays");
-                    continue;
+                match locked {
+                    Ok(()) => self
+                        .diagnostics()
+                        .passed(&codes::CORE_UPKEEP_FAILED, Op::of("trash.check_run_locks")),
+                    // A lock in the manifest keeps the run where it is: what the lock is for.
+                    Err(StoreError::Locked(_)) => {
+                        tracing::info!(run = %folder, "a locked rejected run stays");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(run = %folder, error = %e, "a rejected run's locks couldn't be checked; it stays");
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::of("trash.check_run_locks"),
+                            &format!("A rejected candidate run's locks couldn't be checked, so it stays out of the trash for now: {e}"),
+                            json!({"run": folder.as_str()}),
+                        );
+                        continue;
+                    }
                 }
                 self.trash_now(&folder, "rejected candidates, 90 days after sign-off")
                     .await?;
@@ -1709,5 +2161,58 @@ mod tests {
         ] {
             assert!(!in_version_folder(&WsPath::parse(no).unwrap()), "{no}");
         }
+    }
+
+    /// CORE-110: an entry's record goes only after its payload. The order comes from the purge's
+    /// steps, never from the order the folder lists its names in: the test checks the record at
+    /// the moment the payload is gone, and a stray temp that lists before `payload` goes
+    /// before the record too.
+    #[test] // spec: CORE-110, ARCH-058
+    fn a_purge_removes_the_record_last() {
+        use lil_platform::fs::{Share, SystemProbe};
+        use lil_testkit::HandleHolder;
+        use lil_testkit::files::write_file;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let day = root.join(TRASH_DIR).join("2027-01-01");
+        let dir = day.join("te_0123456789abcdef");
+        let (payload, record) = (dir.join(PAYLOAD), dir.join(RECORD));
+        write_file(&record, b"{}");
+        write_file(&dir.join(".a-stray-temp"), b"t");
+        write_file(&payload.join("pile").join("a.txt"), b"a");
+        write_file(&payload.join("pile").join("z.txt"), b"z");
+        let probe = SystemProbe;
+
+        // The last step is refused while the payload is there: the record stays.
+        assert!(finish_purge(root, &probe, &dir, &day).is_err());
+        assert!(record.exists() && payload.exists());
+
+        // A held payload file stops the first step part-way; the record stays.
+        let held = HandleHolder::hold(&payload.join("pile").join("z.txt"), Share::None);
+        assert!(purge_payload(root, &probe, &dir, &day).is_err());
+        assert!(
+            payload.join("pile").join("a.txt").exists(),
+            "the entry isn't whole"
+        );
+        assert!(
+            record.exists(),
+            "the record went with a part of the payload"
+        );
+        held.release();
+
+        // The payload is gone and the record is still there; then the rest goes.
+        purge_payload(root, &probe, &dir, &day).unwrap();
+        assert!(!payload.exists());
+        assert!(
+            record.exists(),
+            "the record went before the payload was gone"
+        );
+        finish_purge(root, &probe, &dir, &day).unwrap();
+        assert!(!dir.exists());
+        assert!(!day.exists(), "the empty day folder stays");
+
+        // A payload already gone (a purge that stopped after its first step) is fine.
+        purge_payload(root, &probe, &dir, &day).unwrap();
     }
 }

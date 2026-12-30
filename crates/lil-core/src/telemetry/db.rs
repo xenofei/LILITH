@@ -37,14 +37,18 @@
 //!   even that fails, the telemetry runs on an in-memory database, so a broken disk never stops
 //!   the core.
 //! - **Access.** One connection behind a mutex; every call is blocking and runs on a blocking
-//!   thread.
+//!   thread. The core's shutdown closes it ([`Db::close`]) even while something still holds
+//!   the telemetry, so the file is released when the core stops.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lil_protocol::codes;
 use rusqlite::{Connection, OpenFlags, params};
+use serde_json::json;
 
+use crate::events::{DiagnosticsSink, Op, PlaceComponent};
 use crate::store::fsops;
 
 use super::{EnergySlice, Fit, JobEnergy, JobEnergyQuery, JobStatsRow, Measured};
@@ -400,9 +404,44 @@ const TABLES: [&str; 7] = [
     "e15",
 ];
 
+/// The message of the error a call gets once [`Db::close`] has run.
+const CLOSED: &str = "telemetry.db is closed";
+
+/// Whether `e` is the error of a call made after [`Db::close`] (a leftover at shutdown, not a
+/// failure).
+pub(crate) fn is_closed_error(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, Some(m))
+        if f.code == rusqlite::ErrorCode::ApiMisuse && m == CLOSED)
+}
+
 /// The open database.
 pub(crate) struct Db {
-    conn: Mutex<Connection>,
+    /// The one connection; `None` once closed.
+    conn: Mutex<Option<Connection>>,
+    /// Why the file couldn't be had, when the database is in memory only (QA-109: the
+    /// `telemetry_memory_only` detector reads it).
+    memory_only: Option<String>,
+}
+
+/// [`Db`]'s connection, locked and open.
+struct Conn<'a>(MutexGuard<'a, Option<Connection>>);
+
+impl std::ops::Deref for Conn<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.0
+            .as_ref()
+            .expect("Db::lock checked the connection is open")
+    }
+}
+
+impl std::ops::DerefMut for Conn<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0
+            .as_mut()
+            .expect("Db::lock checked the connection is open")
+    }
 }
 
 impl std::fmt::Debug for Db {
@@ -496,7 +535,12 @@ fn check_existing(path: &Path, layout: Layout<'_>) -> Result<Connection, String>
     Ok(conn)
 }
 
-fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Connection, String> {
+fn open_file(
+    path: &Path,
+    now_utc_secs: i64,
+    layout: Layout<'_>,
+    diagnostics: &DiagnosticsSink,
+) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         fsops::ensure_dir(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -511,13 +555,28 @@ fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Conne
             .map_err(|e| format!("cannot look beside {}: {e}", path.display()))?
             .is_empty();
     if exists || orphans {
+        // Its place is its file name (`file:telemetry.db`): a place keeps an absolute path's
+        // last segment only when the shared list does.
+        let name = path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
         let verdict = if exists {
             check_existing(path, layout).map(Some)
         } else {
             Err("side files without a database".to_string())
         };
         match verdict {
-            Ok(conn) => return Ok(conn.expect("a checked database")),
+            Ok(conn) => {
+                // An existing database that checks out: a good run of the only reading
+                // reported at `file:telemetry.db` (QA-114).
+                diagnostics.passed(
+                    &codes::STORE_FILE_UNUSABLE,
+                    PlaceComponent::File,
+                    &name,
+                    Op::of("telemetry.open_db"),
+                );
+                return Ok(conn.expect("a checked database"));
+            }
             Err(why) => {
                 let stamp = lil_schema::time::compact(now_utc_secs);
                 let moved = fsops::set_aside_db(path, &stamp)
@@ -527,6 +586,13 @@ fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Conne
                     why,
                     moved = moved.len(),
                     "telemetry.db is set aside and recreated"
+                );
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    PlaceComponent::File,
+                    &name, Op::of("telemetry.open_db"),
+                    &format!("The database of hardware readings can't be used, so it is set aside beside a new one, and the Hardware panel's earlier readings are left out: {why}"),
+                    json!({"file": "telemetry.db", "set_aside": moved.len()}),
                 );
             }
         }
@@ -546,40 +612,83 @@ fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Conne
 impl Db {
     /// Opens (or sets aside and recreates) the database at `path` (module docs). Never fails:
     /// a database that can't be had on disk is an in-memory one.
-    pub(crate) fn open(path: &Path, now_utc_secs: i64) -> Db {
-        let conn = open_file(path, now_utc_secs, LAYOUT).unwrap_or_else(|why| {
-            tracing::error!(path = %path.display(), why, "telemetry.db can't be opened; the telemetry is kept in memory only");
-            let conn = Connection::open_in_memory().expect("SQLite opens in memory");
-            create(&conn, LAYOUT).expect("the schema creates in memory");
-            conn
-        });
+    /// A database set aside is reported at `diagnostics`.
+    /// A database in memory says why ([`Db::memory_only`]); the `telemetry_memory_only`
+    /// detector reports it (QA-109).
+    pub(crate) fn open(path: &Path, now_utc_secs: i64, diagnostics: &DiagnosticsSink) -> Db {
+        let (conn, memory_only) = match open_file(path, now_utc_secs, LAYOUT, diagnostics) {
+            Ok(conn) => (conn, None),
+            Err(why) => {
+                // The detector's finding is the record; the log says it too.
+                tracing::info!(path = %path.display(), why, "telemetry.db can't be opened; the telemetry is kept in memory only");
+                let conn = Connection::open_in_memory().expect("SQLite opens in memory");
+                create(&conn, LAYOUT).expect("the schema creates in memory");
+                (conn, Some(why))
+            }
+        };
         Db {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
+            memory_only,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
+    /// Why the file couldn't be had, when the database is in memory only.
+    pub(crate) fn memory_only(&self) -> Option<&str> {
+        self.memory_only.as_deref()
+    }
+
+    /// The connection, locked; an error once [`Db::close`] has run.
+    fn lock(&self) -> rusqlite::Result<Conn<'_>> {
         // A statement that failed leaves the connection usable.
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+        let guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+                Some(CLOSED.to_string()),
+            ));
+        }
+        Ok(Conn(guard))
+    }
+
+    /// Whether [`Db::close`] has run.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
     }
 
     /// The newest sample time stored (`None` for an empty database).
     pub(crate) fn max_ts(&self) -> Option<i64> {
-        let conn = self.lock();
+        let conn = self.lock().ok()?;
         conn.query_row("SELECT MAX(ts) FROM s1", [], |r| r.get(0))
             .ok()
             .flatten()
     }
 
-    /// Flushes the write-ahead log into the database file (at shutdown).
-    pub(crate) fn checkpoint(&self) {
-        let conn = self.lock();
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    /// Flushes the write-ahead log into the database file and closes it (at shutdown), so the
+    /// file is released even while something still holds the telemetry. Later calls get the
+    /// error [`is_closed_error`] recognises; closing again does nothing.
+    ///
+    /// # Errors
+    /// The flush's error, else the close's: the connection is closed either way.
+    pub(crate) fn close(&self) -> rusqlite::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(conn) = conn else {
+            return Ok(());
+        };
+        let flushed = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let closed = conn.close().map_err(|(_, e)| e);
+        flushed.and(closed)
     }
 
     /// Writes one sample and rolls it into the minute and hour rows, in one transaction.
     pub(crate) fn write(&self, row: &Row) -> rusqlite::Result<()> {
-        let mut conn = self.lock();
+        let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         {
             let mut insert = tx.prepare_cached(
@@ -687,7 +796,7 @@ impl Db {
     /// 24 h, minute rows older than 30 days. Hourly and quarter-hour rows and job energy stay
     /// (CORE-062).
     pub(crate) fn prune(&self, now_ms: i64) -> rusqlite::Result<()> {
-        let mut conn = self.lock();
+        let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM s1 WHERE ts < ?1", [now_ms - KEEP_S1_MS])?;
         tx.execute("DELETE FROM proc_s1 WHERE ts < ?1", [now_ms - KEEP_S1_MS])?;
@@ -705,7 +814,7 @@ impl Db {
         res: Resolution,
         limit: usize,
     ) -> rusqlite::Result<Vec<RawPoint>> {
-        let conn = self.lock();
+        let conn = self.lock()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         match res {
             Resolution::Second => {
@@ -771,7 +880,7 @@ impl Db {
         to_mono: i64,
         wall_from: i64,
     ) -> rusqlite::Result<EnergySlice> {
-        let conn = self.lock();
+        let conn = self.lock()?;
         let mut slice = EnergySlice::default();
         let (mut rows, mut gpu_all, mut cpu_all) = (0_u64, true, true);
         let (mut first_ts, mut last_ts) = (i64::MAX, i64::MIN);
@@ -847,7 +956,7 @@ impl Db {
         from_mono: i64,
         to_mono: i64,
     ) -> rusqlite::Result<Option<(i64, i64)>> {
-        let conn = self.lock();
+        let conn = self.lock()?;
         let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
             "SELECT MIN(ts), MAX(ts) FROM s1 WHERE run = ?1 AND mono > ?2 AND mono <= ?3",
             params![run, from_mono, to_mono],
@@ -863,7 +972,7 @@ impl Db {
         from_ms: i64,
         to_ms: i64,
     ) -> rusqlite::Result<()> {
-        let conn = self.lock();
+        let conn = self.lock()?;
         let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
         conn.execute(
             "INSERT OR REPLACE INTO job_energy (job_id, workspace, from_ms, to_ms, gpu_mj_gross, \
@@ -901,7 +1010,7 @@ impl Db {
         to_ms: Option<i64>,
         limit: usize,
     ) -> rusqlite::Result<Vec<JobEnergy>> {
-        let conn = self.lock();
+        let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
             "SELECT job_id, workspace, from_ms, to_ms, gpu_mj_gross, gpu_mj_above_idle, \
              cpu_mj_gross, cpu_mj_above_idle, system_mj, gpu_seconds_milli, gpu_measured, \
@@ -955,7 +1064,7 @@ impl Db {
     /// and keeps only the newest [`HISTORY_KEPT`] rows of its kind and key, in one transaction
     /// (Appendix G, plan 4a ruling 2026-10-24). `true` when the row was new.
     pub(crate) fn put_job_stats(&self, r: &JobStatsRow) -> rusqlite::Result<bool> {
-        let mut conn = self.lock();
+        let mut conn = self.lock()?;
         let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
         let tx = conn.transaction()?;
         let added = tx.execute(
@@ -990,7 +1099,7 @@ impl Db {
         key: &str,
         newest: u32,
     ) -> rusqlite::Result<Vec<JobStatsRow>> {
-        let conn = self.lock();
+        let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
             "SELECT job_id, kind, estimate_key, finished_ms, wall_ms, gpu_seconds_milli, \
              system_mj FROM job_stats WHERE kind = ?1 AND estimate_key = ?2 \
@@ -1021,7 +1130,7 @@ impl Db {
         to_ms: i64,
         res: Resolution,
     ) -> rusqlite::Result<RangeEnergy> {
-        let conn = self.lock();
+        let conn = self.lock()?;
         match res {
             Resolution::Second => {
                 let mut stmt = conn.prepare_cached(
@@ -1280,7 +1389,11 @@ mod tests {
     #[test] // spec: CORE-062
     fn rolled_up_rows_keep_min_avg_max_and_summed_energy() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let minute = 1_800_000_000_000 - 1_800_000_000_000 % MINUTE_MS;
         for (i, (power, energy)) in [(100, 10), (300, 20), (200, 30)].into_iter().enumerate() {
             let r = row(
@@ -1365,7 +1478,11 @@ mod tests {
     #[test] // spec: CORE-062
     fn prune_drops_old_samples_and_minute_rows_but_keeps_hours() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let now = 1_800_000_000_000_i64;
         let ages = [
             now - KEEP_M1_MS - 2 * HOUR_MS,
@@ -1378,6 +1495,7 @@ mod tests {
         db.prune(now).unwrap();
         let count = |table: &str| -> i64 {
             db.lock()
+                .unwrap()
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
@@ -1391,7 +1509,11 @@ mod tests {
     #[test] // spec: APP-131, CORE-062
     fn rolled_up_energy_is_measured_only_when_no_sample_was_estimated() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let hour = 1_800_000_000_000 - 1_800_000_000_000 % HOUR_MS;
         let sample = |minute: i64, i: i64, est: i64, gpu: Option<i64>| {
             let mut r = row(
@@ -1452,12 +1574,12 @@ mod tests {
             names.sort();
             names
         };
-        let db = Db::open(&path, 1_800_000_000);
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
         db.write(&row(1, &[(Metric::RamUsed, 7)])).unwrap();
         drop(db);
 
         // Version 3 under a core that knows version 4: migrated, every row kept.
-        let conn = open_file(&path, 1_800_000_060, v4).unwrap();
+        let conn = open_file(&path, 1_800_000_060, v4, &DiagnosticsSink::unrouted()).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -1471,7 +1593,7 @@ mod tests {
         assert!(names().is_empty(), "{:?}", names());
 
         // The same file (now version 4) under this core's version 3: newer, so set aside.
-        let db = Db::open(&path, 1_800_000_120);
+        let db = Db::open(&path, 1_800_000_120, &DiagnosticsSink::unrouted());
         drop(db);
         assert_eq!(names(), ["telemetry.db.damaged-20270115T080200Z"]);
 
@@ -1481,13 +1603,13 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "user_version", 0).unwrap();
         }
-        drop(open_file(&path, 1_800_000_180, LAYOUT).unwrap());
+        drop(open_file(&path, 1_800_000_180, LAYOUT, &DiagnosticsSink::unrouted()).unwrap());
         let broken = Layout {
             schema: &v4_schema,
             version: 4,
             migrations: &[JOB_STATS, V3, "CREATE TABLE s1 (x INTEGER);"],
         };
-        drop(open_file(&path, 1_800_000_240, broken).unwrap());
+        drop(open_file(&path, 1_800_000_240, broken, &DiagnosticsSink::unrouted()).unwrap());
         assert_eq!(
             names(),
             [
@@ -1602,14 +1724,16 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
                 .unwrap();
             }
         }
-        let db = Db::open(&path, 1_800_000_000);
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
         let version: i64 = db
             .lock()
+            .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, 3);
         let kept: (i64, Option<i64>) = db
             .lock()
+            .unwrap()
             .query_row("SELECT gpu_energy, gpu_mem_shared FROM s1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
@@ -1621,6 +1745,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         );
         let proc: (i64, Option<i64>) = db
             .lock()
+            .unwrap()
             .query_row("SELECT vram_local, vram_shared FROM proc_s1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
@@ -1634,6 +1759,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         // The quarter-hour rows came from the minute rows.
         let filled: i64 = db
             .lock()
+            .unwrap()
             .query_row(
                 "SELECT SUM(sum) FROM e15 WHERE metric = 'samples'",
                 [],
@@ -1661,6 +1787,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         db.write(&r).unwrap();
         let shared: i64 = db
             .lock()
+            .unwrap()
             .query_row(
                 "SELECT vram_shared FROM proc_s1 WHERE ts = ?1",
                 [quarter + 2 * MINUTE_MS],
@@ -1688,7 +1815,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
                 .unwrap();
             }
         }
-        Db::open(&path, 1_800_000_000)
+        Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted())
     }
 
     /// An upgraded database: an hour 60 days old that only `h1` holds, and a minute 10 days old
@@ -1746,6 +1873,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         );
         let first: i64 = db
             .lock()
+            .unwrap()
             .query_row("SELECT MIN(ts) FROM e15", [], |r| r.get(0))
             .unwrap();
         assert_eq!(first, next, "the quarter-hour rows start on a whole hour");
@@ -1759,7 +1887,11 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
     #[test] // spec: CORE-062, APP-131
     fn e15_sums_equal_s1_sums_and_survive_retention() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let hour = 1_800_000_000_000 - 1_800_000_000_000 % HOUR_MS;
         // One sample per quarter of an hour, at :05, :20, :35 and :50, the last estimated.
         for q in 0..4 {
@@ -1785,6 +1917,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         db.prune(hour + KEEP_M1_MS + 2 * HOUR_MS).unwrap();
         let count = |table: &str| -> i64 {
             db.lock()
+                .unwrap()
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
@@ -1815,6 +1948,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         );
         let system: i64 = db
             .lock()
+            .unwrap()
             .query_row(
                 "SELECT SUM(sum) FROM e15 WHERE metric = 'system.energy'",
                 [],
@@ -1836,7 +1970,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("telemetry.db");
         lil_testkit::files::write_file(&path, &[0xAB_u8; 4096]);
-        let db = Db::open(&path, 1_800_000_000);
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
         db.write(&row(1, &[(Metric::RamUsed, 1)])).unwrap();
         drop(db);
         let aside = dir.path().join("telemetry.db.damaged-20270115T080000Z");
@@ -1847,7 +1981,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "user_version", 7).unwrap();
         }
-        let db = Db::open(&path, 1_800_000_060);
+        let db = Db::open(&path, 1_800_000_060, &DiagnosticsSink::unrouted());
         drop(db);
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -1860,5 +1994,22 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
             "{names:?}"
         );
         assert!(names.iter().any(|n| n == "telemetry.db"), "{names:?}");
+    }
+
+    #[test]
+    fn calls_after_close_get_the_closed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.db");
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
+        db.close().unwrap();
+        assert!(db.is_closed());
+        // The file is released, and its write-ahead log folded in.
+        assert!(!dir.path().join("telemetry.db-wal").exists());
+        let e = db.prune(1_800_000_000_000).unwrap_err();
+        assert!(is_closed_error(&e), "{e}");
+        assert_eq!(db.max_ts(), None);
+        // Closing again does nothing; another error is not the closed one.
+        db.close().unwrap();
+        assert!(!is_closed_error(&rusqlite::Error::QueryReturnedNoRows));
     }
 }

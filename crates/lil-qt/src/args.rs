@@ -123,6 +123,10 @@ pub enum Opened {
     Deny { id: String, token: String },
     /// `<scheme>:task/<job id>`: the Jobs panel on that job (P4a-R21).
     Task(String),
+    /// `<scheme>:diagnostics/<finding id>`: Diagnostics on that finding.
+    Finding(String),
+    /// `<scheme>:diagnostics/findings`: Diagnostics on its list.
+    Findings,
     /// `<scheme>:open/<target>` (decoded) or a file path: the Opened card.
     Target(String),
     /// A raw `lil://` ref, percent-decoded once: the Opened card.
@@ -589,10 +593,13 @@ fn classify(arg: &str, env: &Env) -> Result<Opened, String> {
         return lilref(arg);
     }
     if has_scheme(arg) {
-        return match parse_lil_url(arg, &env.activation_scheme()) {
+        // Read against the scheme alone: parsing a received link registers and opens nothing.
+        return match parse_lil_url(arg, &env.channel().scheme_to_parse()) {
             Ok(LilUrl::Confirm(id)) => Ok(Opened::Confirm(id)),
             Ok(LilUrl::Deny { id, token }) => Ok(Opened::Deny { id, token }),
             Ok(LilUrl::Task(job)) => Ok(Opened::Task(job)),
+            Ok(LilUrl::Finding(id)) => Ok(Opened::Finding(id)),
+            Ok(LilUrl::Findings) => Ok(Opened::Findings),
             // A path also gets LT-06's check; a ref form or a plain relative path is the core's
             // to resolve inside the workspace.
             Ok(LilUrl::Open(target)) => {
@@ -695,8 +702,18 @@ fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Op
         "This .lilref file isn't one LILITH opens: it isn't UTF-8 text.".to_string()
     })?;
     let parsed = lil_schema::parse_lilref(&text).map_err(|why| {
+        // The reason doesn't name the ref, so the card does; no log line has this text.
+        let about = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                Some(format!(
+                    " The ref: {}",
+                    shown_outside(v["ref"].as_str()?, 120)
+                ))
+            })
+            .unwrap_or_default();
         format!(
-            "This .lilref file isn't one LILITH opens: {}",
+            "This .lilref file isn't one LILITH opens: {}{about}",
             shown_outside(&why, 200)
         )
     })?;
@@ -708,10 +725,11 @@ fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Op
 
 /// What the window does with a plan, as the JSON `ShellWindow.handleLaunch` takes:
 /// `{kind, intent, focus, activate, …}`, `kind` being `refused` (`message`), `target`, `ref` or
-/// `lilref` (`target`, and `title` for a `.lilref`), `task` (`job`), `confirm` (`id`),
-/// `confirm_list` or `activate` (nothing to show). `focus` is false under `--no-activate`;
-/// `activate` false when the window was shown by the start itself; `pipe_notice` the banner's
-/// text when this start runs without the app's pipe, else null. A deny is never shown, so it has none: `None`.
+/// `lilref` (`target`, and `title` for a `.lilref`), `task` (`job`), `diagnostics` (`finding`, ""
+/// for the list), `confirm` (`id`), `confirm_list` or `activate` (nothing to show). `focus` is
+/// false under `--no-activate`; `activate` false when the window was shown by the start itself;
+/// `pipe_notice` the banner's text when this start runs without the app's pipe, else null. A deny
+/// is never shown, so it has none: `None`.
 pub fn launch_json(plan: &BootPlan, activate: bool) -> Option<String> {
     let mut v = json!({
         "intent": plan.intent.as_str(),
@@ -734,6 +752,12 @@ pub fn launch_json(plan: &BootPlan, activate: bool) -> Option<String> {
             json!({"kind": "lilref", "target": reference, "title": title}),
         ),
         (None, Some(Opened::Task(job)), _) => set(&mut v, json!({"kind": "task", "job": job})),
+        (None, Some(Opened::Finding(id)), _) => {
+            set(&mut v, json!({"kind": "diagnostics", "finding": id}));
+        }
+        (None, Some(Opened::Findings), _) => {
+            set(&mut v, json!({"kind": "diagnostics", "finding": ""}));
+        }
         (None, Some(Opened::Confirm(id)), _) | (None, None, Mode::Confirm { id: Some(id) }) => {
             set(&mut v, json!({"kind": "confirm", "id": id}));
         }
@@ -762,6 +786,19 @@ mod tests {
             local: PathBuf::from(r"C:\L"),
             user_profile: PathBuf::from(r"C:\P"),
         };
+        armed_env(channel, roots)
+    }
+
+    /// An `Env` on `roots`, built after the harness guard is armed with the real locations
+    /// (QA-040). Every test here arms it first, as a `TestEnv` elsewhere in this test binary
+    /// would, so none of them passes or fails by which test ran first.
+    fn armed_env(channel: Channel, roots: Roots) -> Env {
+        static ARMED: std::sync::Once = std::sync::Once::new();
+        ARMED.call_once(|| {
+            lil_platform::arm_test_guard(
+                lil_platform::RealLocations::from_system().expect("the known folders"),
+            );
+        });
         Env::with_roots(channel, roots, "S-1-5-21-1-2-3-1001".to_string())
     }
 
@@ -780,6 +817,22 @@ mod tests {
 
     fn b64(text: &str) -> String {
         lil_parse::lil_url::open_url("lil-dev", text)
+    }
+
+    /// A dev link is parsed against the dev scheme with the guard armed, as every test here
+    /// runs, while the dev scheme itself, the one registered and opened, still trips (QA-040).
+    #[test] // spec: APP-001, QA-040
+    fn a_dev_link_parses_with_the_guard_armed_and_the_dev_scheme_still_trips() {
+        let env = env(Channel::Dev);
+        let p = plan_boot(&format!("{EXE} lil-dev:confirm/{CF}"), &env);
+        assert_eq!(p.opened, Some(Opened::Confirm(CF.into())));
+        assert_eq!(p.link_refused, None);
+        let scheme =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.activation_scheme()));
+        assert!(
+            scheme.is_err(),
+            "the dev scheme trips once the guard is armed"
+        );
     }
 
     #[test] // spec: APP-001
@@ -1009,6 +1062,19 @@ mod tests {
             message.starts_with("This .lilref file isn't one LILITH opens: "),
             "{message}"
         );
+        // And which asset it was for, from the file's own `ref`.
+        assert!(
+            message.contains(" The ref: lil://0123456789abcdef/sketchbook/chr_paper_crane@1.0.0"),
+            "{message}"
+        );
+        // One with no ref to read has the reason alone.
+        for no_ref in ["no JSON", r#"{"lilref": 1}"#, r#"{"lilref": 1, "ref": 7}"#] {
+            std::fs::write(&bad, no_ref).unwrap();
+            let message = plan(&format!("\"{}\"", bad.display()))
+                .link_refused
+                .unwrap();
+            assert!(!message.contains("The ref: "), "{no_ref}: {message}");
+        }
         // No hash at all, and not JSON.
         let none = dir.path().join("none.lilref");
         std::fs::write(
@@ -1154,6 +1220,56 @@ mod tests {
         );
         let first: Value = serde_json::from_str(&launch_json(&plan(""), false).unwrap()).unwrap();
         assert_eq!(first["activate"], false);
+    }
+
+    /// A `diagnostics/` link, here and as a second start forwards it, opens Diagnostics on the
+    /// finding or on the list, in the shell's window; one that isn't exactly a finding's id or
+    /// the list is refused with the words of any refused link.
+    #[test] // spec: APP-020, APP-022, QA-050
+    fn a_diagnostics_link_opens_the_finding_or_the_list() {
+        let env = env(Channel::Dev);
+        for (link, opened, finding) in [
+            (
+                "lil-dev:diagnostics/F-0a1b2c",
+                Opened::Finding("F-0a1b2c".into()),
+                "F-0a1b2c",
+            ),
+            ("lil-dev:diagnostics/findings/", Opened::Findings, ""),
+        ] {
+            let first = plan(&format!("\"{link}\""));
+            let forwarded = plan_args(&first.args, &env);
+            assert_eq!(first.args, [link], "forwarded as it came");
+            for p in [&first, &forwarded] {
+                assert_eq!((&p.refused, &p.link_refused), (&None, &None), "{link}");
+                assert_eq!(p.opened, Some(opened.clone()), "{link}");
+                assert_eq!(p.mode, Mode::Shell, "{link}");
+            }
+            let json: Value =
+                serde_json::from_str(&launch_json(&forwarded, true).unwrap()).unwrap();
+            assert_eq!(
+                json,
+                json!({"kind": "diagnostics", "finding": finding, "intent": "open", "focus": true,
+                       "activate": true, "pipe_notice": null})
+            );
+        }
+        for link in [
+            "lil-dev:diagnostics/F-0A1B2C",
+            "lil-dev:diagnostics/F-%30a1b2c",
+            "lil-dev:diagnostics/F-0a1b2c?x",
+            "lil-dev:diagnostics/findings/x",
+            "lil:diagnostics/F-0a1b2c",
+        ] {
+            let p = plan(&format!("\"{link}\""));
+            assert_eq!(p.opened, None, "{link}");
+            assert_eq!(p.link_refused, Some(not_a_link(link)), "{link}");
+        }
+        // Its message is the decoded, cut form alone, whatever is in the link.
+        let long = format!("lil-dev:diagnostics/F-{}", "0a1b2c".repeat(20));
+        let message = plan(&long).link_refused.unwrap();
+        assert_eq!(
+            message,
+            "This link isn't one LILITH opens: lil-dev:diagnostics/F-…"
+        );
     }
 
     #[test] // spec: P4a-R9, P4a-R11
@@ -1310,7 +1426,8 @@ mod tests {
                     .unwrap_or_else(|| panic!("{what} {rest}: not refused"));
                 assert_no_token(&rest, &message);
             };
-            // Its ref, its version and a field of its own: parse_lilref repeats each.
+            // Its ref, its version and a field of its own: the card shows the first after the
+            // reason, and parse_lilref repeats the last two.
             refused(json!({"lilref": 1, "ref": rest}), "ref");
             refused(json!({"lilref": rest, "ref": sealed()}), "version");
             refused(
@@ -1418,7 +1535,7 @@ mod tests {
             local: dir.path().join("local"),
             user_profile: dir.path().join("profile"),
         };
-        let env = Env::with_roots(Channel::Dev, roots, "S-1-5-21-1-2-3-1001".to_string());
+        let env = armed_env(Channel::Dev, roots);
         let file = env.suite_toml();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, toml).unwrap();
@@ -1754,7 +1871,7 @@ mod tests {
             local: dir.path().join("local"),
             user_profile: dir.path().join("profile"),
         };
-        let env = Env::with_roots(Channel::Dev, roots, "S-1-5-21-1-2-3-1001".to_string());
+        let env = armed_env(Channel::Dev, roots);
         // No file, and a file that isn't TOML: nothing is registered.
         assert_eq!(registered_workspaces(&env), Vec::<PathBuf>::new());
         let file = env.suite_toml();

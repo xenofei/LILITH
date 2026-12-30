@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lil_platform::logs::{DailyWriter, init_at};
+use lil_platform::logs::{DailyWriter, ProcessDays, init_at, log_days, utc_date};
 use lil_platform::process::run_hidden;
 
 /// The log files of `process` in `dir`, by name.
@@ -119,6 +119,58 @@ fn a_restart_on_a_capped_day_writes_no_second_capped_line() {
     next.write_all(line).unwrap();
     let text = std::fs::read_to_string(dir.path().join("core.2026-02-02.log")).unwrap();
     assert_eq!(text.as_bytes(), line);
+}
+
+/// QA-109's log detector's read: each process's log of the day and its newest earlier day's,
+/// each with whether it ends with its `log_capped` line; later days, other names and other
+/// files are left out, and nothing is written.
+#[test] // spec: QA-109, ARCH-117
+fn log_days_reads_each_process_today_and_its_last_complete_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = b"{\"fields\":{\"message\":\"0123456789abcdef0123456789abcdef\"}}\n";
+    let write = |process: &str, date: &'static str, cap: u64, lines: usize| {
+        let mut w = DailyWriter::new(dir.path(), process, cap, move || date.into()).unwrap();
+        for _ in 0..lines {
+            w.write_all(line).unwrap();
+        }
+    };
+    write("lil-image", "2026-02-01", 256, 20); // capped today
+    write("lil-image", "2026-01-29", 4096, 1); // its last complete day, fine
+    write("lil-image", "2026-01-20", 256, 20); // older: not read
+    write("lil-core", "2026-02-01", 4096, 1); // fine today, no earlier day
+    write("lil-mcp", "2026-01-31", 256, 20); // no file today; its last day capped
+    write("lil-qt", "2026-02-02", 256, 20); // a later day only: left out
+    std::fs::write(dir.path().join("notes.2026-02-01.txt"), b"log_capped").unwrap();
+    std::fs::write(dir.path().join("lil-x.yesterday.log"), b"log_capped").unwrap();
+    let before = std::fs::read(dir.path().join("lil-image.2026-02-01.log")).unwrap();
+
+    assert_eq!(
+        log_days(dir.path(), "2026-02-01"),
+        [
+            ProcessDays {
+                process: "lil-core".into(),
+                today: Some(false),
+                last_day: None,
+            },
+            ProcessDays {
+                process: "lil-image".into(),
+                today: Some(true),
+                last_day: Some(("2026-01-29".into(), false)),
+            },
+            ProcessDays {
+                process: "lil-mcp".into(),
+                today: None,
+                last_day: Some(("2026-01-31".into(), true)),
+            },
+        ]
+    );
+    assert!(log_days(&dir.path().join("missing"), "2026-02-01").is_empty());
+    assert_eq!(
+        std::fs::read(dir.path().join("lil-image.2026-02-01.log")).unwrap(),
+        before
+    );
+    let day = std::time::UNIX_EPOCH + Duration::from_secs(1_769_904_000);
+    assert_eq!(utc_date(day), "2026-02-01");
 }
 
 /// A process name that could leave the log folder, or isn't a plain name, is refused.

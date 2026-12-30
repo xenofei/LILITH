@@ -466,9 +466,16 @@ async fn a_cycle_is_redirect_broken_and_listed() {
         let want: Vec<String> = chain.iter().map(|n| format!("{P}/{n}")).collect();
         assert_eq!(data["chain"], json!(want), "{e:?}");
         assert!(data.get("to").is_none(), "{e:?}");
+        // The words first, the chain from the name asked for last (the store cuts a ref as a
+        // path to the line's end).
         assert!(
             e.message
-                .starts_with(&format!("The redirect for {P}/{name} leads nowhere: ")),
+                .starts_with("A redirect leads nowhere: its chain "),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains(&format!(": {P}/{name} → ")),
             "{}",
             e.message
         );
@@ -1746,8 +1753,15 @@ async fn a_restore_refusal_names_the_asset_and_the_input_that_needed_the_file() 
                 json!({"project": P, "status": "active"}),
             )
             .await;
+        // In its data: a message holds no name (Appendix M "Bundles and the redaction preview").
+        let data = e.data.as_ref().unwrap();
+        assert_eq!(
+            (&data["project"], &data["asset_id"], &data["ref"]),
+            (&json!(P), &json!(LAMP), &json!(named)),
+            "{e:?}"
+        );
         assert!(
-            e.message.contains(LAMP) && e.message.contains(named),
+            !e.message.contains(LAMP) && !e.message.contains(named),
             "{named}: {}",
             e.message
         );
@@ -1783,7 +1797,8 @@ async fn a_restore_refusal_names_the_asset_and_the_input_that_needed_the_file() 
         "the path once: {}",
         e.message
     );
-    assert!(e.message.contains("chr_gone@1.0.0"), "{}", e.message);
+    assert_eq!(e.data.as_ref().unwrap()["ref"], "chr_gone@1.0.0", "{e:?}");
+    assert!(!e.message.contains("chr_gone"), "{}", e.message);
     fx.shutdown().await;
 }
 
@@ -1803,8 +1818,8 @@ async fn append_redirect_writes_only_what_reads_back() {
     for (bad, why) in [
         (
             redirect("Prop Lamp", "cli"),
-            "entry 2: `from` is \"sketchbook/Prop Lamp\", not `<project>/<asset_id>` \
-             (lowercase, as on disk)",
+            "entry 2: `from` is not a project and asset id, lowercase as on disk: \
+             \"sketchbook/Prop Lamp\"",
         ),
         (
             redirect("prop_lamp", ""),
@@ -1817,8 +1832,8 @@ async fn append_redirect_writes_only_what_reads_back() {
         assert_eq!(
             body.message,
             format!(
-                "This redirect can't be written: registry/redirects.yaml would no longer read \
-                 ({why})."
+                "This redirect can't be written: the redirects file would no longer read: \
+                 registry/redirects.yaml\n{why}"
             )
         );
         assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");

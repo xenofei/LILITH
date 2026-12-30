@@ -586,8 +586,9 @@ async fn get_version(
         .find(|v| v.version == version && !v.unrecorded)
     else {
         return Err(unknown(format!(
-            "`{asset_id}` has no version {version}; asset.get lists its versions."
-        )));
+            "The asset has no version {version}; asset.get lists its versions."
+        ))
+        .about(serde_json::json!({ "project": project, "asset_id": asset_id })));
     };
     let snapshot = if found.legacy {
         None

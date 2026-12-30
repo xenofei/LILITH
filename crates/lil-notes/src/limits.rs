@@ -43,6 +43,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "crates/lil-platform/src/hello.rs",
     "dev/protected-paths.txt",
     "dev/merge-guard.toml",
+    "dev/diagnostics-allow.toml",
     ".github/workflows/ci-guard.yml",
     ".github/workflows/post-merge.yml",
     ".github/workflows/**",

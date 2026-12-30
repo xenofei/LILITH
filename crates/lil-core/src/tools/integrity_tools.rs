@@ -32,8 +32,9 @@
 //! **Events.** Each new finding raises one `integrity_mismatch` `{kind, code:
 //! "integrity.mismatch", mismatch, at}` on `backups`, with no path. Nothing is ever repaired.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use lil_platform::Clock;
 use lil_platform::fs::Probe;
@@ -41,7 +42,8 @@ use lil_protocol::codes;
 use lil_protocol::{CallerKind, EffectClass, ErrorBody};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use super::backup_tools::{BACKUP_MODULE, TOPIC, is_owner, state_error};
@@ -52,7 +54,7 @@ use crate::backup::integrity::{
     Activity, Database, Files, Kind, Pass, Report, SUITE_DB_PATH, SUITE_SCOPE, Start, Status, Stop,
     Target, Timing, WORKSPACE_DB_PATH,
 };
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, spawn_watched};
 use crate::jobs::{
     JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Jobs, Lane, Priority,
     cancelled_error,
@@ -116,6 +118,9 @@ pub struct IntegrityParts {
 
 /// The integrity pass's services: its steps, its idle time and its tools (module docs).
 pub struct Integrity {
+    /// The scopes whose last idle step couldn't run: a step looks every few seconds, so only
+    /// the first failure after a success is reported ([`Integrity::first_failure`]).
+    failing: Mutex<HashSet<String>>,
     pass: Pass,
     hub: Arc<WorkspaceHub>,
     states: Arc<StateRegistry>,
@@ -200,6 +205,7 @@ impl Integrity {
             })
         };
         Arc::new(Integrity {
+            failing: Mutex::default(),
             pass: Pass::new(
                 parts.states.suite_db(),
                 parts.probe,
@@ -247,13 +253,8 @@ impl Integrity {
     async fn workspace_target(open: &OpenWorkspace) -> Option<Target> {
         let manifests = match open.index.manifests().await {
             Ok(m) => m,
-            Err(_) => {
-                // No error text: an index error may name a path (module docs).
-                tracing::warn!(
-                    "the integrity pass couldn't list a workspace's manifests; its step waits"
-                );
-                return None;
-            }
+            // No error text: an index error may name a path (module docs).
+            Err(_) => return None,
         };
         Some(Target {
             scope: open.ws.id.clone(),
@@ -267,6 +268,31 @@ impl Integrity {
                 file: open.state.path().to_path_buf(),
             }],
         })
+    }
+
+    /// Where the pass's own failures are reported (QA-106): the core's own place.
+    fn diagnostics(&self) -> PlacedSink {
+        self.events
+            .diagnostics_sink()
+            .at(PlaceComponent::Process, CORE_PROCESS)
+    }
+
+    /// `scope`'s step couldn't run: `true` for the first time since one did.
+    fn first_failure(&self, scope: &str) -> bool {
+        self.failing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(scope.to_string())
+    }
+
+    /// `scope`'s step ran.
+    fn stepped(&self, scope: &str) {
+        self.failing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(scope);
+        self.diagnostics()
+            .passed(&codes::CORE_UPKEEP_FAILED, Op::new("integrity.step", scope));
     }
 
     /// One `integrity_mismatch` on `backups` for each new finding (no path).
@@ -294,11 +320,15 @@ impl Integrity {
             .set_opened_hook(Arc::new(move |open: &OpenWorkspace| {
                 if let Some(me) = weak.upgrade() {
                     let scope = open.ws.id.clone();
-                    tokio::spawn(async move { me.know(&scope, WORKSPACE_DB_PATH).await });
+                    let (rt, sink) = (Handle::current(), me.events.diagnostics_sink());
+                    spawn_watched(&rt, sink, "integrity.know_opened", async move {
+                        me.know(&scope, WORKSPACE_DB_PATH).await;
+                    });
                 }
             }));
         let me = self.clone();
-        tokio::spawn(async move {
+        let (rt, sink) = (Handle::current(), self.events.diagnostics_sink());
+        spawn_watched(&rt, sink, "integrity.idle_looks", async move {
             me.know(SUITE_SCOPE, SUITE_DB_PATH).await;
             for open in me.hub.opened() {
                 me.know(&open.ws.id, WORKSPACE_DB_PATH).await;
@@ -315,9 +345,19 @@ impl Integrity {
 
     /// Notes a database of `scope` ([`Pass::know`]).
     async fn know(&self, scope: &str, path: &str) {
+        let diagnostics = self.diagnostics();
+        let op = Op::new("integrity.note_database", scope);
         if self.pass.know(scope, path).await.is_err() {
             // No error text: a database error may name a path (module docs).
             tracing::warn!("the integrity pass couldn't note a database; its first step will");
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                op,
+                "The integrity check couldn't write down that it has a database to check; it tries again at its next step.",
+                Value::Null,
+            );
+        } else {
+            diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
         }
     }
 
@@ -358,17 +398,40 @@ impl Integrity {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
-                    tracing::warn!(
-                        kind = e.kind(),
-                        "the integrity pass couldn't read its state; the next step tries again"
-                    );
+                    if self.first_failure(scope) {
+                        tracing::warn!(
+                            kind = e.kind(),
+                            "the integrity pass couldn't read its state; the next step tries again"
+                        );
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::new("integrity.step", scope),
+                            "The integrity check couldn't read how far it had got, so it waits and tries again.",
+                            json!({"error": e.kind()}),
+                        );
+                    }
                     return;
                 }
             }
             let target = match &open {
                 Some(open) => match Self::workspace_target(open).await {
                     Some(target) => target,
-                    None => continue,
+                    None => {
+                        if self.first_failure(scope) {
+                            tracing::warn!(
+                                "the integrity pass couldn't list a workspace's manifests; its step waits"
+                            );
+                            let diagnostics = self.diagnostics();
+                            diagnostics.report(
+                                &codes::CORE_UPKEEP_FAILED,
+                                Op::new("integrity.step", scope),
+                                "The integrity check couldn't list a workspace's sealed files, so it waits and tries again.",
+                                Value::Null,
+                            );
+                        }
+                        continue;
+                    }
                 },
                 None => self.suite_target(),
             };
@@ -378,16 +441,26 @@ impl Integrity {
                 .await
             {
                 Ok(report) => {
+                    self.stepped(scope);
                     self.raise(&report.found);
                     if !report.idle {
                         return;
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        kind = e.kind(),
-                        "an integrity step couldn't save what it found; the next step checks it again"
-                    );
+                    if self.first_failure(scope) {
+                        tracing::warn!(
+                            kind = e.kind(),
+                            "an integrity step couldn't save what it found; the next step checks it again"
+                        );
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            Op::new("integrity.step", scope),
+                            "The integrity check couldn't write down what it found, so it checks the same files again.",
+                            json!({"error": e.kind()}),
+                        );
+                    }
                     return;
                 }
             }

@@ -283,7 +283,7 @@ impl Default for Options {
             quota_retry: QUOTA_RETRY,
             env: Vec::new(),
             checks: Box::new(HiddenChecks),
-            scrubber: Scrubber::new(&Terms::default(), None),
+            scrubber: Scrubber::new(&Terms::default()),
         }
     }
 }

@@ -8,7 +8,11 @@
 //!
 //! The checks, in this order:
 //! - `git.repository`: whether the workspace root holds `.git`. Without it the three git checks
-//!   below are `ok`, "not a git repository; skipped".
+//!   below are `ok`, "not a git repository; skipped". A `problem` when git answers that it can't
+//!   read the repository's config: then no git command works in it, and the other git checks are
+//!   `skipped`. They are `skipped` too, each saying which it was, when git isn't on `PATH`,
+//!   can't be started, or doesn't answer within [`GIT_RUN_LIMIT`]: the repository isn't at fault,
+//!   and the diagnostics check `git_floor` alone reports the first two.
 //! - `git.core_longpaths` and `git.lfs_setlockablereadonly` (CORE-040, ARCH-085): `ok` when the
 //!   repository's own config (`git config --local`) already says `true` and `false`; otherwise
 //!   `fix` sets them there (`fixed`), and without `fix` they are a `problem`.
@@ -44,10 +48,12 @@
 //!   doesn't match is a human edit, listed and left as it is. A git-lfs pointer whose `oid` is
 //!   the recorded hash is not fetched yet, not edited (ARCH-085): named and left writable. A
 //!   cloud-only placeholder is never read (that would download it): named as cloud-only.
-//! - `workspace.volume`: a network or cloud volume, or one without stable file IDs.
+//! - `workspace.volume`: a network or cloud volume, or one without stable file IDs; `skipped`
+//!   when neither can be told.
 //! - `workspace.watcher`: a workspace served without a folder watch (Task 11).
 //! - `workspace.orphans`, `workspace.needs_repair`, `workspace.missing` (CORE-038): listed,
-//!   never fixed automatically.
+//!   never fixed automatically. An orphan in a sealed version folder or a workspace data folder,
+//!   where nothing is moved, is listed apart.
 //! - `legacy.names` (owner question 1): a workspace from before the rename that still uses the
 //!   legacy workspace file (`LEGACY_WORKSPACE_FILE`), the legacy hint
 //!   (`LEGACY_WORKSPACE_DIR`'s `state.json`) or legacy refs (`LEGACY_SCHEME`) in its asset
@@ -56,8 +62,9 @@
 //!   non-interactive session (`caller.not_allowed`). `fix` alone never renames anything.
 //! - `legacy.sealed_refs`: sealed, read-only `manifest.snapshot.json` files that hold legacy
 //!   refs are never rewritten (`info`; `skipped` right after a rename), and those refs still
-//!   read. `legacy.unreadable` (`skipped`): manifests that can't be read now (cloud-only), not
-//!   checked and never edited; the rest of the rename goes on. `legacy.stray_file` (`info`):
+//!   read. `legacy.unreadable` (`info`): manifests that can't be read now (cloud-only) and
+//!   folders that can't be listed, not checked and never edited; the rest of the rename goes on.
+//!   `legacy.stray_file` (`info`):
 //!   both workspace files are there; the legacy one is never touched. Only the ref fields
 //!   (`inputs[].ref`, `pinned_inputs[].ref`) are rewritten, never other text.
 //! - `claude.rules` (AI-110, AI-114): whether the workspace's `.claude/settings.json` has a
@@ -85,40 +92,68 @@
 //!   `backup.drive.<destination id>` per drive; and `backup.age`, the workspace's newest backup. A
 //!   `warning` is worth a look, and nothing fails.
 //!
+//! **A check that couldn't look at everything**, and found no problem in the rest, is `skipped`
+//! and names what it couldn't look at: a file, a folder, the index, a cloud-only manifest. It is
+//! no pass, so it closes no finding of the check, and no problem, so it opens none (Appendix M
+//! "Diagnostics checks"). While the workspace folder itself can't be listed, that is every
+//! check of the workspace ([`folder_gone`]); the backup checks still run, as they look at the
+//! drives.
+//!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
-//! environment. A second run changes nothing (QA-060).
+//! environment, `GIT_OPTIONAL_LOCKS=0` and `--no-optional-locks`, so a check never takes a git
+//! lock (QA-108). Every config value a pass looks at comes from one run at its start
+//! ([`Store::repo_config`](crate::store::Store::repo_config)), so a pass that only reports makes
+//! at most four. A second run changes nothing (QA-060).
+//!
+//! **Named checks** (QA-108; Appendix M "Diagnostics checks"): each id above is a check of its
+//! own ([`CHECK_IDS`]). [`DoctorChecks::run`] runs one in the default workspace as
+//! `workspace.doctor {fix: false}` does, so it changes nothing; Diagnostics' checks registry
+//! runs them by themselves and for `diagnostics.check_run`. A check that `workspace.doctor`
+//! leaves out when it doesn't apply (`legacy.unreadable`, `legacy.stray_file`,
+//! `legacy.sealed_refs`, `instruction.*`) is `ok` there, saying so. The backup checks are named
+//! checks too ([`BACKUP_CHECK_IDS`]; [`DoctorChecks::backup`]): one runs alone, so asking for the
+//! tool opens no drive, and none needs the workspace's folder.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use lil_platform::fs::Probe;
 use lil_platform::names::{
     LEGACY_WORKSPACE_DIR, LEGACY_WORKSPACE_FILE, WORKSPACE_DIR, WORKSPACE_FILE,
 };
+use lil_platform::timing;
 use lil_protocol::lowering::mcp_name;
+use lil_protocol::words::{counted, is_are};
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, ToolDescriptor, codes};
 use lil_schema::{AssetRef, LEGACY_SCHEME, Manifest, SCHEME, Version, bare_sha256};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::backup_tools::Backups;
+use super::backup_tools::{Backups, DRIVE_CHECK, DoctorLine};
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
     WORKSPACE_MODULE, hook_state, lfs_block, with_lfs_block, with_lines, write_hook,
 };
+use crate::events::{Op, PlacedSink};
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
+use crate::session::Session;
+use crate::store::git_config::{
+    GIT_FLOOR, GIT_RUN_LIMIT, GitFailure, GitRunError, RepoConfig, timed_pass,
+};
 use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
 use crate::store::{
-    DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, instruction_component,
-    names_instruction, path_key,
+    DOCTOR_EXEMPT_PATH, OrphanWalk, Store, StoreError, Writer, WsPath, fsops,
+    instruction_component, names_instruction, path_key,
 };
-use crate::workspace::{OpenWorkspace, volume_warnings};
+use crate::workspace::{OpenWorkspace, WorkspaceHub, synced, volume_warnings};
 
 const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what is safe to \
     repair: the git repository's core.longpaths=true and lfs.setlockablereadonly=false (in the \
@@ -139,11 +174,50 @@ const OK: &str = "ok";
 /// The `fixed` state.
 const FIXED: &str = "fixed";
 /// The `problem` state.
-const PROBLEM: &str = "problem";
+pub(crate) const PROBLEM: &str = "problem";
 /// The `info` state: worth knowing, nothing to do.
 const INFO: &str = "info";
 /// The `skipped` state: left as it is on purpose.
 const SKIPPED: &str = "skipped";
+
+/// Every doctor check's id, in the order `workspace.doctor` reports them (module docs): the
+/// workspace checks of the diagnostics checks registry (QA-108).
+pub const CHECK_IDS: [&str; 22] = [
+    "git.repository",
+    "git.core_longpaths",
+    "git.lfs_setlockablereadonly",
+    "git.core_autocrlf",
+    "gitignore.entries",
+    "gitattributes.entries",
+    "lfs.baseline",
+    "git.pre_commit",
+    "git.plain_binaries",
+    "sealed.readonly",
+    "workspace.volume",
+    "workspace.watcher",
+    "workspace.orphans",
+    "workspace.needs_repair",
+    "workspace.missing",
+    "legacy.names",
+    "legacy.unreadable",
+    "legacy.stray_file",
+    "legacy.sealed_refs",
+    "claude.rules",
+    "instruction.workspace_folder",
+    "instruction.files",
+];
+
+/// The backup checks' ids in the registry, in `workspace.doctor`'s order after [`CHECK_IDS`]:
+/// `backup.drive` is every drive's, `backup.drive.<destination id>` each.
+pub const BACKUP_CHECK_IDS: [&str; 4] = [
+    "backup.restic",
+    "backup.destinations",
+    "backup.drive",
+    "backup.age",
+];
+
+/// Git's global option that skips the operations that take optional locks (QA-108).
+const NO_OPTIONAL_LOCKS: &str = "--no-optional-locks";
 
 /// `workspace.doctor`'s arguments.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -182,7 +256,10 @@ pub struct DoctorCheck {
     /// (needs you; the detail says what to do), `warning` (worth a look; nothing fails), `info`
     /// (worth knowing, nothing to do) or `skipped` (left as it is on purpose).
     pub state: String,
-    /// What was found or done, in plain words; a `problem` ends with ` — <what to do>`.
+    /// What was found or done, in plain words; a `problem` says ` — <what to do>`. A path, a
+    /// list of paths or an error that may name one comes last on its line, after `: `, so the
+    /// path cut of the diagnostics store, which runs to the end of a line, keeps the advice
+    /// (Appendix M "App reports").
     pub detail: String,
     /// The offer that fixes it (`lfs_baseline`, `pre_commit`), which `lil doctor` lists after
     /// you answer y; absent when no offer does.
@@ -214,28 +291,468 @@ struct DoctorResult {
     checks: Vec<DoctorCheck>,
 }
 
-/// What the tool keeps: the core's probe and git environment, every registered tool's
-/// descriptor (set once every tool is registered), and the backup services (set when the
-/// backup tools are registered).
+/// Where `workspace.doctor`'s results go (QA-108, QA-114): Diagnostics, which verifies the
+/// finding of each check that passes. `tools` defines it so that it names no `diagnostics`
+/// type; `server` fills the slot ([`super::AssetServices::doctor_results`]).
+pub trait DoctorResults: Send + Sync {
+    /// One `workspace.doctor` pass in the workspace `workspace_id` reported `checks`.
+    fn reported(&self, workspace_id: &str, checks: &[DoctorCheck]);
+}
+
+/// The late-bound [`DoctorResults`] slot.
+pub type DoctorResultsSlot = Arc<OnceLock<Arc<dyn DoctorResults>>>;
+
+/// What the tool keeps: the core's probe and git environment (with `GIT_OPTIONAL_LOCKS=0`), how
+/// long one git run may take, every registered tool's descriptor (set once every tool is
+/// registered), where its results go, and the backup services (set when the backup tools are
+/// registered; empty in a core that serves none).
 struct Doctor {
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
+    git_limit: Duration,
     tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+    results: DoctorResultsSlot,
     backups: Arc<OnceLock<Arc<Backups>>>,
 }
 
-/// Registers `workspace.doctor` on `reg`. `git_env` is added to every `git` it runs.
+impl Doctor {
+    fn new(
+        probe: Arc<dyn Probe>,
+        git_env: &[(OsString, OsString)],
+        tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+        results: DoctorResultsSlot,
+        backups: Arc<OnceLock<Arc<Backups>>>,
+    ) -> Doctor {
+        let mut env = git_env.to_vec();
+        env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+        Doctor {
+            probe,
+            git_env: Arc::new(env),
+            git_limit: GIT_RUN_LIMIT,
+            tools,
+            results,
+            backups,
+        }
+    }
+}
+
+/// What one `workspace.doctor` pass does beside reporting: `fix`, and the offers it runs.
+struct Pass {
+    fix: bool,
+    rename: bool,
+    rules: bool,
+    lfs: bool,
+    hook: bool,
+    who: Writer,
+}
+
+impl Pass {
+    /// `workspace.doctor {fix: false}`: it changes nothing.
+    const REPORT_ONLY: Pass = Pass {
+        fix: false,
+        rename: false,
+        rules: false,
+        lfs: false,
+        hook: false,
+        who: Writer::Other,
+    };
+}
+
+/// The doctor's named checks (module docs), for Diagnostics' checks registry: run one at a
+/// time in the default workspace, changing nothing.
+#[derive(Clone)]
+pub struct DoctorChecks {
+    doctor: Arc<Doctor>,
+    hub: Arc<WorkspaceHub>,
+}
+
+impl std::fmt::Debug for DoctorChecks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoctorChecks").finish_non_exhaustive()
+    }
+}
+
+impl DoctorChecks {
+    /// The named checks over `hub`'s default workspace, with the core's probe, its git
+    /// environment and the registered tools (as [`register_doctor_tools`] keeps them).
+    pub fn new(
+        hub: Arc<WorkspaceHub>,
+        probe: Arc<dyn Probe>,
+        git_env: &[(OsString, OsString)],
+        tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+    ) -> DoctorChecks {
+        DoctorChecks {
+            doctor: Arc::new(Doctor::new(
+                probe,
+                git_env,
+                tools,
+                DoctorResultsSlot::default(),
+                Arc::default(),
+            )),
+            hub,
+        }
+    }
+
+    /// These checks with `limit` for each git run, in place of [`GIT_RUN_LIMIT`].
+    #[must_use]
+    pub fn with_git_limit(self, limit: Duration) -> DoctorChecks {
+        self.with(|d| d.git_limit = limit)
+    }
+
+    /// These checks with the backup services' slot ([`Registry::backups`]), for the backup
+    /// checks.
+    #[must_use]
+    pub fn with_backups(self, backups: Arc<OnceLock<Arc<Backups>>>) -> DoctorChecks {
+        self.with(|d| d.backups = backups)
+    }
+
+    fn with(mut self, set: impl FnOnce(&mut Doctor)) -> DoctorChecks {
+        let mut doctor = Doctor {
+            probe: self.doctor.probe.clone(),
+            git_env: self.doctor.git_env.clone(),
+            git_limit: self.doctor.git_limit,
+            tools: self.doctor.tools.clone(),
+            results: self.doctor.results.clone(),
+            backups: self.doctor.backups.clone(),
+        };
+        set(&mut doctor);
+        self.doctor = Arc::new(doctor);
+        self
+    }
+
+    /// Runs the backup check `id` alone (module docs): the drives are looked at, not the
+    /// workspace's folder. The default workspace's id comes with `backup.age`'s line, which is
+    /// about it.
+    ///
+    /// # Errors
+    /// The check couldn't start, `skipped`: the core serves no backups, or `backup.age` has no
+    /// default workspace.
+    pub(crate) async fn backup(
+        &self,
+        id: &str,
+    ) -> Result<(Option<String>, DoctorLine), DoctorCheck> {
+        let cant_start = |why| Err(DoctorCheck::new(id, SKIPPED, why));
+        let Some(backups) = self.doctor.backups.get() else {
+            return cant_start("this core serves no backups; skipped");
+        };
+        let default = self.hub.default_id();
+        let is_age = id == "backup.age";
+        if is_age && default.is_none() {
+            return cant_start("no default workspace; skipped");
+        }
+        let line = backups.doctor_check(id, default.as_deref()).await;
+        Ok((default.filter(|_| is_age), line))
+    }
+
+    /// The ids of the drives' checks now (`backup.drive.<destination id>`); `None` when they can't
+    /// be told: the list of drives can't be read, or the core serves no backups (yet).
+    pub fn backup_drives(&self) -> Option<Vec<String>> {
+        let drives = self.doctor.backups.get()?.doctor_drives()?;
+        Some(drives.iter().map(|d| format!("{DRIVE_CHECK}{d}")).collect())
+    }
+
+    /// Runs check `id` ([`CHECK_IDS`]) in the default workspace as `workspace.doctor {fix:
+    /// false}` does: it changes nothing. `shared` is what the pass's earlier checks read, a new
+    /// one for a check on its own. The workspace's id comes with the result.
+    ///
+    /// # Errors
+    /// The check couldn't start, `skipped`: there is no default workspace, it can't be opened, or
+    /// its folder can't be listed.
+    pub async fn run(
+        &self,
+        id: &str,
+        shared: &mut SharedReads,
+    ) -> Result<(String, DoctorCheck), DoctorCheck> {
+        let open = self.default_open(id).await?;
+        if shared.workspace != open.ws.id {
+            *shared = SharedReads {
+                workspace: open.ws.id.clone(),
+                after: shared.after,
+                ..SharedReads::default()
+            };
+        }
+        let check = timed_pass(id, Box::pin(named_check(&self.doctor, &open, id, shared)))
+            .await
+            .unwrap_or_else(|| DoctorCheck::new(id, SKIPPED, "no such doctor check; skipped"));
+        Ok((open.ws.id.clone(), check))
+    }
+
+    /// The tools whose Claude Code rules the `claude_rules` offer would add to the default
+    /// workspace's settings now, by their suite names (`asset.get`; `lil_status` as it is):
+    /// the default workspace's folder, then those to allow and those to ask about, sorted; a
+    /// tool counts when either of its two rules is missing. `Err` says why the settings can't
+    /// be read.
+    pub async fn claude_rules_missing(
+        &self,
+    ) -> Result<(std::path::PathBuf, Vec<String>, Vec<String>), String> {
+        let open = self
+            .default_open("claude.rules")
+            .await
+            .map_err(|skipped| skipped.detail)?;
+        let rel = WsPath::parse(CLAUDE_SETTINGS).expect("the doctor's file names are valid");
+        let text = match open.store.read(&rel).await {
+            Ok(Some(bytes)) => String::from_utf8(bytes).map_err(|_| {
+                format!("The Claude Code settings file is not UTF-8 text: {CLAUDE_SETTINGS}")
+            })?,
+            Ok(None) => String::new(),
+            Err(e) => {
+                return Err(format!(
+                    "The Claude Code settings file can't be read ({e}): {CLAUDE_SETTINGS}"
+                ));
+            }
+        };
+        let placed = placed_rules(&text).ok_or_else(|| {
+            format!(
+                "The Claude Code settings file is not a JSON object with permissions lists: \
+                 {CLAUDE_SETTINGS}"
+            )
+        })?;
+        let tools = self.doctor.tools.get().map_or(&[][..], Vec::as_slice);
+        let (allow, ask) = claude_rules(tools);
+        let suite_name = |lowered: &str| {
+            tools
+                .iter()
+                .find(|t| mcp_name(&t.name) == lowered)
+                .map_or_else(|| lowered.to_string(), |t| t.name.clone())
+        };
+        let names = |rules: Vec<String>| {
+            let mut names: Vec<String> = rules
+                .into_iter()
+                .filter(|rule| !placed.contains(rule))
+                .filter_map(|rule| {
+                    CLAUDE_TOOL_PREFIXES
+                        .iter()
+                        .find_map(|p| rule.strip_prefix(p).map(suite_name))
+                })
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        Ok((open.ws.path.clone(), names(allow), names(ask)))
+    }
+
+    /// Runs `offer` in the default workspace, written as `caller`'s, as `workspace.doctor {fix:
+    /// false, offers: [offer]}` does (a Diagnostics fix, QA-112): the result of the check it
+    /// fixes ([`DoctorOffer::check`]). `skipped` when there is no default workspace or it can't
+    /// be opened. Who may run an offer is the caller's to check ([`offers_allowed`]).
+    pub async fn offer(&self, offer: DoctorOffer, caller: &CallerKind) -> DoctorCheck {
+        let id = offer.check();
+        let open = match self.default_open(id).await {
+            Ok(open) => open,
+            Err(skipped) => return skipped,
+        };
+        let (d, store) = (&self.doctor, &open.store);
+        match offer {
+            DoctorOffer::LfsBaseline => lfs_check(store, true).await,
+            DoctorOffer::PreCommit => {
+                pre_commit_check(store, &read_config(d, store).await, true).await
+            }
+            DoctorOffer::ClaudeRules => {
+                let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
+                claude_rules_check(store, tools, true).await
+            }
+            DoctorOffer::LegacyNames => match legacy_group(&open, true, Writer::of(caller)).await {
+                Err(names) => names,
+                Ok(checks) => checks
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .unwrap_or_else(|| DoctorCheck::new(id, OK, "nothing to rename")),
+            },
+        }
+    }
+
+    /// The orphans' work over the same workspaces (CORE-038; `orphan_put_back` and
+    /// `orphan_trash`, Diagnostics' fixes of `store.orphan`).
+    pub fn orphans(&self) -> super::OrphanWork {
+        super::OrphanWork::new(self.hub.clone())
+    }
+
+    /// The default workspace's id, the subject of its `workspace:` place.
+    pub fn default_id(&self) -> Option<String> {
+        self.hub.default_id()
+    }
+
+    /// The folder of workspace `id`, open now or the default one, as a fix's confirmation
+    /// names it; `None` when it is neither.
+    pub fn folder_of(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.hub
+            .opened()
+            .into_iter()
+            .map(|w| w.ws.clone())
+            .chain(self.hub.default_ref())
+            .find(|w| w.id == id)
+            .map(|w| w.path)
+    }
+
+    /// The default workspace, open and its folder there; else check `id`'s `skipped` result
+    /// saying why.
+    async fn default_open(&self, id: &str) -> Result<Arc<OpenWorkspace>, DoctorCheck> {
+        let Some(ws) = self.hub.default_ref() else {
+            return Err(DoctorCheck::new(
+                id,
+                SKIPPED,
+                "no default workspace; skipped",
+            ));
+        };
+        let open = self.hub.open(&ws).await.map_err(|e| {
+            DoctorCheck::new(
+                id,
+                SKIPPED,
+                format!(
+                    "the default workspace can't be opened: {}; skipped",
+                    e.message
+                ),
+            )
+        })?;
+        match folder_gone(&open).await {
+            Some(why) => Err(DoctorCheck::new(id, SKIPPED, why)),
+            None => Ok(open),
+        }
+    }
+}
+
+/// Why no check of `open` can look at anything: its folder can't be listed (its drive is
+/// unplugged, or it was moved or removed while the core keeps it open). `None` when it can.
+async fn folder_gone(open: &OpenWorkspace) -> Option<String> {
+    let root = lil_platform::fs::long_path(&open.ws.path);
+    let listed = tokio::task::spawn_blocking(move || std::fs::read_dir(root).map(drop))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    let e = listed.err()?;
+    Some(format!(
+        "this wasn't checked: the workspace folder can't be read — connect its drive or put the \
+         folder back, then run lil doctor again; skipped: {e}"
+    ))
+}
+
+impl DoctorOffer {
+    /// The check the offer fixes.
+    pub const fn check(self) -> &'static str {
+        match self {
+            DoctorOffer::LegacyNames => "legacy.names",
+            DoctorOffer::ClaudeRules => "claude.rules",
+            DoctorOffer::LfsBaseline => "lfs.baseline",
+            DoctorOffer::PreCommit => "git.pre_commit",
+        }
+    }
+}
+
+/// What the checks of one pass share, so that a pass reads each once: the repository's config,
+/// and the results of checks computed together, each taken once.
+#[derive(Default)]
+pub struct SharedReads {
+    /// The workspace they are of.
+    workspace: String,
+    /// How many check runs and `workspace.doctor` reports there had been when they were made:
+    /// one since then may have read anew, so they are dropped (`Diagnostics::run_one`).
+    pub(crate) after: u64,
+    config: Option<ConfigRead>,
+    computed: Vec<DoctorCheck>,
+}
+
+/// Check `id` alone, as a report-only pass gives it (module docs): the checks it is computed
+/// with run too, and `shared` keeps their results for the rest of the pass. `None` for an id
+/// that is no doctor check.
+async fn named_check(
+    d: &Doctor,
+    open: &OpenWorkspace,
+    id: &str,
+    shared: &mut SharedReads,
+) -> Option<DoctorCheck> {
+    let pass = &Pass::REPORT_ONLY;
+    let store = &open.store;
+    if let Some(at) = shared.computed.iter().position(|c| c.id == id) {
+        return Some(shared.computed.swap_remove(at));
+    }
+    if id.starts_with("git.") && shared.config.is_none() {
+        shared.config = Some(read_config(d, store).await);
+    }
+    let config = shared.config.as_ref().unwrap_or(&None);
+    let together = match id {
+        "git.repository"
+        | "git.core_longpaths"
+        | "git.lfs_setlockablereadonly"
+        | "git.core_autocrlf" => git_checks(d, store, config, false).await,
+        "workspace.needs_repair" | "workspace.missing" => index_checks(open).await,
+        "legacy.names" | "legacy.unreadable" | "legacy.stray_file" | "legacy.sealed_refs" => {
+            let found = legacy_group(open, false, pass.who).await;
+            let unchecked = found.is_err();
+            let mut checks = found.unwrap_or_else(|names| vec![names]);
+            for id in [
+                "legacy.unreadable",
+                "legacy.stray_file",
+                "legacy.sealed_refs",
+            ] {
+                if unchecked {
+                    let why = "the names from before the rename can't be checked; skipped";
+                    checks.push(DoctorCheck::new(id, SKIPPED, why));
+                } else if !checks.iter().any(|c| c.id == id) {
+                    checks.push(not_there(id));
+                }
+            }
+            checks
+        }
+        "gitignore.entries" | "gitattributes.entries" => {
+            vec![file_entries(store, id, pass).await]
+        }
+        "lfs.baseline" => vec![lfs_check(store, false).await],
+        "git.pre_commit" => vec![pre_commit_check(store, config, false).await],
+        "git.plain_binaries" => vec![plain_binaries_check(d, store, config).await],
+        "sealed.readonly" => vec![sealed_check(d, open, false).await],
+        "workspace.volume" => vec![volume_check(d, &open.ws.path)],
+        "workspace.watcher" => vec![watcher_check(open)],
+        "workspace.orphans" => vec![orphans_check(open).await],
+        "claude.rules" => {
+            let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
+            vec![claude_rules_check(store, tools, false).await]
+        }
+        "instruction.workspace_folder" => {
+            vec![instruction_folder_check(open).unwrap_or_else(|| not_there(id))]
+        }
+        "instruction.files" => {
+            vec![
+                instruction_check(open)
+                    .await
+                    .unwrap_or_else(|| not_there(id)),
+            ]
+        }
+        _ => return None,
+    };
+    shared.computed.extend(together);
+    let at = shared.computed.iter().position(|c| c.id == id)?;
+    Some(shared.computed.swap_remove(at))
+}
+
+/// `ok` for a check that `workspace.doctor` leaves out when it doesn't apply (module docs).
+fn not_there(id: &str) -> DoctorCheck {
+    let detail = match id {
+        "legacy.unreadable" => "every manifest could be read for names from before the rename",
+        "legacy.stray_file" => "the workspace has no workspace file from before the rename",
+        "legacy.sealed_refs" => "no sealed snapshot keeps refs from before the rename",
+        "instruction.workspace_folder" => {
+            "the workspace folder isn't in a folder Claude Code reads as instructions or settings"
+        }
+        _ => "no path Claude Code loads as instructions or settings",
+    };
+    DoctorCheck::new(id, OK, detail)
+}
+
+/// Registers `workspace.doctor` on `reg`. `git_env` is added to every `git` it runs; its
+/// results go to `results` once that is filled.
 pub fn register_doctor_tools(
     reg: &mut Registry,
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
+    results: DoctorResultsSlot,
 ) {
-    let doctor = Arc::new(Doctor {
+    let doctor = Arc::new(Doctor::new(
         probe,
-        git_env,
-        tools: reg.all_tools(),
-        backups: reg.backups(),
-    });
+        &git_env,
+        reg.all_tools(),
+        results,
+        reg.backups(),
+    ));
     reg.register(typed_tool(
         "workspace.doctor",
         DOCTOR_DESCRIPTION,
@@ -254,75 +771,131 @@ async fn run(
     args: DoctorArgs,
 ) -> Result<(DoctorResult, String), ErrorBody> {
     let open = ctx.workspace()?.clone();
-    let fix = args.fix;
-    let rename = args.offers.contains(&DoctorOffer::LegacyNames);
-    let rules = args.offers.contains(&DoctorOffer::ClaudeRules);
-    let lfs = args.offers.contains(&DoctorOffer::LfsBaseline);
-    let hook = args.offers.contains(&DoctorOffer::PreCommit);
+    let pass = Pass {
+        fix: args.fix,
+        rename: args.offers.contains(&DoctorOffer::LegacyNames),
+        rules: args.offers.contains(&DoctorOffer::ClaudeRules),
+        lfs: args.offers.contains(&DoctorOffer::LfsBaseline),
+        hook: args.offers.contains(&DoctorOffer::PreCommit),
+        who: Writer::of(&ctx.session.caller),
+    };
     if !args.offers.is_empty() {
         refuse_offers(ctx)?;
     }
-    let who = Writer::of(&ctx.session.caller);
-    let mut checks = git_checks(d, &open.store, fix).await;
-    checks.push(
-        lines_check(
-            &open.store,
-            ".gitignore",
-            "gitignore.entries",
-            &GITIGNORE_ENTRIES,
-            fix,
-            who,
-        )
-        .await,
-    );
-    checks.push(
-        lines_check(
-            &open.store,
-            ".gitattributes",
-            "gitattributes.entries",
-            &[GITATTRIBUTES_ENTRY],
-            fix,
-            who,
-        )
-        .await,
-    );
-    checks.push(lfs_check(&open.store, lfs).await);
-    checks.push(pre_commit_check(d, &open.store, hook).await);
-    checks.push(plain_binaries_check(d, &open.store).await);
-    checks.push(sealed_check(d, &open, fix).await);
-    checks.push(volume_check(d, &open.ws.path));
-    checks.push(watcher_check(&open));
-    checks.extend(listed_checks(&open).await);
-    checks.extend(legacy_checks(&open, rename, who).await);
-    let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
-    checks.push(claude_rules_check(&open.store, tools, rules).await);
-    checks.extend(instruction_folder_check(&open));
-    checks.extend(instruction_check(&open).await);
-    if let Some(backups) = d.backups.get() {
-        let backup = backups.doctor_checks(&open.ws.id).await;
-        checks.extend(
-            backup
-                .into_iter()
-                .map(|(id, state, detail)| DoctorCheck::new(&id, state, detail)),
-        );
+    let (mut checks, backups) = timed_pass(
+        "workspace.doctor",
+        Box::pin(async {
+            let checks = match folder_gone(&open).await {
+                Some(why) => CHECK_IDS
+                    .iter()
+                    .map(|id| DoctorCheck::new(id, SKIPPED, why.as_str()))
+                    .collect(),
+                None => every_check(d, &open, &pass).await,
+            };
+            // Last, and also without the workspace's folder: they look at the drives.
+            let backups = step("backup.restic", backup_checks(d, &open)).await;
+            (checks, backups)
+        }),
+    )
+    .await;
+    if let Some(results) = d.results.get() {
+        let mut told = checks.clone();
+        for line in &backups {
+            told.push(DoctorCheck::new(&line.id, line.taken_as, &*line.detail));
+        }
+        let ran = |id: &str| backups.iter().any(|line| line.id == id);
+        // Left out when there is a drive: the list was read, which is this check's pass.
+        if ran("backup.age") && !ran("backup.destinations") {
+            told.push(DoctorCheck::new("backup.destinations", OK, ""));
+        }
+        results.reported(&open.ws.id, &told);
     }
+    let printed = |line: DoctorLine| DoctorCheck::new(&line.id, line.state, line.detail);
+    checks.extend(backups.into_iter().map(printed));
     let count = |state: &str| checks.iter().filter(|c| c.state == state).count();
     let summary = format!(
-        "{} ok, {} fixed, {} problem(s)",
+        "{} ok, {} fixed, {} problem(s), {} skipped",
         count(OK),
         count(FIXED),
-        count(PROBLEM)
+        count(PROBLEM),
+        count(SKIPPED)
     );
     Ok((DoctorResult { checks }, summary))
 }
 
-/// An offer runs only for the person: from `lil` (whose `lil doctor` asks first) or the app, in
-/// an interactive session. An agent's call (`mcp`, `assistant`) or a non-interactive session
-/// is `caller.not_allowed`, and nothing runs.
-fn refuse_offers(ctx: &CallCtx) -> Result<(), ErrorBody> {
-    let session = &ctx.session;
+/// Every check of one `workspace.doctor` pass, in order (module docs).
+async fn every_check(d: &Doctor, open: &OpenWorkspace, pass: &Pass) -> Vec<DoctorCheck> {
+    let store = &open.store;
+    let config = step("git.repository", read_config(d, store)).await;
+    let mut checks = git_checks(d, store, &config, pass.fix).await;
+    for id in ["gitignore.entries", "gitattributes.entries"] {
+        checks.push(step(id, file_entries(store, id, pass)).await);
+    }
+    checks.push(step("lfs.baseline", lfs_check(store, pass.lfs)).await);
+    checks.push(
+        step(
+            "git.pre_commit",
+            pre_commit_check(store, &config, pass.hook),
+        )
+        .await,
+    );
+    checks.push(
+        step(
+            "git.plain_binaries",
+            plain_binaries_check(d, store, &config),
+        )
+        .await,
+    );
+    checks.push(step("sealed.readonly", sealed_check(d, open, pass.fix)).await);
+    checks.push(step("workspace.volume", async { volume_check(d, &open.ws.path) }).await);
+    checks.push(watcher_check(open));
+    checks.push(step("workspace.orphans", orphans_check(open)).await);
+    // The two from the index, computed together, and the legacy ones.
+    checks.extend(step("workspace.needs_repair", index_checks(open)).await);
+    checks.extend(step("legacy.names", legacy_checks(open, pass.rename, pass.who)).await);
+    let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
+    checks.push(step("claude.rules", claude_rules_check(store, tools, pass.rules)).await);
+    checks.extend(instruction_folder_check(open));
+    checks.extend(step("instruction.files", instruction_check(open)).await);
+    checks
+}
+
+/// The backup checks ([`Backups::doctor_checks`]), last in a pass (module docs); none in a core
+/// that serves no backups.
+async fn backup_checks(d: &Doctor, open: &OpenWorkspace) -> Vec<DoctorLine> {
+    match d.backups.get() {
+        Some(backups) => backups.doctor_checks(&open.ws.id).await,
+        None => Vec::new(),
+    }
+}
+
+/// Runs the pass's check `id` and logs how long it took ([`timing`]).
+async fn step<T>(id: &str, check: impl Future<Output = T>) -> T {
+    timing::timed("check", id, check).await
+}
+
+/// `gitignore.entries` or `gitattributes.entries` ([`lines_check`]).
+async fn file_entries(store: &Store, id: &str, pass: &Pass) -> DoctorCheck {
+    let (file, lines): (&str, &[&str]) = if id == "gitignore.entries" {
+        (".gitignore", &GITIGNORE_ENTRIES)
+    } else {
+        (".gitattributes", &[GITATTRIBUTES_ENTRY])
+    };
+    lines_check(store, file, id, lines, pass.fix, pass.who).await
+}
+
+/// Whether `session` may run an offer: only the person's, from `lil` (whose `lil doctor` asks
+/// first) or the app, in an interactive session; never an agent's (`mcp`, `assistant`). A
+/// Diagnostics fix that is an offer follows the same rule (QA-112).
+pub fn offers_allowed(session: &Session) -> bool {
     let person = matches!(session.caller, CallerKind::Cli | CallerKind::Ui(_));
-    if person && !session.non_interactive {
+    person && !session.non_interactive
+}
+
+/// An offer runs only for the person ([`offers_allowed`]). An agent's call or a
+/// non-interactive session is `caller.not_allowed`, and nothing runs.
+fn refuse_offers(ctx: &CallCtx) -> Result<(), ErrorBody> {
+    if offers_allowed(&ctx.session) {
         return Ok(());
     }
     Err(ErrorBody::new(
@@ -337,14 +910,55 @@ fn refuse_offers(ctx: &CallCtx) -> Result<(), ErrorBody> {
 // Git.
 // ---------------------------------------------------------------------------------------------
 
+/// What a pass's one read of the repository's config gave ([`Store::repo_config`]); `None`
+/// when the workspace isn't a git repository.
+type ConfigRead = Option<Result<RepoConfig, GitFailure>>;
+
+async fn read_config(d: &Doctor, store: &Store) -> ConfigRead {
+    // One that can't be looked at is git's to judge.
+    if matches!(store.root().join(".git").try_exists(), Ok(false)) {
+        return None;
+    }
+    Some(store.repo_config(&d.git_env, d.git_limit).await)
+}
+
+/// Check `id` when git gave no answer: it wasn't looked at, so it is `skipped` (module docs).
+fn git_silent(id: &str, e: &GitRunError) -> DoctorCheck {
+    let detail = match e {
+        GitRunError::Missing => "this wasn't checked: git isn't on PATH — install Git for \
+             Windows, then run lil doctor again; skipped"
+            .to_string(),
+        GitRunError::Start(e) => format!(
+            "this wasn't checked: git couldn't be started — repair or reinstall Git for \
+             Windows, then run lil doctor again; skipped: {e}"
+        ),
+        GitRunError::TimedOut => "this wasn't checked: git didn't answer in time, which happens \
+             on a busy PC, and nothing is known to be wrong; skipped"
+            .to_string(),
+    };
+    DoctorCheck::new(id, SKIPPED, detail)
+}
+
+/// Check `id` when the config couldn't be read: `git.repository` says what git said.
+fn config_unread(id: &str, e: &GitFailure) -> DoctorCheck {
+    match e {
+        GitFailure::Run(e) => git_silent(id, e),
+        GitFailure::Said(_) => DoctorCheck::new(
+            id,
+            SKIPPED,
+            "this wasn't checked: git can't read this repository, as the check git.repository \
+             says; skipped",
+        ),
+    }
+}
+
 /// `git.repository`, `git.core_longpaths`, `git.lfs_setlockablereadonly`, `git.core_autocrlf`.
-async fn git_checks(d: &Doctor, store: &Store, fix: bool) -> Vec<DoctorCheck> {
-    const GIT_IDS: [&str; 3] = [
-        "git.core_longpaths",
-        "git.lfs_setlockablereadonly",
-        "git.core_autocrlf",
-    ];
-    if !store.root().join(".git").exists() {
+async fn git_checks(d: &Doctor, store: &Store, config: &ConfigRead, fix: bool) -> Vec<DoctorCheck> {
+    const LONG_PATHS: &str = "git.core_longpaths";
+    const LOCKABLE: &str = "git.lfs_setlockablereadonly";
+    const AUTOCRLF: &str = "git.core_autocrlf";
+    const GIT_IDS: [&str; 3] = [LONG_PATHS, LOCKABLE, AUTOCRLF];
+    let Some(config) = config else {
         let mut checks = vec![DoctorCheck::new(
             "git.repository",
             OK,
@@ -356,50 +970,64 @@ async fn git_checks(d: &Doctor, store: &Store, fix: bool) -> Vec<DoctorCheck> {
                 .map(|id| DoctorCheck::new(id, OK, "not a git repository; skipped")),
         );
         return checks;
-    }
+    };
+    let repository = match config {
+        Err(GitFailure::Run(e)) => git_silent("git.repository", e),
+        Err(GitFailure::Said(said)) => DoctorCheck::new(
+            "git.repository",
+            PROBLEM,
+            format!(
+                "git can't read this repository, so nothing of it was checked — repair what git \
+                 names, then run lil doctor again (Git {}.{} or later is needed): {said}",
+                GIT_FLOOR.0, GIT_FLOOR.1
+            ),
+        ),
+        Ok(_) => DoctorCheck::new("git.repository", OK, "the workspace is a git repository"),
+    };
+    let config = match config {
+        Ok(config) => config,
+        Err(e) => {
+            let unread = GIT_IDS.iter().map(|id| config_unread(id, e));
+            return std::iter::once(repository).chain(unread).collect();
+        }
+    };
+    let (long, lockable) = (config.own_longpaths, config.own_lockable);
     vec![
-        DoctorCheck::new("git.repository", OK, "the workspace is a git repository"),
-        git_setting(
-            d,
-            store,
-            "git.core_longpaths",
-            "core.longpaths",
-            "true",
-            fix,
+        repository,
+        step(
+            LONG_PATHS,
+            git_setting(d, store, LONG_PATHS, "core.longpaths", long, true, fix),
         )
         .await,
-        git_setting(
-            d,
-            store,
-            "git.lfs_setlockablereadonly",
-            "lfs.setlockablereadonly",
-            "false",
-            fix,
+        step(
+            LOCKABLE,
+            git_setting(
+                d,
+                store,
+                LOCKABLE,
+                "lfs.setlockablereadonly",
+                lockable,
+                false,
+                fix,
+            ),
         )
         .await,
-        autocrlf_check(d, store).await,
+        autocrlf_check(AUTOCRLF, config.autocrlf.as_deref()),
     ]
 }
 
-/// One boolean of the repository's own config (`git config --local`): `ok` when it already
-/// says `want`, else set with `fix` (`fixed`) or a `problem`.
+/// One boolean of the repository's own config (`git config --local`), `current` now: `ok` when
+/// it already says `want`, else set with `fix` (`fixed`) or a `problem`.
 async fn git_setting(
     d: &Doctor,
     store: &Store,
     id: &str,
     key: &str,
-    want: &str,
+    current: Option<bool>,
+    want: bool,
     fix: bool,
 ) -> DoctorCheck {
-    let env = d.git_env.as_slice();
-    let current = match store
-        .git(&["config", "--local", "--type=bool", "--get", key], env)
-        .await
-    {
-        Ok(out) => out,
-        Err(e) => return git_problem(id, key, &e),
-    };
-    if current.code == Some(0) && current.stdout.trim() == want {
+    if current == Some(want) {
         return DoctorCheck::new(
             id,
             OK,
@@ -413,7 +1041,9 @@ async fn git_setting(
             format!("{key} isn't {want} in this repository's config — run lil doctor to set it"),
         );
     }
-    match store.git(&["config", "--local", key, want], env).await {
+    let value = want.to_string();
+    let args = [NO_OPTIONAL_LOCKS, "config", "--local", key, &value];
+    match store.git(&args, &d.git_env, d.git_limit).await {
         Ok(out) if out.code == Some(0) => DoctorCheck::new(
             id,
             FIXED,
@@ -423,44 +1053,35 @@ async fn git_setting(
             id,
             PROBLEM,
             format!(
-                "`git config --local {key} {want}` failed: {} — check the repository's \
-                 .git\\config",
+                "`git config --local {key} {want}` failed — check the repository's config file: \
+                 .git\\config: {}",
                 out.stderr.trim()
             ),
         ),
-        Err(e) => git_problem(id, key, &e),
+        // The setting was read, and is wrong.
+        Err(_) => DoctorCheck::new(
+            id,
+            PROBLEM,
+            format!(
+                "{key} isn't {want} in this repository's config, and git didn't answer when it \
+                 was set — run lil doctor again"
+            ),
+        ),
     }
 }
 
-fn git_problem(id: &str, key: &str, e: &StoreError) -> DoctorCheck {
-    DoctorCheck::new(
-        id,
-        PROBLEM,
-        format!("{key} can't be read: {e} — make sure git is installed and on PATH"),
-    )
-}
-
-/// `git.core_autocrlf`: the effective value (every config the core's git reads), report only.
-async fn autocrlf_check(d: &Doctor, store: &Store) -> DoctorCheck {
-    const ID: &str = "git.core_autocrlf";
-    let out = match store
-        .git(&["config", "--get", "core.autocrlf"], d.git_env.as_slice())
-        .await
-    {
-        Ok(out) => out,
-        Err(e) => return git_problem(ID, "core.autocrlf", &e),
+/// `git.core_autocrlf`: the effective `value` (every config the core's git reads), report only.
+fn autocrlf_check(id: &str, value: Option<&str>) -> DoctorCheck {
+    let Some(value) = value.map(str::to_ascii_lowercase) else {
+        return DoctorCheck::new(id, OK, "core.autocrlf is not set");
     };
-    if out.code != Some(0) {
-        return DoctorCheck::new(ID, OK, "core.autocrlf is not set");
-    }
-    let value = out.stdout.trim().to_ascii_lowercase();
     let effect = match value.as_str() {
         "true" => "git gives text files outside projects/ CRLF line endings on checkout",
         "input" => "git turns CRLF into LF in text files outside projects/ when they are committed",
-        _ => return DoctorCheck::new(ID, OK, format!("core.autocrlf is {value}")),
+        _ => return DoctorCheck::new(id, OK, format!("core.autocrlf is {value}")),
     };
     DoctorCheck::new(
-        ID,
+        id,
         PROBLEM,
         format!(
             "core.autocrlf is {value}, so {effect} (projects/ itself is kept as is by \
@@ -497,11 +1118,7 @@ async fn lines_check(
         },
         Ok(None) => String::new(),
         Err(e) => {
-            return DoctorCheck::new(
-                id,
-                PROBLEM,
-                format!("{file} can't be read: {e} — check the file"),
-            );
+            return DoctorCheck::new(id, SKIPPED, format!("{file} can't be read; skipped: {e}"));
         }
     };
     let have: Vec<&str> = text.lines().map(str::trim_end).collect();
@@ -518,7 +1135,7 @@ async fn lines_check(
         return DoctorCheck::new(
             id,
             PROBLEM,
-            format!("{file} lacks {listed} — run lil doctor to add them"),
+            format!("{file} lacks LILITH's entries — run lil doctor to add them: {listed}"),
         );
     }
     let entries: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
@@ -531,7 +1148,7 @@ async fn lines_check(
         Err(e) => DoctorCheck::new(
             id,
             PROBLEM,
-            format!("{file} can't be written: {e} — add {listed} yourself"),
+            format!("{file} can't be written ({e}) — add its LILITH entries yourself: {listed}"),
         ),
     }
 }
@@ -564,11 +1181,8 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
         },
         Ok(None) => String::new(),
         Err(e) => {
-            return DoctorCheck::new(
-                ID,
-                PROBLEM,
-                format!(".gitattributes can't be read: {e} — check the file"),
-            );
+            let why = format!(".gitattributes can't be read; skipped: {e}");
+            return DoctorCheck::new(ID, SKIPPED, why);
         }
     };
     match lfs_block(&text) {
@@ -610,31 +1224,27 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
         Err(e) => DoctorCheck::new(
             ID,
             PROBLEM,
-            format!(".gitattributes can't be written: {e} — run lil doctor again"),
+            format!(".gitattributes can't be written — run lil doctor again: {e}"),
         ),
     }
 }
 
 /// `git.pre_commit`: `ok` with the suite's hook, `info` with another hook, a set
 /// `core.hooksPath` or a linked worktree (no offer), a `problem` offering [`HOOK_OFFER`] with
-/// none of these (installed, create-new, only when `offered`), `skipped` without a repository.
-async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorCheck {
+/// none of these (installed, create-new, only when `offered`), `skipped` without a repository
+/// or when the config or the hook can't be read.
+async fn pre_commit_check(store: &Store, config: &ConfigRead, offered: bool) -> DoctorCheck {
     const ID: &str = "git.pre_commit";
-    let state = match hook_state(store, d.git_env.as_slice()).await {
+    let config = match config {
+        None => return DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped"),
+        Some(Err(e)) => return config_unread(ID, e),
+        Some(Ok(config)) => config,
+    };
+    let state = match hook_state(store, config.hooks_path.as_deref()).await {
         Ok(state) => state,
-        Err(why) => {
-            return DoctorCheck::new(
-                ID,
-                PROBLEM,
-                format!(
-                    "the pre-commit hook can't be checked: {why} — make sure git is installed \
-                     and on PATH"
-                ),
-            );
-        }
+        Err(why) => return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped")),
     };
     match state {
-        HookState::NoRepository => DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped"),
         HookState::Ours => DoctorCheck::new(
             ID,
             OK,
@@ -679,13 +1289,16 @@ async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorChe
             Err(e) => DoctorCheck::new(
                 ID,
                 PROBLEM,
-                format!(".git\\hooks\\pre-commit can't be written: {e} — run lil doctor again"),
+                format!(
+                    "the pre-commit hook can't be written ({e}) — run lil doctor again: \
+                     .git\\hooks\\pre-commit"
+                ),
             ),
         },
     }
 }
 
-/// How many paths `git.plain_binaries` names before "and N more".
+/// How many paths `git.plain_binaries` names; the rest are counted.
 const PLAIN_LISTED: usize = 200;
 /// A git-lfs pointer is under 1 KiB ...
 const POINTER_MAX: u64 = 1024;
@@ -736,18 +1349,20 @@ fn lfs_class(path: &str, icase: bool) -> Option<usize> {
 
 /// `git.plain_binaries` (`info`; ARCH-086): the tracked files of the baseline's classes whose
 /// blob isn't a git-lfs pointer, with the command that migrates them, which it never runs.
-/// `skipped` without a repository or `git` on `PATH`.
-async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
+/// `skipped` without a repository or an answering git.
+async fn plain_binaries_check(d: &Doctor, store: &Store, config: &ConfigRead) -> DoctorCheck {
     const ID: &str = "git.plain_binaries";
-    if !store.root().join(".git").exists() {
-        return DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped");
-    }
-    if lil_platform::process::find_on_path("git").is_none() {
-        return DoctorCheck::new(ID, SKIPPED, "git isn't on PATH; skipped");
-    }
-    let (plain, unchecked) = match plain_binaries(d, store).await {
+    let config = match config {
+        None => return DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped"),
+        Some(Err(e)) => return config_unread(ID, e),
+        Some(Ok(config)) => config,
+    };
+    let (plain, unchecked) = match plain_binaries(d, store, config.ignorecase).await {
         Ok(found) => found,
-        Err(why) => return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped")),
+        Err(GitFailure::Run(e)) => return git_silent(ID, &e),
+        Err(GitFailure::Said(why)) => {
+            return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped"));
+        }
     };
     let unchecked = if unchecked > 0 {
         format!(
@@ -783,34 +1398,35 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
         .take(PLAIN_LISTED)
         .map(|(path, _)| path.as_str())
         .collect();
-    let more = plain.len().saturating_sub(PLAIN_LISTED);
-    let more = if more > 0 {
-        format!(" and {more} more")
+    let which = if plain.len() > PLAIN_LISTED {
+        format!("the first {PLAIN_LISTED} of them")
     } else {
-        String::new()
+        "the files".to_string()
     };
     let unchecked = if unchecked.is_empty() {
         unchecked
     } else {
         format!(". {unchecked}")
     };
+    // The files last, on their own line: the store's path cut runs to the end of a line
+    // (Appendix M "App reports").
     DoctorCheck::new(
         ID,
         INFO,
         format!(
             "{} tracked file(s) of the LFS baseline's classes are in plain git, not in Git LFS: \
-             {}{more}. To move them and their history into LFS, run `git lfs migrate import \
+             to move them and their history into LFS, run `git lfs migrate import \
              --include=\"{}\" --everything` (it rewrites the history); lil doctor never runs \
-             it{unchecked}",
+             it{unchecked}\n{which}: {}",
             plain.len(),
-            named.join(", "),
-            patterns.join(",")
+            patterns.join(","),
+            named.join(", ")
         ),
     )
 }
 
 /// The tracked files of the baseline's classes (`git ls-files -z -s` with the classes' rows as
-/// `:(glob)` pathspecs, `:(glob,icase)` when the repository's `core.ignorecase` is true, since
+/// `:(glob)` pathspecs, `:(glob,icase)` with `icase`, the repository's `core.ignorecase`, since
 /// git then matches `.gitattributes` without letter case) whose blob isn't a git-lfs pointer,
 /// by path, with their class, and how many such files couldn't be checked. The sizes come from
 /// one `git cat-file --batch-check`; only the blobs under 1 KiB are read (`git cat-file
@@ -821,28 +1437,25 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
 async fn plain_binaries(
     d: &Doctor,
     store: &Store,
-) -> Result<(Vec<(String, usize)>, usize), String> {
+    icase: bool,
+) -> Result<(Vec<(String, usize)>, usize), GitFailure> {
     let mut env = d.git_env.as_ref().clone();
     env.extend(
         [("GIT_NO_LAZY_FETCH", "1"), ("GIT_NO_REPLACE_OBJECTS", "1")]
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
     );
     let env = env.as_slice();
-    let ignorecase = store
-        .git(&["config", "--bool", "--get", "core.ignorecase"], env)
-        .await
-        .map_err(|e| e.to_string())?;
-    let icase = ignorecase.code == Some(0) && ignorecase.stdout.trim() == "true";
     let magic = if icase { ":(glob,icase)" } else { ":(glob)" };
     let specs: Vec<String> = (0..LFS_CLASSES.len())
         .flat_map(class_patterns)
         .map(|p| format!("{magic}{p}"))
         .collect();
-    let mut args = vec!["ls-files", "-z", "-s", "--"];
+    let mut args = vec![NO_OPTIONAL_LOCKS, "ls-files", "-z", "-s", "--"];
     args.extend(specs.iter().map(String::as_str));
-    let listed = store.git(&args, env).await.map_err(|e| e.to_string())?;
+    let listed = store.git(&args, env, d.git_limit).await?;
     if listed.code != Some(0) {
-        return Err(format!("`git ls-files` failed: {}", listed.stderr.trim()));
+        let why = format!("`git ls-files` failed: {}", listed.stderr.trim());
+        return Err(GitFailure::Said(why));
     }
     // `<mode> <oid> <stage>\t<path>`; regular files only (no links, no submodules), each path
     // once (a conflicted path has an entry per stage).
@@ -875,17 +1488,21 @@ async fn plain_binaries(
         .collect();
     let checked = store
         .git_with_input(
-            &["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+            &[
+                NO_OPTIONAL_LOCKS,
+                "cat-file",
+                "--batch-check=%(objectname) %(objectsize)",
+            ],
             input,
             env,
+            d.git_limit,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     if checked.code != Some(0) {
-        return Err(format!(
+        return Err(GitFailure::Said(format!(
             "`git cat-file --batch-check` failed: {}",
             String::from_utf8_lossy(&checked.stderr).trim()
-        ));
+        )));
     }
     let sizes: std::collections::HashMap<String, u64> = String::from_utf8_lossy(&checked.stdout)
         .lines()
@@ -899,7 +1516,7 @@ async fn plain_binaries(
         .copied()
         .filter(|o| sizes.get(*o).is_some_and(|s| *s < POINTER_MAX))
         .collect();
-    let pointers = pointer_oids(store, &small, env).await?;
+    let pointers = pointer_oids(store, &small, env, d.git_limit).await?;
     // `<oid> missing` (no size): the clone doesn't have it.
     let unchecked = tracked
         .iter()
@@ -919,7 +1536,8 @@ async fn pointer_oids(
     store: &Store,
     oids: &[&str],
     env: &[(OsString, OsString)],
-) -> Result<HashSet<String>, String> {
+    limit: Duration,
+) -> Result<HashSet<String>, GitFailure> {
     let mut pointers = HashSet::new();
     if oids.is_empty() {
         return Ok(pointers);
@@ -929,14 +1547,18 @@ async fn pointer_oids(
         .flat_map(|o| format!("{o}\n").into_bytes())
         .collect();
     let read = store
-        .git_with_input(&["cat-file", "--batch"], input, env)
-        .await
-        .map_err(|e| e.to_string())?;
+        .git_with_input(
+            &[NO_OPTIONAL_LOCKS, "cat-file", "--batch"],
+            input,
+            env,
+            limit,
+        )
+        .await?;
     if read.code != Some(0) {
-        return Err(format!(
+        return Err(GitFailure::Said(format!(
             "`git cat-file --batch` failed: {}",
             String::from_utf8_lossy(&read.stderr).trim()
-        ));
+        )));
     }
     let mut rest = read.stdout.as_slice();
     while let Some(nl) = rest.iter().position(|b| *b == b'\n') {
@@ -974,10 +1596,17 @@ async fn sealed_check(d: &Doctor, open: &OpenWorkspace, fix: bool) -> DoctorChec
     let mut failed = Vec::new();
     let mut not_fetched = Vec::new();
     let mut cloud_only = Vec::new();
-    for (rel, recorded) in sealed_files(open).await {
+    let (sealed, mut unread) = sealed_files(open).await;
+    for (rel, recorded) in sealed {
         let abs = rel.abs(store.root());
-        let Ok(identity) = d.probe.identity(&abs) else {
-            continue; // gone: `workspace.missing` reports it
+        let identity = match d.probe.identity(&abs) {
+            Ok(identity) => identity,
+            // Gone: `workspace.missing` reports it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                unread.push(format!("{rel} ({e})"));
+                continue;
+            }
         };
         if identity.attributes & READONLY != 0 {
             continue;
@@ -1008,9 +1637,11 @@ async fn sealed_check(d: &Doctor, open: &OpenWorkspace, fix: bool) -> DoctorChec
             }
             Ok(Some(_)) => edited.push(rel.as_str().to_string()),
             Ok(None) => {}
-            Err(e) => failed.push(format!("{rel} ({e})")),
+            Err(e) => unread.push(format!("{rel} ({e})")),
         }
     }
+    // A sealed file nobody looked at may be the edited one: then this is no pass.
+    let all_read = unread.is_empty() && cloud_only.is_empty();
     let mut notes = Vec::new();
     if !not_fetched.is_empty() {
         notes.push(format!(
@@ -1026,27 +1657,38 @@ async fn sealed_check(d: &Doctor, open: &OpenWorkspace, fix: bool) -> DoctorChec
             cloud_only.join(", ")
         ));
     }
+    if !unread.is_empty() {
+        notes.push(format!(
+            "{} couldn't be read, so the sealed files {} weren't checked: {}",
+            counted(unread.len(), "place", "places"),
+            if unread.len() == 1 {
+                "it holds or names"
+            } else {
+                "they hold or name"
+            },
+            unread.join(", ")
+        ));
+    }
     let mut problems = Vec::new();
     if !edited.is_empty() {
         problems.push(format!(
             "{} sealed file(s) differ from the hash their manifest records and are left as they \
-             are: {} — they were edited outside LILITH; compare them with the version's \
-             manifest",
+             are — they were edited outside LILITH; compare them with the version's manifest: {}",
             edited.len(),
             edited.join(", ")
         ));
     }
     if !writable.is_empty() {
         problems.push(format!(
-            "{} sealed file(s) lost their read-only attribute: {} — run lil doctor to set it \
-             again",
+            "{} sealed file(s) lost their read-only attribute — run lil doctor to set it again: {}",
             writable.len(),
             writable.join(", ")
         ));
     }
     if !failed.is_empty() {
         problems.push(format!(
-            "the read-only attribute can't be checked or set on {} — check those files",
+            "the read-only attribute can't be set on {} sealed file(s) — check those files: {}",
+            failed.len(),
             failed.join(", ")
         ));
     }
@@ -1058,6 +1700,13 @@ async fn sealed_check(d: &Doctor, open: &OpenWorkspace, fix: bool) -> DoctorChec
         )
     });
     let (state, mut parts) = match (problems.is_empty(), fixed) {
+        (true, fixed) if !all_read => {
+            let rest = "no problem was found in the sealed files that could be checked; skipped";
+            (
+                SKIPPED,
+                fixed.into_iter().chain([rest.to_string()]).collect(),
+            )
+        }
         (true, None) if notes.is_empty() => {
             (OK, vec!["every sealed file is read-only".to_string()])
         }
@@ -1065,32 +1714,47 @@ async fn sealed_check(d: &Doctor, open: &OpenWorkspace, fix: bool) -> DoctorChec
         (true, Some(fixed)) => (FIXED, vec![fixed]),
         (false, fixed) => (PROBLEM, fixed.into_iter().collect()),
     };
-    // The notes go before the problems, so a problem's ` — <what to do>` stays last.
+    // Each on its own line, its paths last after its ` — <what to do>`: the store's path cut
+    // runs to the end of a line (Appendix M "App reports").
     parts.extend(notes);
     parts.extend(problems);
-    DoctorCheck::new(ID, state, parts.join("; "))
+    DoctorCheck::new(ID, state, parts.join("\n"))
 }
 
 /// Every sealed file the manifests record, with its recorded SHA-256 (bare hex): the `hashes`
 /// entries under a `v<semver>/` folder that holds `manifest.snapshot.json` (a legacy version
-/// folder isn't sealed).
-async fn sealed_files(open: &OpenWorkspace) -> Vec<(WsPath, String)> {
-    let mut found = Vec::new();
-    if open.index.ready_result().await.is_err() {
-        return found;
+/// folder isn't sealed). Then what couldn't be read, whose sealed files aren't among them: the
+/// index, a project, an asset's manifest (a broken or cloud-only one).
+async fn sealed_files(open: &OpenWorkspace) -> (Vec<(WsPath, String)>, Vec<String>) {
+    let (mut found, mut unread) = (Vec::new(), Vec::new());
+    if let Err(e) = open.index.ready_result().await {
+        return (found, vec![format!("the workspace's index ({e})")]);
     }
-    for project in projects(&open.ws.path) {
-        let Ok(assets) = open.index.assets_of(&project).await else {
-            continue;
-        };
-        for asset in assets.iter().filter(|a| !a.needs_repair) {
-            let Ok(Some(bytes)) = open.store.read(&asset.manifest).await else {
+    let projects = match projects(&open.ws.path) {
+        Ok(projects) => projects,
+        Err(e) => return (found, vec![format!("projects ({e})")]),
+    };
+    for project in projects {
+        let assets = match open.index.assets_of(&project).await {
+            Ok(assets) => assets,
+            Err(e) => {
+                unread.push(format!("projects/{project} ({e})"));
                 continue;
+            }
+        };
+        for asset in &assets {
+            let bytes = match open.store.read(&asset.manifest).await {
+                Ok(Some(bytes)) if !asset.needs_repair => bytes,
+                _ => {
+                    unread.push(asset.manifest.as_str().to_string());
+                    continue;
+                }
             };
             let Some((manifest, _)) = std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|t| Manifest::parse(t).ok())
             else {
+                unread.push(asset.manifest.as_str().to_string());
                 continue;
             };
             let Some(hashes) = manifest.get("hashes").and_then(|h| h.as_object()) else {
@@ -1114,8 +1778,13 @@ async fn sealed_files(open: &OpenWorkspace) -> Vec<(WsPath, String)> {
                 else {
                     continue;
                 };
-                if !snapshot.abs(open.store.root()).is_file() {
-                    continue;
+                match present(open.store.root(), &snapshot) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        unread.push(format!("{snapshot} ({e})"));
+                        continue;
+                    }
                 }
                 if let Ok(rel) = WsPath::parse(&format!("{asset_dir}/{key}")) {
                     found.push((rel, sha.to_string()));
@@ -1124,21 +1793,31 @@ async fn sealed_files(open: &OpenWorkspace) -> Vec<(WsPath, String)> {
         }
     }
     found.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    found
+    (found, unread)
 }
 
-/// The project folders under `<root>\projects`, by name.
-fn projects(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(root.join("projects"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|n| lil_schema::is_slug(n))
-        .collect();
+/// The project folders under `<root>\projects`, by name; none without that folder.
+///
+/// # Errors
+/// Why the folder can't be listed.
+fn projects(root: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(root.join("projects")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Some(name) = entry.file_name().to_str()
+            && lil_schema::is_slug(name)
+        {
+            names.push(name.to_string());
+        }
+    }
     names.sort();
-    names
+    Ok(names)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1148,7 +1827,22 @@ fn projects(root: &Path) -> Vec<String> {
 /// `workspace.volume`.
 fn volume_check(d: &Doctor, root: &Path) -> DoctorCheck {
     const ID: &str = "workspace.volume";
-    let warnings = volume_warnings(d.probe.as_ref(), root);
+    let probe = d.probe.as_ref();
+    let synced = synced(probe, root);
+    // An unread volume counts as one without file IDs where the workspace is served; here it is
+    // one nobody could look at.
+    let warnings = if synced == Some(true) || probe.volume_info(root).is_ok() {
+        volume_warnings(probe, root)
+    } else {
+        Vec::new()
+    };
+    if warnings.is_empty() && synced.is_none() {
+        return DoctorCheck::new(
+            ID,
+            SKIPPED,
+            "what kind of drive the workspace is on can't be read; skipped",
+        );
+    }
     if warnings.is_empty() {
         return DoctorCheck::new(
             ID,
@@ -1170,6 +1864,9 @@ fn volume_check(d: &Doctor, root: &Path) -> DoctorCheck {
 fn watcher_check(open: &OpenWorkspace) -> DoctorCheck {
     const ID: &str = "workspace.watcher";
     if open.watch.as_ref().is_some_and(|w| w.watching()) {
+        open.store
+            .diagnostics()
+            .passed(&codes::WATCH_LOST, Op::of("watch.serve"));
         return DoctorCheck::new(ID, OK, "the workspace folder is watched for outside edits");
     }
     DoctorCheck::new(
@@ -1180,108 +1877,197 @@ fn watcher_check(open: &OpenWorkspace) -> DoctorCheck {
     )
 }
 
-/// `workspace.orphans`, `workspace.needs_repair` and `workspace.missing` (CORE-038): listed,
-/// never fixed.
-async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
-    let orphans = match open.store.orphans().await {
-        Ok(found) => listed(
-            "workspace.orphans",
-            "no orphans",
-            "orphan(s), never deleted",
-            found.iter().map(|o| o.as_str().to_string()).collect(),
-            "look at them, keep what you need and delete the rest yourself",
-        ),
-        Err(e) => DoctorCheck::new(
-            "workspace.orphans",
-            PROBLEM,
-            format!("the orphans can't be listed: {e} — check the workspace folder"),
-        ),
+/// `workspace.orphans` (CORE-038): listed, never fixed.
+async fn orphans_check(open: &OpenWorkspace) -> DoctorCheck {
+    const ID: &str = "workspace.orphans";
+    let OrphanWalk { orphans, skipped } = match open.store.orphan_walk().await {
+        Ok(walk) => walk,
+        Err(e) => {
+            return DoctorCheck::new(
+                ID,
+                SKIPPED,
+                format!("the orphans can't be listed; skipped: {e}"),
+            );
+        }
     };
+    // None is left, as far as the finding goes, only when everything was looked at.
+    if orphans.is_empty() && skipped.is_empty() {
+        open.store
+            .diagnostics()
+            .passed(&codes::STORE_ORPHAN, Op::of("doctor.list_orphans"));
+    }
+    // Each orphan is listed in the workspace's `store.orphan` finding, whose fixes put it back
+    // or move it to the trash (CORE-038; Appendix M "Orphans").
+    if !orphans.is_empty() {
+        let paths: Vec<&str> = orphans.iter().map(WsPath::as_str).collect();
+        open.store.diagnostics().report(
+            &codes::STORE_ORPHAN,
+            Op::of("doctor.list_orphans"),
+            &format!(
+                "{} {} listed for review",
+                counted(orphans.len(), "orphan", "orphans"),
+                is_are(orphans.len())
+            ),
+            json!({ "orphans": paths }),
+        );
+    }
+    let text = |paths: Vec<WsPath>| -> Vec<String> {
+        paths.iter().map(|p| p.as_str().to_string()).collect()
+    };
+    // Both fixes refuse these.
+    let (stay, movable): (Vec<WsPath>, Vec<WsPath>) = orphans
+        .into_iter()
+        .partition(|o| super::OrphanWork::refuses_trash(o.as_str()).is_some());
+    let mut check = listed(
+        ID,
+        "no orphans",
+        ("orphan, never deleted", "orphans, never deleted"),
+        text(movable),
+        "put them back or move them to the trash from Diagnostics",
+        &text(skipped),
+    );
+    if !stay.is_empty() {
+        let stay = text(stay);
+        let line = format!(
+            "{} as {}, in a sealed version folder or a workspace data folder, where LILITH moves \
+             nothing — look at {} yourself: {}",
+            counted(stay.len(), "orphan stays", "orphans stay"),
+            if stay.len() == 1 { "it is" } else { "they are" },
+            if stay.len() == 1 { "it" } else { "them" },
+            stay.join(", ")
+        );
+        check.detail = if check.state == OK {
+            line
+        } else {
+            format!("{line}\n{}", check.detail)
+        };
+        check.state = PROBLEM.to_string();
+    }
+    check
+}
+
+/// `workspace.needs_repair` and `workspace.missing` (CORE-038), from one read of the index:
+/// listed, never fixed.
+async fn index_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
     let mut needs_repair = Vec::new();
     let mut missing = Vec::new();
-    let mut failed = None;
-    match open.index.ready_result().await {
-        Err(e) => failed = Some(e.to_string()),
-        Ok(()) => {
-            for project in projects(&open.ws.path) {
-                match open.index.assets_of(&project).await {
-                    Ok(assets) => needs_repair.extend(
-                        assets
-                            .iter()
-                            .filter(|a| a.needs_repair)
-                            .map(|a| a.manifest.as_str().to_string()),
-                    ),
-                    Err(e) => failed = Some(e.to_string()),
-                }
-                match open
-                    .index
-                    .files_in_states(&project, &[FileState::NeedsRepair, FileState::Missing])
-                    .await
-                {
-                    Ok(files) => {
-                        for file in files {
-                            let path = file.path.as_str().to_string();
-                            if file.state == FileState::Missing {
-                                missing.push(path);
-                            } else {
-                                needs_repair.push(path);
-                            }
-                        }
-                    }
-                    Err(e) => failed = Some(e.to_string()),
-                }
-                // `project.yaml` and the redirects, as `project.status` lists them. A
-                // `project.yaml` that can't be read at all is listed too: one project's file
-                // doesn't blank the lists of the others.
-                let file = crate::projects::read_project(&open.store, &project)
-                    .await
-                    .unwrap_or_else(|e| crate::projects::ProjectFile::Unreadable(e.to_string()));
-                needs_repair.extend(
-                    crate::projects::needs_repair_beside_the_index(open, &project, &file).await,
-                );
-            }
+    let mut unread = Vec::new();
+    let found = match open.index.ready_result().await {
+        Err(e) => Err(format!("the workspace's index ({e})")),
+        Ok(()) => projects(&open.ws.path).map_err(|e| format!("projects ({e})")),
+    };
+    let mut projects = found.unwrap_or_else(|why| {
+        unread.push(why);
+        Vec::new()
+    });
+    // A project whose folder is gone is still in the index, with the files expected in it.
+    if unread.is_empty() {
+        match open.index.asset_counts().await {
+            Ok(counts) => projects.extend(counts.into_keys().filter(|p| lil_schema::is_slug(p))),
+            Err(e) => unread.push(format!("the index's projects ({e})")),
         }
     }
-    if let Some(why) = failed {
-        let detail = format!("the index can't be read: {why} — run lil doctor again later");
-        return vec![
-            orphans,
-            DoctorCheck::new("workspace.needs_repair", PROBLEM, detail.clone()),
-            DoctorCheck::new("workspace.missing", PROBLEM, detail),
-        ];
+    projects.sort();
+    projects.dedup();
+    for project in projects {
+        match open.index.assets_of(&project).await {
+            Ok(assets) => needs_repair.extend(
+                assets
+                    .iter()
+                    .filter(|a| a.needs_repair)
+                    .map(|a| a.manifest.as_str().to_string()),
+            ),
+            Err(e) => unread.push(format!("projects/{project} ({e})")),
+        }
+        match open
+            .index
+            .files_in_states(&project, &[FileState::NeedsRepair, FileState::Missing])
+            .await
+        {
+            Ok(files) => {
+                for file in files {
+                    let path = file.path.as_str().to_string();
+                    if file.state == FileState::Missing {
+                        missing.push(path);
+                    } else {
+                        needs_repair.push(path);
+                    }
+                }
+            }
+            Err(e) => unread.push(format!("the files of projects/{project} ({e})")),
+        }
+        // `project.yaml` and the redirects, as `project.status` lists them. A `project.yaml`
+        // that can't be read at all is listed too: one project's file doesn't blank the lists
+        // of the others.
+        let file = crate::projects::read_project(&open.store, &project)
+            .await
+            .unwrap_or_else(|e| crate::projects::ProjectFile::Unreadable(e.to_string()));
+        needs_repair
+            .extend(crate::projects::needs_repair_beside_the_index(open, &project, &file).await);
     }
     needs_repair.sort();
     needs_repair.dedup();
     missing.sort();
     vec![
-        orphans,
         listed(
             "workspace.needs_repair",
             "no manifest or file needs repair",
-            "manifest(s) or file(s) need repair",
+            (
+                "manifest or file needs repair",
+                "manifests or files need repair",
+            ),
             needs_repair,
             "fix them by hand; LILITH never rewrites them",
+            &unread,
         ),
         listed(
             "workspace.missing",
             "no expected file is missing",
-            "expected file(s) are missing",
+            ("expected file is missing", "expected files are missing"),
             missing,
             "put them back (the same bytes are recognised) or record their removal",
+            &unread,
         ),
     ]
 }
 
-/// `ok` with `none` when `paths` is empty, else a `problem` listing them.
-fn listed(id: &str, none: &str, what: &str, paths: Vec<String>, todo: &str) -> DoctorCheck {
+/// `ok` with `none` when `paths` is empty, else a `problem` listing them, last.
+/// `what` is the noun phrase for one and for several: `("orphan, never deleted", "orphans,
+/// never deleted")`. What couldn't be looked at (`unread`) is named too, and without any path
+/// the check is `skipped`: there may be one there.
+fn listed(
+    id: &str,
+    none: &str,
+    what: (&str, &str),
+    paths: Vec<String>,
+    todo: &str,
+    unread: &[String],
+) -> DoctorCheck {
+    let unread = (!unread.is_empty()).then(|| {
+        format!(
+            "{} couldn't be looked at: {}",
+            counted(unread.len(), "place", "places"),
+            unread.join(", ")
+        )
+    });
     if paths.is_empty() {
-        return DoctorCheck::new(id, OK, none);
+        return match unread {
+            None => DoctorCheck::new(id, OK, none),
+            Some(unread) => {
+                DoctorCheck::new(id, SKIPPED, format!("{none} elsewhere, but {unread}"))
+            }
+        };
     }
-    DoctorCheck::new(
-        id,
-        PROBLEM,
-        format!("{} {what}: {} — {todo}", paths.len(), paths.join(", ")),
-    )
+    let mut detail = format!(
+        "{} — {todo}: {}",
+        counted(paths.len(), what.0, what.1),
+        paths.join(", ")
+    );
+    if let Some(unread) = unread {
+        detail.push('\n');
+        detail.push_str(&unread);
+    }
+    DoctorCheck::new(id, PROBLEM, detail)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1300,9 +2086,12 @@ pub struct LegacyNames {
     /// The unsealed asset manifests that hold a legacy ref (`LEGACY_SCHEME`) in a ref field
     /// (`inputs[].ref`, `pinned_inputs[].ref`), workspace-relative, sorted.
     pub legacy_refs: Vec<String>,
-    /// Manifests that can't be read now (cloud-only, or a read error): not checked, never
-    /// edited, and listed as skipped; the rest of the rename goes on without them.
+    /// Manifests that can't be read now (cloud-only, or a read error), and folders that can't be
+    /// listed: not checked, never edited, and listed as skipped; the rest of the rename goes on
+    /// without them.
     pub unreadable: Vec<String>,
+    /// Manifests that aren't JSON: not checked either. `workspace.needs_repair` reports them.
+    pub broken: Vec<String>,
     /// Both workspace files are there: [`WORKSPACE_FILE`] is the one read, and the legacy one
     /// (`LEGACY_WORKSPACE_FILE`) is left as it is.
     pub stray_file: bool,
@@ -1321,20 +2110,22 @@ impl LegacyNames {
                 "the workspace file {LEGACY_WORKSPACE_FILE} (becomes {WORKSPACE_FILE})"
             ));
         }
+        // Each on its own line, its path last: the store's path cut runs to the end of a line
+        // (Appendix M "App reports").
         if self.state_json {
             parts.push(format!(
-                "the active-project hint {LEGACY_WORKSPACE_DIR}\\state.json (copied to \
-                 {WORKSPACE_DIR}\\state.json; the old folder stays)"
+                "the active-project hint, copied to {WORKSPACE_DIR} (the old folder stays): \
+                 {LEGACY_WORKSPACE_DIR}\\state.json"
             ));
         }
         if !self.legacy_refs.is_empty() {
             parts.push(format!(
-                "{LEGACY_SCHEME} refs (rewritten to {SCHEME}) in {} manifest(s): {}",
+                "refs in the old scheme, rewritten to the new one, in {} manifest(s): {}",
                 self.legacy_refs.len(),
                 self.legacy_refs.join(", ")
             ));
         }
-        parts.join("; ")
+        parts.join("\n")
     }
 }
 
@@ -1344,47 +2135,85 @@ fn legacy_state_json() -> WsPath {
 }
 
 /// Whether there is something at `rel` (attributes only; a cloud-only file counts).
-fn present(root: &Path, rel: &WsPath) -> bool {
-    std::fs::symlink_metadata(lil_platform::fs::long_path(&rel.abs(root))).is_ok()
+///
+/// # Errors
+/// Why that can't be told.
+fn present(root: &Path, rel: &WsPath) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(lil_platform::fs::long_path(&rel.abs(root))) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-/// The asset manifests and the sealed snapshots of the workspace, workspace-relative:
+/// What [`manifests_and_snapshots`] finds, workspace-relative.
+#[derive(Default)]
+struct AssetFiles {
+    manifests: Vec<WsPath>,
+    snapshots: Vec<WsPath>,
+    /// The folders and files that couldn't be looked at: either kind may be there.
+    unread: Vec<String>,
+}
+
+/// The asset manifests and the sealed snapshots of the workspace:
 /// `projects/<p>/assets/<a>/<a>.manifest.json` and `.../v<semver>/manifest.snapshot.json`.
 /// Folders are listed without following links.
-fn manifests_and_snapshots(root: &Path) -> (Vec<WsPath>, Vec<WsPath>) {
-    let folders = |dir: &Path| -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(lil_platform::fs::long_path(dir))
+///
+/// # Errors
+/// Why the projects can't be listed.
+fn manifests_and_snapshots(root: &Path) -> std::io::Result<AssetFiles> {
+    /// The folders in `dir`, by name; none when it isn't there, and `unread` names it when it
+    /// can't be listed whole.
+    fn folders(root: &Path, dir: &str, unread: &mut Vec<String>) -> Vec<String> {
+        let path = WsPath::from_disk(dir.to_string()).abs(root);
+        let entries = std::fs::read_dir(lil_platform::fs::long_path(&path))
+            .and_then(Iterator::collect::<std::io::Result<Vec<_>>>);
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                tracing::info!(folder = dir, error = %e, "a folder can't be listed for legacy refs");
+                unread.push(dir.to_string());
+                Vec::new()
+            }
+        };
+        let mut names: Vec<String> = entries
             .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
             .filter_map(|e| e.file_name().to_str().map(str::to_string))
             .collect();
         names.sort();
         names
-    };
-    let (mut manifests, mut snapshots) = (Vec::new(), Vec::new());
-    for project in projects(root) {
+    }
+    /// Adds the file at `path` to `found`, or to `unread` when it can't be told whether it is
+    /// there.
+    fn add(root: &Path, path: String, found: &mut Vec<WsPath>, unread: &mut Vec<String>) {
+        let rel = WsPath::from_disk(path);
+        match present(root, &rel) {
+            Ok(true) => found.push(rel),
+            Ok(false) => {}
+            Err(_) => unread.push(rel.as_str().to_string()),
+        }
+    }
+    let mut files = AssetFiles::default();
+    for project in projects(root)? {
         let assets = format!("projects/{project}/assets");
-        for asset in folders(&root.join("projects").join(&project).join("assets")) {
+        for asset in folders(root, &assets, &mut files.unread) {
             let dir = format!("{assets}/{asset}");
-            let manifest = WsPath::from_disk(format!("{dir}/{asset}.manifest.json"));
-            if present(root, &manifest) {
-                manifests.push(manifest);
-            }
-            let abs = WsPath::from_disk(dir.clone()).abs(root);
-            for version in folders(&abs) {
+            let manifest = format!("{dir}/{asset}.manifest.json");
+            add(root, manifest, &mut files.manifests, &mut files.unread);
+            for version in folders(root, &dir, &mut files.unread) {
                 let sealed = version
                     .strip_prefix('v')
                     .is_some_and(|v| v.parse::<Version>().is_ok());
-                let snapshot = WsPath::from_disk(format!("{dir}/{version}/{SNAPSHOT}"));
-                if sealed && present(root, &snapshot) {
-                    snapshots.push(snapshot);
+                if sealed {
+                    let snapshot = format!("{dir}/{version}/{SNAPSHOT}");
+                    add(root, snapshot, &mut files.snapshots, &mut files.unread);
                 }
             }
         }
     }
-    (manifests, snapshots)
+    Ok(files)
 }
 
 /// The manifest fields that hold refs (I6): `inputs[].ref` and `pinned_inputs[].ref`. Only
@@ -1412,6 +2241,14 @@ fn find_legacy_refs(value: &Value, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// The legacy refs in the ref fields of the manifest `bytes`; `None` when it isn't JSON, so
+/// nothing can be said of its refs.
+fn legacy_refs_in(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut refs = Vec::new();
+    find_legacy_refs(&json_of(std::str::from_utf8(bytes).ok()?)?, &mut refs);
+    Some(refs)
 }
 
 /// The JSON of `text` (a leading byte-order mark is skipped), or `None`.
@@ -1495,24 +2332,35 @@ fn rewrite_legacy_refs(rel: &WsPath, text: &str) -> Result<String, StoreError> {
 
 /// The names from before the rename that `open`'s workspace still uses (owner question 1).
 ///
-/// A manifest that can't be read (cloud-only, or a read error) is listed in
-/// [`LegacyNames::unreadable`], never an error, so it doesn't hold up the rest.
+/// A manifest that can't be read (cloud-only, or a read error), or a folder that can't be
+/// listed, is listed in [`LegacyNames::unreadable`], and one that isn't JSON in
+/// [`LegacyNames::broken`], never an error, so it doesn't hold up the rest.
 ///
 /// # Errors
-/// None today; the result type leaves room for one.
+/// `store.io` when the projects can't be listed, or it can't be told which workspace files are
+/// there.
 pub async fn legacy_names(open: &OpenWorkspace) -> Result<LegacyNames, ErrorBody> {
     let store = &open.store;
     let root = store.root();
     let file = |name: &str| WsPath::from_disk(name.to_string());
+    let unlooked = |path: &str, e: &std::io::Error| {
+        let (path, why) = (path.to_string(), e.to_string());
+        StoreError::Io { path, why }.to_error("")
+    };
+    let there = |rel: &WsPath| present(root, rel).map_err(|e| unlooked(rel.as_str(), &e));
     let (legacy_file, new_file) = (
-        present(root, &file(LEGACY_WORKSPACE_FILE)),
-        present(root, &file(WORKSPACE_FILE)),
+        there(&file(LEGACY_WORKSPACE_FILE))?,
+        there(&file(WORKSPACE_FILE))?,
     );
     let new_hint = WsPath::parse(STATE_JSON).expect("the state.json path is valid");
-    let state_json = present(root, &legacy_state_json()) && !present(root, &new_hint);
-    let mut legacy_refs = Vec::new();
-    let mut unreadable = Vec::new();
-    for manifest in manifests_and_snapshots(root).0 {
+    let state_json = there(&legacy_state_json())? && !there(&new_hint)?;
+    let (mut legacy_refs, mut broken) = (Vec::new(), Vec::new());
+    let AssetFiles {
+        manifests,
+        unread: mut unreadable,
+        ..
+    } = manifests_and_snapshots(root).map_err(|e| unlooked("projects", &e))?;
+    for manifest in manifests {
         let bytes = match store.read(&manifest).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
@@ -1522,12 +2370,10 @@ pub async fn legacy_names(open: &OpenWorkspace) -> Result<LegacyNames, ErrorBody
                 continue;
             }
         };
-        let mut refs = Vec::new();
-        if let Some(value) = std::str::from_utf8(&bytes).ok().and_then(json_of) {
-            find_legacy_refs(&value, &mut refs);
-        }
-        if !refs.is_empty() {
-            legacy_refs.push(manifest.as_str().to_string());
+        match legacy_refs_in(&bytes) {
+            Some(refs) if refs.is_empty() => {}
+            Some(_) => legacy_refs.push(manifest.as_str().to_string()),
+            None => broken.push(manifest.as_str().to_string()),
         }
     }
     Ok(LegacyNames {
@@ -1535,26 +2381,39 @@ pub async fn legacy_names(open: &OpenWorkspace) -> Result<LegacyNames, ErrorBody
         state_json,
         legacy_refs,
         unreadable,
+        broken,
         stray_file: legacy_file && new_file,
     })
 }
 
-/// The sealed snapshots that hold a legacy ref, workspace-relative: never rewritten.
-async fn sealed_legacy_refs(open: &OpenWorkspace) -> Vec<String> {
+/// The sealed snapshots that hold a legacy ref, workspace-relative: never rewritten. Then those
+/// that can't be read now, with the folders that can't be listed.
+async fn sealed_legacy_refs(open: &OpenWorkspace) -> (Vec<String>, Vec<String>) {
     let mut found = Vec::new();
-    for snapshot in manifests_and_snapshots(open.store.root()).1 {
-        let Ok(Some(bytes)) = open.store.read(&snapshot).await else {
-            continue;
+    let AssetFiles {
+        snapshots,
+        mut unread,
+        ..
+    } = match manifests_and_snapshots(open.store.root()) {
+        Ok(files) => files,
+        Err(e) => return (found, vec![format!("projects ({e})")]),
+    };
+    for snapshot in snapshots {
+        let bytes = match open.store.read(&snapshot).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(_) => {
+                unread.push(snapshot.as_str().to_string());
+                continue;
+            }
         };
-        let mut refs = Vec::new();
-        if let Some(value) = std::str::from_utf8(&bytes).ok().and_then(json_of) {
-            find_legacy_refs(&value, &mut refs);
-        }
-        if !refs.is_empty() {
-            found.push(snapshot.as_str().to_string());
+        match legacy_refs_in(&bytes) {
+            Some(refs) if refs.is_empty() => {}
+            Some(_) => found.push(snapshot.as_str().to_string()),
+            None => unread.push(snapshot.as_str().to_string()),
         }
     }
-    found
+    (found, unread)
 }
 
 /// Renames what [`legacy_names`] finds, through the store, in this order: the hint (the legacy
@@ -1615,36 +2474,72 @@ pub async fn rename_legacy(
         renamed.workspace_file = true;
     }
     tracing::info!(workspace = %open.ws.path.display(), ?renamed, "legacy names renamed");
-    Ok((renamed, sealed_legacy_refs(open).await))
+    Ok((renamed, sealed_legacy_refs(open).await.0))
 }
 
 /// `legacy.names` and, when sealed snapshots hold legacy refs, `legacy.sealed_refs`.
 async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<DoctorCheck> {
+    legacy_group(open, rename, who)
+        .await
+        .unwrap_or_else(|names| vec![names])
+}
+
+/// [`legacy_checks`]; `Err` with `legacy.names` `skipped` when the names can't be checked.
+async fn legacy_group(
+    open: &OpenWorkspace,
+    rename: bool,
+    who: Writer,
+) -> Result<Vec<DoctorCheck>, DoctorCheck> {
     const ID: &str = "legacy.names";
     let found = match legacy_names(open).await {
         Ok(found) => found,
         Err(e) => {
-            return vec![DoctorCheck::new(
+            return Err(DoctorCheck::new(
                 ID,
-                PROBLEM,
+                SKIPPED,
                 format!(
-                    "the names from before the rename can't be checked: {} — run lil doctor \
-                     again",
+                    "the names from before the rename can't be checked; skipped: {}",
                     e.message
                 ),
-            )];
+            ));
         }
     };
     let mut unreadable = found.unreadable.clone();
-    let names = if found.is_empty() {
+    let unchecked = [unreadable.as_slice(), &found.broken].concat();
+    // A manifest that isn't JSON is named beside what was found: no other legacy check does.
+    let broken = if found.broken.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n{} JSON, so not checked for refs in the old scheme: {}",
+            counted(found.broken.len(), "manifest isn't", "manifests aren't"),
+            found.broken.join(", ")
+        )
+    };
+    let names = if found.is_empty() && !unchecked.is_empty() {
+        DoctorCheck::new(
+            ID,
+            SKIPPED,
+            format!(
+                "the workspace uses LILITH's names, as far as it can be read, but {} can't be \
+                 read now; skipped: {}",
+                counted(
+                    unchecked.len(),
+                    "manifest or folder",
+                    "manifests or folders"
+                ),
+                unchecked.join(", ")
+            ),
+        )
+    } else if found.is_empty() {
         DoctorCheck::new(ID, OK, "the workspace uses LILITH's names")
     } else if !rename {
         DoctorCheck::new(
             ID,
             PROBLEM,
             format!(
-                "legacy names from before the rename: {} — run lil doctor in a terminal; it \
-                 asks before it renames them",
+                "legacy names from before the rename (run lil doctor in a terminal; it asks \
+                 before it renames them):\n{}{broken}",
                 found.describe()
             ),
         )
@@ -1655,17 +2550,17 @@ async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<D
                 DoctorCheck::new(
                     ID,
                     FIXED,
-                    format!("legacy names renamed: {}", renamed.describe()),
+                    format!("legacy names renamed:\n{}{broken}", renamed.describe()),
                 )
             }
             Err(e) => DoctorCheck::new(
                 ID,
                 PROBLEM,
                 format!(
-                    "legacy names from before the rename: {}; the rename stopped: {} — run \
-                     lil doctor again; it finishes what is left",
-                    found.describe(),
-                    e.message
+                    "legacy names from before the rename (the rename stopped; run lil doctor \
+                     again, it finishes what is left): {}\n{}{broken}",
+                    e.message,
+                    found.describe()
                 ),
             ),
         }
@@ -1674,11 +2569,11 @@ async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<D
     if !unreadable.is_empty() {
         checks.push(DoctorCheck::new(
             "legacy.unreadable",
-            SKIPPED,
+            INFO,
             format!(
-                "{} manifest(s) can't be read now (cloud-only, or a read error), so they weren't \
-                 checked for {LEGACY_SCHEME} refs and are left as they are: {} — make them \
-                 available offline, then run lil doctor again",
+                "{} manifest(s) or folder(s) can't be read now (cloud-only, or a read error), so \
+                 they weren't checked for refs in the old scheme and are left as they are — make \
+                 them available offline, then run lil doctor again: {}",
                 unreadable.len(),
                 unreadable.join(", ")
             ),
@@ -1695,25 +2590,42 @@ async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<D
             ),
         ));
     }
-    let sealed = sealed_legacy_refs(open).await;
+    let (sealed, unread) = sealed_legacy_refs(open).await;
+    let unread = (!unread.is_empty()).then(|| {
+        format!(
+            "{} can't be read now, so refs in the old scheme may be there: {}",
+            counted(
+                unread.len(),
+                "sealed snapshot or folder",
+                "sealed snapshots or folders"
+            ),
+            unread.join(", ")
+        )
+    });
+    if sealed.is_empty()
+        && let Some(unread) = &unread
+    {
+        checks.push(DoctorCheck::new("legacy.sealed_refs", SKIPPED, unread));
+    }
     if !sealed.is_empty() {
         let state = if rename && !found.is_empty() {
             SKIPPED
         } else {
             INFO
         };
-        checks.push(DoctorCheck::new(
-            "legacy.sealed_refs",
-            state,
-            format!(
-                "{} sealed snapshot(s) keep their {LEGACY_SCHEME} refs and are left as they are \
-                 (a sealed version is never rewritten, and those refs still read): {}",
-                sealed.len(),
-                sealed.join(", ")
-            ),
-        ));
+        let mut detail = format!(
+            "{} sealed snapshot(s) keep their refs in the old scheme and are left as they are \
+             (a sealed version is never rewritten, and those refs still read): {}",
+            sealed.len(),
+            sealed.join(", ")
+        );
+        if let Some(unread) = unread {
+            detail.push('\n');
+            detail.push_str(&unread);
+        }
+        checks.push(DoctorCheck::new("legacy.sealed_refs", state, detail));
     }
-    checks
+    Ok(checks)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1752,6 +2664,96 @@ pub fn claude_rules(tools: &[ToolDescriptor]) -> (Vec<String>, Vec<String>) {
     allow.sort();
     ask.sort();
     (allow, ask)
+}
+
+/// The rules `settings` already holds in its `permissions.allow`, `ask` and `deny` lists. Empty
+/// text holds none. `None` when `settings` is not a JSON object, or its `permissions` or one of
+/// those lists has another type (as [`with_rules`] reads it).
+fn placed_rules(settings: &str) -> Option<Vec<String>> {
+    if settings.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let root: Value = serde_json::from_str(settings).ok()?;
+    let Some(permissions) = root.as_object()?.get("permissions") else {
+        return Some(Vec::new());
+    };
+    let permissions = permissions.as_object()?;
+    let mut placed = Vec::new();
+    for list in ["allow", "ask", "deny"] {
+        match permissions.get(list) {
+            None => {}
+            Some(Value::Array(rules)) => {
+                placed.extend(rules.iter().filter_map(Value::as_str).map(str::to_string));
+            }
+            Some(_) => return None,
+        }
+    }
+    Some(placed)
+}
+
+/// What the `claude_rules` offer's confirmation says it will add (QA-112): the tools Claude Code
+/// may then use without asking (`allow`) and those it asks you about each time (`ask`), by the
+/// suite's tool names, grouped in words by the part before their first dot ("asset (get, trash)"),
+/// a tool without a dot by what it does, the default workspace as `workspace` words it ("the
+/// default workspace \"Sketchbook\""), the settings file by its one native path in `folder`, and
+/// that your own rules, the rest of the file and your user-level settings are kept. The two
+/// lists and the folder are what [`DoctorChecks::claude_rules_missing`] gives.
+pub fn claude_rules_will(
+    label: &str,
+    workspace: &str,
+    folder: &Path,
+    allow: &[String],
+    ask: &[String],
+) -> String {
+    let words = |part: &str| part.replace(['_', '.'], " ");
+    // The suite's tools whose names have no dot, by what they do.
+    let alone_words = |name: &str| match name {
+        LIL_STATUS => "the suite's status".to_string(),
+        "open_in" => "opening things in another app".to_string(),
+        other => format!("the {} tool", words(other)),
+    };
+    let list = |names: &[String]| {
+        if names.is_empty() {
+            return "no tools".to_string();
+        }
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut alone = Vec::new();
+        for name in names {
+            let Some((group, rest)) = name.split_once('.') else {
+                alone.push(alone_words(name));
+                continue;
+            };
+            match groups.iter_mut().find(|(g, _)| g == group) {
+                Some((_, items)) => items.push(words(rest)),
+                None => groups.push((group.to_string(), vec![words(rest)])),
+            }
+        }
+        let mut parts: Vec<String> = groups
+            .into_iter()
+            .map(|(group, items)| format!("{} ({})", words(&group), items.join(", ")))
+            .collect();
+        parts.extend(alone);
+        let n = names.len();
+        format!(
+            "{n} {}: {}",
+            if n == 1 { "tool" } else { "tools" },
+            parts.join("; ")
+        )
+    };
+    // One native path: the file's parts joined in the folder, not `/` after a `\\`.
+    let settings = CLAUDE_SETTINGS
+        .split('/')
+        .fold(folder.to_path_buf(), |path, part| path.join(part));
+    format!(
+        "{label}. It adds permission rules for the suite's tools to the Claude Code settings of \
+         {workspace}, in the file {}. Claude Code may use without asking {}. It asks you each \
+         time before using {}. Each rule is added under both names Claude Code gives the suite's \
+         tools. Your own rules and everything else in the file are kept, and your user-level \
+         Claude Code settings are not touched. Nothing changes unless you approve.",
+        settings.display(),
+        list(allow),
+        list(ask)
+    )
 }
 
 /// `settings` with every rule of `allow` and `ask` that none of its `permissions.allow`, `ask`
@@ -1813,8 +2815,8 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
                     ID,
                     PROBLEM,
                     format!(
-                        "{CLAUDE_SETTINGS} is not UTF-8 text — save it as UTF-8, then run lil \
-                         doctor"
+                        "the Claude Code settings file is not UTF-8 text — save it as UTF-8, \
+                         then run lil doctor: {CLAUDE_SETTINGS}"
                     ),
                 );
             }
@@ -1823,8 +2825,8 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
         Err(e) => {
             return DoctorCheck::new(
                 ID,
-                PROBLEM,
-                format!("{CLAUDE_SETTINGS} can't be read: {e} — check the file"),
+                SKIPPED,
+                format!("the Claude Code settings file can't be read; skipped: {e}"),
             );
         }
     };
@@ -1834,9 +2836,9 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
             ID,
             PROBLEM,
             format!(
-                "{CLAUDE_SETTINGS} is not a JSON object with permissions lists, so its Claude \
-                 Code rules for the suite's tools can't be checked — fix the file, then run lil \
-                 doctor again"
+                "the Claude Code settings file is not a JSON object with permissions lists, so \
+                 its rules for the suite's tools can't be checked — fix the file, then run lil \
+                 doctor again: {CLAUDE_SETTINGS}"
             ),
         );
     };
@@ -1856,8 +2858,8 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
             ID,
             INFO,
             format!(
-                "{CLAUDE_SETTINGS} lacks {counted}; lil doctor in a terminal adds them after you \
-                 answer y"
+                "the Claude Code settings file lacks {counted}; lil doctor in a terminal adds \
+                 them after you answer y: {CLAUDE_SETTINGS}"
             ),
         );
     }
@@ -1875,7 +2877,7 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
         Err(e) => DoctorCheck::new(
             ID,
             PROBLEM,
-            format!("{CLAUDE_SETTINGS} can't be written: {e} — run lil doctor again"),
+            format!("the Claude Code settings file can't be written — run lil doctor again: {e}"),
         ),
     }
 }
@@ -1896,10 +2898,10 @@ fn instruction_folder_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
             "instruction.workspace_folder",
             PROBLEM,
             format!(
-                "the workspace folder {} is in \"{component}\", which Claude Code reads as \
+                "the workspace folder is in \"{component}\", which Claude Code reads as \
                  instructions or settings, so every file the suite writes in the workspace \
                  lands there — move the workspace out of that folder (and register it again \
-                 with lil workspace use)",
+                 with lil workspace use): {}",
                 root.display()
             ),
         )
@@ -1910,11 +2912,28 @@ fn instruction_folder_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
 async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
     const ID: &str = "instruction.files";
     let root = open.store.root().to_path_buf();
-    let found = tokio::task::spawn_blocking(move || instruction_paths(&root))
+    let diagnostics = open.store.diagnostics().clone();
+    let found = tokio::task::spawn_blocking(move || instruction_paths(&root, &diagnostics))
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)));
     match found {
-        Ok(paths) => instruction_detail(&paths).map(|detail| DoctorCheck::new(ID, INFO, detail)),
+        Ok((paths, unread)) => {
+            let unread = (!unread.is_empty()).then(|| {
+                format!(
+                    "{} can't be read, so files Claude Code loads as instructions may be there: {}",
+                    counted(unread.len(), "folder", "folders"),
+                    unread.join(", ")
+                )
+            });
+            match (instruction_detail(&paths), unread) {
+                (None, None) => None,
+                (None, Some(unread)) => Some(DoctorCheck::new(ID, SKIPPED, unread)),
+                (Some(found), None) => Some(DoctorCheck::new(ID, INFO, found)),
+                (Some(found), Some(unread)) => {
+                    Some(DoctorCheck::new(ID, INFO, format!("{found}\n{unread}")))
+                }
+            }
+        }
         Err(e) => Some(DoctorCheck::new(
             ID,
             SKIPPED,
@@ -1927,22 +2946,44 @@ async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
 /// store's own name for one ([`names_instruction`]): files, links (never followed) and empty
 /// folders, sorted, except
 /// [`DOCTOR_EXEMPT_PATH`] and anything in a `.git` folder. A folder below the root that can't
-/// be read is logged and left out; the root itself is an error.
-fn instruction_paths(root: &Path) -> std::io::Result<Vec<String>> {
-    let mut found = Vec::new();
+/// be read is left out, reported to `diagnostics` and named beside the paths; the root itself
+/// is an error.
+fn instruction_paths(
+    root: &Path,
+    diagnostics: &PlacedSink,
+) -> std::io::Result<(Vec<String>, Vec<String>)> {
+    const READ_FOLDER: &str = "doctor.read_instruction_folder";
+    let (mut found, mut unread) = (Vec::new(), Vec::new());
     let mut folders = vec![(String::new(), root.to_path_buf(), false)];
     while let Some((prefix, folder, inside)) = folders.pop() {
-        let entries = match std::fs::read_dir(lil_platform::fs::long_path(&folder)) {
-            Ok(entries) => entries,
+        let listed = std::fs::read_dir(lil_platform::fs::long_path(&folder))
+            .and_then(Iterator::collect::<std::io::Result<Vec<_>>>);
+        let entries = match listed {
+            Ok(entries) => {
+                // Each folder is its own subject: a good run of reading that one (QA-114).
+                if !prefix.is_empty() {
+                    diagnostics
+                        .file(&prefix)
+                        .passed(&codes::STORE_FILE_UNUSABLE, Op::of(READ_FOLDER));
+                }
+                entries
+            }
             Err(e) if prefix.is_empty() => return Err(e),
             Err(e) => {
                 tracing::warn!(folder = %prefix, error = %e, "a folder can't be read for instruction files");
+                let diagnostics = diagnostics.file(&prefix);
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of(READ_FOLDER),
+                    &format!("A folder of the workspace can't be read, so it isn't checked for files Claude Code reads as instructions: {e}"),
+                    json!({"folder": prefix}),
+                );
+                unread.push(prefix.trim_end_matches('/').to_string());
                 continue;
             }
         };
         let mut empty = true;
         for entry in entries {
-            let Ok(entry) = entry else { continue };
             empty = false;
             let own = entry.file_name().to_string_lossy().into_owned();
             if own.eq_ignore_ascii_case(".git") {
@@ -1963,31 +3004,68 @@ fn instruction_paths(root: &Path) -> std::io::Result<Vec<String>> {
         }
     }
     found.sort();
-    Ok(found)
+    Ok((found, unread))
 }
 
 /// `instruction.files`'s detail for `paths`: `None` for none; at most
-/// [`INSTRUCTION_LIST_MAX`] named, then "and N more".
+/// [`INSTRUCTION_LIST_MAX`] named, last (the store's path cut runs to the end of a line).
 fn instruction_detail(paths: &[String]) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
     let shown = paths.len().min(INSTRUCTION_LIST_MAX);
-    let mut detail = format!(
-        "{} path(s) Claude Code loads as instructions or settings: {}",
+    let named = if paths.len() > shown {
+        format!(", the first {shown} named")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} path(s) Claude Code loads as instructions or settings{named}: {}",
         paths.len(),
         paths[..shown].join(", ")
-    );
-    if paths.len() > shown {
-        detail.push_str(&format!(", and {} more", paths.len() - shown));
-    }
-    Some(detail)
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::workspace_tools::LFS_BASELINE_V1;
+
+    /// A setting that was read and is wrong stays a problem when git doesn't answer the run that
+    /// sets it.
+    #[tokio::test] // spec: QA-108, CORE-040
+    async fn a_wrong_setting_git_does_not_set_in_time_is_a_problem() {
+        let env = lil_testkit::TestEnv::new();
+        let ws = env.make_workspace("slow git");
+        env.git_init(&ws);
+        let fatal = Arc::new(|what: &str| panic!("unexpected fatal report: {what}"));
+        let state = crate::state::StateDb::open(
+            &env.root().join("local").join("state.db"),
+            crate::state::StateScope::Workspace,
+            fatal,
+        )
+        .unwrap();
+        let probe: Arc<dyn Probe> = Arc::new(lil_platform::fs::SystemProbe);
+        let store = Store::new(
+            ws,
+            Arc::new(state),
+            crate::store::FailPoints::none(),
+            lil_testkit::FakeClock::new(),
+            Arc::new(lil_testkit::SeqIds::new()),
+            probe.clone(),
+        );
+        let mut d = Doctor::new(
+            probe,
+            &env.git_env(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        );
+        d.git_limit = Duration::ZERO;
+        let key = "core.longpaths";
+        let set = git_setting(&d, &store, "git.core_longpaths", key, None, true, true).await;
+        assert_eq!(set.state, PROBLEM, "{}", set.detail);
+    }
 
     /// The block's text is its classes' rows, in order, between its marker lines; each row's
     /// class is found again from a path it matches.
@@ -2074,7 +3152,14 @@ mod tests {
         let many: Vec<String> = (0..203).map(|i| format!("p{i:03}/CLAUDE.md")).collect();
         let detail = instruction_detail(&many).unwrap();
         assert!(detail.starts_with("203 path(s) "), "{detail}");
-        assert!(detail.contains("p199/CLAUDE.md, and 3 more"), "{detail}");
+        assert!(
+            detail.starts_with(
+                "203 path(s) Claude Code loads as instructions or settings, the \
+                 first 200 named: p000/CLAUDE.md, "
+            ),
+            "{detail}"
+        );
+        assert!(detail.ends_with("p199/CLAUDE.md"), "{detail}");
         assert!(!detail.contains("p200/"), "{detail}");
     }
 }

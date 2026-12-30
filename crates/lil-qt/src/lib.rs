@@ -62,6 +62,15 @@
 //! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
 //! to the shim's clipboard by `export_file`.
 //!
+//! The diagnostics bundle's redaction preview: [`bundle_preview`] (a preview file's lines as
+//! shown, with the spans the core marked, and the search box's search, QA-121), served to QML by
+//! the bridge's `BundleReader`.
+//!
+//! The app's one reporting path to Diagnostics: [`diagnostics`] (its reports and passes, and the
+//! offline queue that keeps reports while there is no core link; Appendix M "App reports"), sent
+//! by the bridge's runtime; and [`answering`] ("Not answering": a core that is connected but
+//! doesn't answer, APP-034), which the runtime feeds its calls and pings.
+//!
 //! Point and note's build stamp: [`build_stamp`] (the commit, dirty flag and plan branch the app
 //! was built from, QA-097), served to QML by `Core`; and its capture, [`notes_capture`] (a
 //! finished pick as a saved draft with its pictures, context and recent events, QA-093), served to
@@ -75,6 +84,7 @@ extern crate cxx_qt_lib;
 pub mod qt;
 
 pub mod answer_gate;
+pub mod answering;
 pub mod app_state;
 pub mod args;
 pub mod asset_detail;
@@ -82,9 +92,11 @@ pub mod asset_list;
 pub mod away;
 pub mod browser_state;
 pub mod build_stamp;
+pub mod bundle_preview;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;
+pub mod diagnostics;
 pub mod exports;
 pub mod format;
 pub mod inbox_count;
@@ -102,6 +114,7 @@ pub mod preview;
 pub mod requests;
 pub mod retry;
 pub mod series;
+pub mod session_run;
 pub mod setup;
 pub mod shared_state;
 pub mod shortcuts;

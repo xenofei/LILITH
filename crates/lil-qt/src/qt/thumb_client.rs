@@ -50,12 +50,15 @@ use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
-use serde_json::Value;
+use lil_protocol::codes::APP_CORE_CALL_FAILED;
+use serde_json::{Value, json};
 
 use super::core_object::qobject::json_variant;
 use super::json_list_model::qobject::{
     core_bound, core_cancel, core_connection, core_subscribe, core_unsubscribe, new_core_link,
 };
+use crate::diagnostics;
+use crate::requests::Logged;
 use crate::thumbs::{
     FALLBACK_MS, Listener, ListenerId, ThumbClient, ThumbKey, ThumbSize, ThumbState, notify,
     state_map,
@@ -157,6 +160,12 @@ pub mod qobject {
 }
 
 pub use qobject::Thumbs;
+
+/// Where a thumbnail batch that failed is reported (`app.core_call_failed`, Appendix M "App
+/// reports"); an answered batch passes.
+fn thumbs_at() -> diagnostics::At {
+    diagnostics::At::process("thumbs.request")
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -463,6 +472,12 @@ impl qobject::Thumbs {
                     items = batch.keys.len(),
                     "a thumbnail batch could not be sent"
                 );
+                diagnostics::report(
+                    &APP_CORE_CALL_FAILED,
+                    &thumbs_at(),
+                    "A batch of thumbnails couldn't be asked for.",
+                    json!({"items": batch.keys.len()}),
+                );
                 failed.extend(lock(shared()).on_failed(batch.serial));
                 continue;
             }
@@ -484,6 +499,7 @@ impl qobject::Thumbs {
             return;
         };
         let result: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
+        diagnostics::passed(&APP_CORE_CALL_FAILED, &thumbs_at());
         let changed = lock(shared()).on_answer(serial, &result, now_ms());
         self.as_mut().reschedule();
         self.tell(changed);
@@ -493,7 +509,18 @@ impl qobject::Thumbs {
     /// snapshot or a `resync_required` (never in a loop).
     pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
         if let Some(serial) = self.as_mut().answered(id) {
-            tracing::warn!(error = %error_json, "a thumbnail batch failed");
+            let said = Logged::of(&error_json.to_string());
+            tracing::warn!(
+                code = said.code,
+                trace_id = said.trace_id,
+                "a thumbnail batch failed"
+            );
+            diagnostics::report(
+                &APP_CORE_CALL_FAILED,
+                &thumbs_at(),
+                "A batch of thumbnails failed.",
+                json!({"code": said.code}),
+            );
             self.failed(serial);
         }
     }
@@ -501,7 +528,17 @@ impl qobject::Thumbs {
     /// `app/thumbs.request` never waits on a confirmation: as a failure.
     pub fn core_call_pending(mut self: Pin<&mut Self>, id: &QString, pending_json: &QString) {
         if let Some(serial) = self.as_mut().answered(id) {
-            tracing::warn!(pending = %pending_json, "a thumbnail batch asked for a confirmation");
+            let said = Logged::of(&pending_json.to_string());
+            tracing::warn!(
+                confirmation = said.confirmation_id,
+                "a thumbnail batch asked for a confirmation"
+            );
+            diagnostics::report(
+                &APP_CORE_CALL_FAILED,
+                &thumbs_at(),
+                "A batch of thumbnails asked for a confirmation, which it never waits on.",
+                json!({}),
+            );
             self.failed(serial);
         }
     }

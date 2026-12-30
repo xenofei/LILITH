@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lil_core::diagnostics::{
     DIAGNOSTICS_MODULE, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, RECENT_CAPACITY,
-    Redactor, register_diagnostics_tools,
+    Redactor, STORE_FILE, Store, register_diagnostics_tools,
 };
 use lil_core::events::EventBus;
 use lil_core::tools::Registry;
@@ -264,16 +264,18 @@ fn diagnostics(env: &TestEnv, events: &Arc<EventBus>) -> Arc<Diagnostics> {
     let clock: Arc<dyn Clock> = FakeClock::new();
     Diagnostics::new(
         env.env.clone(),
-        clock,
+        clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock),
     )
 }
 
-/// The diagnostics tools' rows (CORE-146, P4a-R24): `diagnostics.recent` reads and
-/// `diagnostics.bundle` writes, both in the always-available module `diagnostics`. Pinned
-/// here, not in the `tools` unit tests, so `tools` names no `diagnostics` type.
-#[test] // spec: ARCH-121, CORE-058
+/// The diagnostics tools' rows (CORE-146, P4a-R24; Appendix M "Tools"): `diagnostics.recent`,
+/// `.health`, `.events`, `.findings`, `.finding` and `.checks` read, and `diagnostics.bundle`,
+/// `.seen`, `.snooze`, `.dismiss`, `.check_run`, `.fix`, `.undo` and `.mark_fixed` write, all in the always-available module `diagnostics`. Pinned here, not in the `tools` unit tests, so `tools` names no
+/// `diagnostics` type.
+#[test] // spec: ARCH-121, CORE-058, QA-117, QA-113, QA-108
 fn the_diagnostics_tools_are_pinned() {
     let env = TestEnv::new();
     let mut reg = Registry::new();
@@ -291,7 +293,22 @@ fn the_diagnostics_tools_are_pinned() {
         tools,
         [
             row("diagnostics.bundle", EffectClass::Write),
+            row("diagnostics.bundle_destination", EffectClass::Read),
+            row("diagnostics.bundle_discard", EffectClass::Write),
+            row("diagnostics.bundle_save", EffectClass::Write),
+            row("diagnostics.check_run", EffectClass::Write),
+            row("diagnostics.checks", EffectClass::Read),
+            row("diagnostics.dismiss", EffectClass::Write),
+            row("diagnostics.events", EffectClass::Read),
+            row("diagnostics.finding", EffectClass::Read),
+            row("diagnostics.findings", EffectClass::Read),
+            row("diagnostics.fix", EffectClass::Write),
+            row("diagnostics.health", EffectClass::Read),
+            row("diagnostics.mark_fixed", EffectClass::Write),
             row("diagnostics.recent", EffectClass::Read),
+            row("diagnostics.seen", EffectClass::Write),
+            row("diagnostics.snooze", EffectClass::Write),
+            row("diagnostics.undo", EffectClass::Write),
         ]
     );
 }
@@ -329,7 +346,8 @@ fn recent_groups_by_code_newest_first_over_the_last_1000() {
 }
 
 /// Review M-6: a tool call's error message is kept redacted, as a job's is, so every row of
-/// `diagnostics.recent` reads the same way.
+/// `diagnostics.recent` reads the same way, and with its paths cut by the rule the core and the
+/// apps share (Appendix M "App reports").
 #[test] // spec: ARCH-121, QA-083
 fn a_tool_calls_error_message_is_kept_redacted() {
     let env = TestEnv::new();
@@ -344,7 +362,7 @@ fn a_tool_calls_error_message_is_kept_redacted() {
     let message = &d.recent(1)[0].last_message;
     assert!(!message.contains("SECRET-PROBE-62"), "{message}");
     assert!(!message.contains(&profile), "{message}");
-    assert!(message.contains("%USERPROFILE%"), "{message}");
+    assert_eq!(message, "token: <redacted> in <path>");
 }
 
 #[tokio::test] // spec: ARCH-121, QA-083
@@ -501,6 +519,7 @@ fn bundle_holds_the_listed_entries_and_no_workspace_file() {
     assert_eq!(
         fixed,
         BTreeSet::from([
+            "health.json",
             "manifest.json",
             "versions.json",
             "suite.toml",
@@ -570,7 +589,8 @@ fn bundle_holds_the_listed_entries_and_no_workspace_file() {
 
     let suite_toml = &found["suite.toml"];
     assert!(suite_toml.contains("<redacted>"), "{suite_toml}");
-    assert!(suite_toml.contains("%USERPROFILE%"), "{suite_toml}");
+    // The profile's paths became `%USERPROFILE%`, and then `<path>` by the shared path rule.
+    assert!(suite_toml.contains("<path>"), "{suite_toml}");
     assert!(suite_toml.contains("p_diag"), "{suite_toml}");
     let profile_text = env.env.user_profile().display().to_string().to_lowercase();
     for (entry, text) in &found {
@@ -705,52 +725,6 @@ fn a_jobs_failure_is_a_recent_error_with_its_id_and_a_redacted_message() {
     assert!(message.contains("<redacted>"), "{message}");
 }
 
-#[test] // spec: QA-084, ARCH-121
-fn bundle_with_a_job_adds_its_summary_and_untrusted_args() {
-    let env = TestEnv::new();
-    let _core = CoreFixture::start(&env);
-    let mut pipe = session(&env, None);
-    let submitted = pipe.tool_ok(
-        "test.job",
-        json!({"lane": "cpu", "fail": "final", "estimate_key": "args-canary@example.net"}),
-        Some("job-1"),
-    );
-    let id = submitted["job"]["job_id"].as_str().unwrap().to_string();
-    let job = wait_done(&mut pipe, &id);
-    assert_eq!(job["status"], "failed", "{job}");
-
-    let result = bundle(&mut pipe, json!({"job_id": id}), "bundle-job-1");
-    let found = entries(&path_of(&result));
-    assert!(
-        result["files"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("job.json")),
-        "{result}"
-    );
-    let entry: Value = serde_json::from_str(&found["job.json"]).unwrap();
-    assert_eq!(entry["job"]["job_id"], id.as_str(), "{entry}");
-    assert_eq!(entry["job"]["status"], "failed", "{entry}");
-    assert_eq!(entry["tool"], "test.job", "{entry}");
-    assert_eq!(entry["arguments"]["lane"], "cpu", "{entry}");
-    assert_eq!(entry["untrusted"], true, "{entry}");
-    assert!(
-        !found["job.json"].contains("args-canary@example.net"),
-        "the arguments are redacted too: {entry}"
-    );
-    // Its error is among the recent ones.
-    let errors: Value = serde_json::from_str(&found["errors.json"]).unwrap();
-    assert!(errors["errors"].is_array(), "{errors}");
-
-    // An unknown job is job.unknown, and no bundle is written for it.
-    let unknown = pipe.tool(
-        "diagnostics.bundle",
-        json!({"job_id": "j_00000000000000ff"}),
-        Some("bundle-job-2"),
-    );
-    assert_eq!(unknown["error"]["code"], "job.unknown", "{unknown}");
-}
-
 /// Polls the core's sockets on a thread until stopped; every socket table it saw that wasn't
 /// empty is kept (the test network guard, ARCH-122).
 struct NetworkGuard {
@@ -791,7 +765,8 @@ impl NetworkGuard {
 /// PROTO-1: a session whose workspace is no longer the default has every call refused with
 /// `workspace.unsupported`. The Diagnostics panel's own `diagnostics.recent` read is one of
 /// them: recording it would publish a `diagnostics` event, which makes the panel read again,
-/// until the ring held nothing else. The same refusal of another tool is still recorded.
+/// until the ring held nothing else. So is the app's probe, `caps.get`, sent every 15 s while only
+/// long calls wait (PDF-R22). The same refusal of another tool is still recorded.
 #[test] // spec: ARCH-121, QA-083
 fn a_refused_diagnostics_read_leaves_the_ring_unchanged() {
     let env = TestEnv::new();
@@ -807,18 +782,20 @@ fn a_refused_diagnostics_read_leaves_the_ring_unchanged() {
         Some("default-1"),
     );
 
-    for _ in 0..3 {
-        let refused = stale.tool("diagnostics.recent", json!({}), None);
-        assert_eq!(
-            refused["error"]["code"], "workspace.unsupported",
-            "{refused}"
-        );
+    for tool in ["diagnostics.recent", "caps.get"] {
+        for _ in 0..3 {
+            let refused = stale.tool(tool, json!({}), None);
+            assert_eq!(
+                refused["error"]["code"], "workspace.unsupported",
+                "{tool}: {refused}"
+            );
+        }
     }
     let recent = watcher.tool_ok("diagnostics.recent", json!({}), None);
     assert_eq!(
         recent["errors"].as_array().unwrap().len(),
         0,
-        "a refused diagnostics read is not a recent error: {recent}"
+        "a refused diagnostics read or probe is not a recent error: {recent}"
     );
 
     // The refusal of any other tool is a recent error, so the check above can fail.
@@ -918,18 +895,12 @@ fn canaries(env: &TestEnv) -> Canaries {
     let pct_email = "canary.pct%40example.com".to_string();
     let secret = "canary-secret-value-5e1b".to_string();
     let mut parts = vec![
-        // The profile folder, four ways: each becomes `%USERPROFILE%`.
-        picture.clone(),
-        picture.replace('\\', "/"),
-        picture.to_uppercase(),
-        picture.replace('\\', "%5C").replace(':', "%3A"),
         // The account name alone.
         "profile".to_string(),
         label.clone(),
         config_dir.clone(),
         machine.clone(),
         sid.clone(),
-        open,
         deny,
         target,
         email.clone(),
@@ -937,6 +908,15 @@ fn canaries(env: &TestEnv) -> Canaries {
         format!("api_key={secret}"),
     ];
     parts.extend(tokens.iter().cloned());
+    // Last, as the shared path rule cuts from a path to its line's end: the profile folder,
+    // four ways (each becomes `%USERPROFILE%`, then `<path>`), and the open link.
+    parts.extend([
+        picture.clone(),
+        picture.replace('\\', "/"),
+        picture.to_uppercase(),
+        picture.replace('\\', "%5C").replace(':', "%3A"),
+        open,
+    ]);
     let mut forbidden = vec![
         profile.clone(),
         profile.replace('\\', "/"),
@@ -1069,17 +1049,21 @@ fn every_canary_is_gone_from_every_entry() {
     // Each stage did its part in the plant log (so skipping one stage fails here), and no
     // terminal control sequence is left.
     assert!(!plant.contains(r"\u001b"), "{plant}");
+    // Each planted profile path became `%USERPROFILE%` and then, with the rest of its line,
+    // `<path>` (the shared path rule cuts from a path to its line's end): one for each of the
+    // four lines of the copy with one canary a line, and one for each other copy, where the
+    // paths come last.
     let copies = 5;
-    assert_eq!(
-        plant.matches("%USERPROFILE%").count(),
-        canary.paths * copies,
+    assert!(
+        plant.matches("<path>").count() >= canary.paths + copies - 1
+            && !plant.contains("%USERPROFILE%"),
         "each planted profile path:\n{plant}"
     );
+    // Each other stage's mark is in every copy: those canaries come before the paths.
     for (placeholder, at_least) in [
         ("<user>", copies),
         ("<sid>", copies),
         ("<machine>", copies),
-        ("open/<redacted>", copies),
         ("deny/cf_0123456789abcdef/<redacted>", copies),
     ] {
         assert!(
@@ -1096,12 +1080,12 @@ async fn a_bundle_in_the_same_second_never_replaces_another() {
     // The fake clock never moves: every bundle has the same second.
     let d = diagnostics(&env, &events);
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
-    let first = d.bundle(&ctx, None).await.unwrap();
+    let first = d.bundle(&ctx, None, None).await.unwrap();
     let first_bytes = std::fs::read(&first.path).unwrap();
     d.record_error("x.changed", None, "the later bundles differ", 1);
     let mut made = vec![first.path.clone()];
     for _ in 0..14 {
-        made.push(d.bundle(&ctx, None).await.unwrap().path);
+        made.push(d.bundle(&ctx, None, None).await.unwrap().path);
     }
     // Fifteen paths, never one twice, each still there; the first one's bytes as they were.
     let distinct: BTreeSet<&String> = made.iter().collect();
@@ -1126,7 +1110,7 @@ async fn a_bundle_in_the_same_second_never_replaces_another() {
     // A file someone else put at the next name is skipped, never replaced.
     let next = first.path.replace(".zip", "-16.zip");
     write_file(Path::new(&next), b"not a bundle");
-    let after = d.bundle(&ctx, None).await.unwrap();
+    let after = d.bundle(&ctx, None, None).await.unwrap();
     assert_eq!(after.path, first.path.replace(".zip", "-17.zip"));
     assert_eq!(std::fs::read(&next).unwrap(), b"not a bundle");
 }
@@ -1144,13 +1128,14 @@ async fn a_bundle_a_second_later_trims_the_folder_back_to_ten() {
         clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
     let notes = env.env.diagnostics_dir().join("notes.txt");
     write_file(&notes, b"mine");
     let mut burst = Vec::new();
     for _ in 0..15 {
-        burst.push(d.bundle(&ctx, None).await.unwrap().path);
+        burst.push(d.bundle(&ctx, None, None).await.unwrap().path);
     }
     let listed = || -> BTreeSet<String> {
         std::fs::read_dir(env.env.diagnostics_dir())
@@ -1167,7 +1152,7 @@ async fn a_bundle_a_second_later_trims_the_folder_back_to_ten() {
         created_ago(Path::new(path), Duration::from_secs(120));
     }
     clock.advance(Duration::from_secs(1));
-    let later = d.bundle(&ctx, None).await.unwrap().path;
+    let later = d.bundle(&ctx, None, None).await.unwrap().path;
     // The oldest go: no suffix, then -2 … -6 (numbers, so -10 … -15 are newer than -2).
     let mut want: BTreeSet<String> = burst[6..].iter().cloned().collect();
     want.insert(later.clone());
@@ -1204,11 +1189,12 @@ async fn a_bundle_never_removes_the_one_made_just_before_it() {
         clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
     clock.shift_utc(3600);
     for _ in 0..10 {
-        let path = d.bundle(&ctx, None).await.unwrap().path;
+        let path = d.bundle(&ctx, None, None).await.unwrap().path;
         created_at(
             Path::new(&path),
             SystemTime::now() + Duration::from_secs(3600),
@@ -1217,14 +1203,14 @@ async fn a_bundle_never_removes_the_one_made_just_before_it() {
     }
     clock.shift_utc(-3700);
     // A, then B made "4 minutes" after it, then C "2 minutes" after B.
-    let a = d.bundle(&ctx, None).await.unwrap().path;
+    let a = d.bundle(&ctx, None, None).await.unwrap().path;
     created_ago(Path::new(&a), Duration::from_secs(240));
     clock.advance(Duration::from_secs(240));
-    let b = d.bundle(&ctx, None).await.unwrap().path;
+    let b = d.bundle(&ctx, None, None).await.unwrap().path;
     assert!(Path::new(&a).exists(), "B removed A");
     created_ago(Path::new(&b), Duration::from_secs(120));
     clock.advance(Duration::from_secs(120));
-    let c = d.bundle(&ctx, None).await.unwrap().path;
+    let c = d.bundle(&ctx, None, None).await.unwrap().path;
     assert!(Path::new(&b).exists(), "C removed B");
     assert!(Path::new(&c).exists(), "{c}");
 }
@@ -1251,13 +1237,14 @@ async fn a_clock_moved_back_never_makes_a_bundle_remove_the_one_before_it() {
         clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
     // Ten bundles an hour ahead, made 2 minutes ago as far as the file system knows.
     clock.shift_utc(3600);
     let mut ahead = Vec::new();
     for _ in 0..10 {
-        ahead.push(d.bundle(&ctx, None).await.unwrap().path);
+        ahead.push(d.bundle(&ctx, None, None).await.unwrap().path);
         clock.advance(Duration::from_secs(1));
     }
     for path in &ahead {
@@ -1267,7 +1254,7 @@ async fn a_clock_moved_back_never_makes_a_bundle_remove_the_one_before_it() {
     clock.shift_utc(-3700);
     let mut made: Vec<String> = Vec::new();
     for _ in 0..3 {
-        made.push(d.bundle(&ctx, None).await.unwrap().path);
+        made.push(d.bundle(&ctx, None, None).await.unwrap().path);
         for path in &made {
             assert!(Path::new(path).exists(), "{path} was removed: {made:?}");
         }
@@ -1301,7 +1288,7 @@ async fn a_long_error_message_is_redacted_before_it_is_cut() {
         "the tool shows no fragment: {shown}"
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
-    let result = d.bundle(&ctx, None).await.unwrap();
+    let result = d.bundle(&ctx, None, None).await.unwrap();
     let errors: Value =
         serde_json::from_str(&entries(Path::new(&result.path))["errors.json"]).unwrap();
     let last = errors["errors"][0]["last_message"].as_str().unwrap();
@@ -1312,7 +1299,7 @@ async fn a_long_error_message_is_redacted_before_it_is_cut() {
     // space, so cut first, "Straddle" (characters 1,989 to 1,996) would stay and the rest go.
     let message = format!("{} Straddle Qz7 Label after", "x".repeat(1988));
     d.record_error("long.label", None, &message, 2);
-    let result = d.bundle(&ctx, None).await.unwrap();
+    let result = d.bundle(&ctx, None, None).await.unwrap();
     let text = &entries(Path::new(&result.path))["errors.json"];
     let errors: Value = serde_json::from_str(text).unwrap();
     assert_eq!(errors["errors"][0]["code"], "long.label", "{errors}");
@@ -1338,16 +1325,23 @@ fn read_tail_keeps_the_newest_bytes_from_a_line_start() {
     assert_eq!(String::from_utf8(read_tail(&one, 5).unwrap()).unwrap(), "");
 }
 
-/// The diagnostics module can't send anything: it names no network API (ARCH-122), and nor
-/// does the redaction it uses, its own module since PR #53 (`src/redact.rs`).
-#[test] // spec: ARCH-122, QA-085
+/// The diagnostics module, its folders' files too (`detectors/`), can't send anything: it names
+/// no network API (ARCH-122), and nor does the redaction it uses, its own module since PR #53
+/// (`src/redact.rs`).
+#[test] // spec: ARCH-122, QA-085, QA-109
 fn the_diagnostics_module_names_no_network_api() {
+    fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|p| if p.is_dir() { files_under(&p) } else { vec![p] })
+            .collect()
+    }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let dir = src.join("diagnostics");
     let mut read = 0;
-    let files = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
+    let files = files_under(&dir)
+        .into_iter()
         .chain(std::iter::once(src.join("redact.rs")));
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();

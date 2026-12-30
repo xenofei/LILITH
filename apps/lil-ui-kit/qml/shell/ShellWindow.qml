@@ -3,10 +3,11 @@
 // with or without the focus.
 //
 // Top (APP-006, APP-016, APP-034): the top bar (TopBar) and the connection and no-workspace banners
-// stack above the shell's own banners and the docks. `eventLog` runs from the shell's start, and the
-// shell follows the topics Diagnostics reads whatever is shown (`eventLogTopics`), so Diagnostics
-// shows the events from before it was opened. The log keeps the newest 1,000 of them, without what
-// repeats state at a high rate, such as the telemetry samples the top bar follows (EventLogModel).
+// stack above the shell's own banners and the docks. `eventLog` runs from the shell's start: it
+// follows every topic (`*`) whatever is shown and reads the core's history from the diagnostics
+// store, so Diagnostics shows the events from before it was opened, and from before the app
+// started, a job's own (`job:<id>`) among them. The log leaves out what repeats state at a high
+// rate, such as the telemetry samples the top bar follows (EventLogModel, APP-134).
 //
 // Layout (APP-002 to APP-004, P4a-R16, P4a-R33): when it is made it restores the last layout from
 // `stateDir` in APP-003's order (DockLayout: the windows exist, the dock factory is registered,
@@ -47,7 +48,8 @@
 // opened (`showOpened`, OpenNote). A refused link's message shows in Home's Opened card, with Home
 // opened and brought to the front, or with no `focus` only where that covers no panel holding the
 // keyboard (showWithoutFocus); `task` opens Jobs on that job (`shownJob`, and
-// the panel's showJob(id) when it has one); `confirm` opens Confirmations on that confirmation
+// the panel's showJob(id) when it has one); `diagnostics` opens Diagnostics on a finding, or on its
+// list (showFinding(id), "" for the list); `confirm` opens Confirmations on that confirmation
 // (`shownConfirmation`, and the panel's showConfirmation(id)). The window comes forward through
 // `shim.activate(window, focus)` (LilShim; the tests pass a fake): an agent's request, or a launch
 // with --no-activate, only flashes the taskbar button.
@@ -156,8 +158,6 @@ Window {
     property EventLogModel eventLog: EventLogModel {
         core: root.core
     }
-    readonly property var eventLogTopics: ["engines", "diagnostics", "desktop", "telemetry", "jobs"]
-    property var _eventLogSubscriptions: []
 
     onGpuPauseToggleRequested: topBar.togglePause()
 
@@ -662,8 +662,6 @@ Window {
         _settling = false
         if (core)
             _openRequests = CoreCall.subscribe(core, "open_requests:image", root, onOpenRequest)
-        if (core)
-            _eventLogSubscriptions = eventLogTopics.map(topic => CoreCall.subscribe(core, topic, root))
         if (_notesLive) {
             notes.refresh()
             // A small note left queued or waiting has no runner yet (P4e-R9).
@@ -683,8 +681,6 @@ Window {
         // While the core (a test's own FakeCore child among them) is still there.
         if (_openRequests)
             _openRequests.unsubscribe()
-        for (const subscription of _eventLogSubscriptions)
-            subscription.unsubscribe()
         if (_thumbsDefault)
             _thumbsDefault.unsubscribe()
         if (Thumbs.core === core)
@@ -1063,9 +1059,11 @@ Window {
         if (typeof launch.pipe_notice === "string" && launch.pipe_notice !== "")
             instanceBanner.show(launch.pipe_notice)
         // A dialog opened before the layout has settled would close as the panel moves into its
-        // place, with nothing said: the link waits.
-        if (launch.kind === "confirm" && !layoutSettled) {
-            shownConfirmation = launch.id
+        // place, with nothing said: the link waits. One to a finding waits too, for its panel to be
+        // in its place.
+        if ((launch.kind === "confirm" || launch.kind === "diagnostics") && !layoutSettled) {
+            if (launch.kind === "confirm")
+                shownConfirmation = launch.id
             _heldLaunches = _heldLaunches.concat([launch])
             return
         }
@@ -1096,6 +1094,8 @@ Window {
         } else if (launch.kind === "task") {
             shownJob = launch.job
             openPanelOn("jobs", "showJob", launch.job, focus)
+        } else if (launch.kind === "diagnostics") {
+            openPanelOn("diagnostics", "showFinding", launch.finding || "", focus)
         } else if (launch.kind === "confirm") {
             shownConfirmation = launch.id
             // Its dialog takes the keyboard whatever the link asked (P4a-R10), and opens only in an open

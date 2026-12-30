@@ -4,9 +4,11 @@
 //! **The record** ([`Record`]) is the table `[backup.destinations.<id>]` of `suite.toml`, where
 //! `<id>` is `dst_` and 8 random lowercase hex characters ([`new_id`]). The core writes it with
 //! targeted edits that keep every other key, comment and the order
-//! ([`crate::store::set_backup_destination`]). The local part reads only the kind `drive`: a
-//! table of another kind (`b2` is reserved for the off-site part), or one that lacks a field
-//! or holds one that isn't valid, is left untouched in the file and listed nowhere ([`load`]).
+//! ([`crate::store::set_backup_destination`]). The local part reads only the kind `drive`: any
+//! other entry is left untouched in the file and listed nowhere ([`load`]). One of the kind `b2`
+//! is reserved for the off-site part; every other one, whose kind or another field is missing or
+//! isn't valid, is a drive's damaged entry, of which only the id is known ([`read_all`]) and what is
+//! recorded of its backups ([`last_backup`]).
 //! No secret is ever in a record: the repository password is the secret store's entry named
 //! by the destination's id ([`super::secret::entry`]).
 //!
@@ -36,6 +38,9 @@ use crate::store::{FailPoints, StoreError};
 
 /// The kind of a drive destination.
 pub const KIND_DRIVE: &str = "drive";
+
+/// The kind reserved for the off-site part (Appendix L).
+const KIND_B2: &str = "b2";
 
 /// The longest label, in characters (Appendix L).
 pub const LABEL_MAX_CHARS: usize = 64;
@@ -196,7 +201,7 @@ fn unreadable(why: impl std::fmt::Display) -> StoreError {
     }
 }
 
-/// Why `suite.toml`'s backup drives can't be read ([`read`]).
+/// Why `suite.toml`'s backup drives can't be read ([`read_all`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
     /// The file can't be read.
@@ -230,20 +235,30 @@ impl Unreadable {
 /// `store.io` when the file can't be read, isn't UTF-8 or TOML, or `backup` or
 /// `backup.destinations` isn't a table.
 pub fn load(env: &Env) -> Result<Vec<Record>, StoreError> {
-    read(env).map_err(|why| match why {
+    load_all(env).map(|(records, _)| records)
+}
+
+/// As [`load`], with what [`read_all`] left out.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_all(env: &Env) -> Result<(Vec<Record>, Vec<String>), StoreError> {
+    read_all(env).map_err(|why| match why {
         Unreadable::File(kind) => unreadable(kind),
         Unreadable::Damaged(_) => unreadable("the part that lists the backup drives is damaged"),
     })
 }
 
-/// As [`load`], with why the drives can't be read for `lil doctor`.
+/// The records of [`load`], with the ids of the drives' damaged entries, which are left out
+/// (module docs).
 ///
 /// # Errors
-/// The file can't be read, or the part that lists the backup drives is damaged.
-pub fn read(env: &Env) -> Result<Vec<Record>, Unreadable> {
+/// Why the drives can't be read, for `lil doctor`: the file can't be, or the part that lists them
+/// is damaged.
+pub fn read_all(env: &Env) -> Result<(Vec<Record>, Vec<String>), Unreadable> {
     let text = match env.read_suite_toml() {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(Unreadable::File(e.kind())),
     };
     // The parse error names the TOML's own keys and may quote the file (a path, a label): only
@@ -252,19 +267,15 @@ pub fn read(env: &Env) -> Result<Vec<Record>, Unreadable> {
         tracing::warn!(line = ?e.line, "suite.toml's backup destinations can't be read");
         Unreadable::Damaged(e.line)
     })?;
-    Ok(tables
-        .iter()
-        .filter_map(|(id, fields)| {
-            let record = Record::from_fields(id, fields);
-            if record.is_none() && fields.iter().any(|(k, v)| k == "kind" && v == KIND_DRIVE) {
-                tracing::warn!(
-                    destination = id.as_str(),
-                    "suite.toml: a backup destination record isn't valid, so it is left out"
-                );
-            }
-            record
-        })
-        .collect())
+    let (mut records, mut left_out) = (Vec::new(), Vec::new());
+    for (id, fields) in &tables {
+        match Record::from_fields(id, fields) {
+            Some(record) => records.push(record),
+            None if fields.iter().any(|(k, v)| k == "kind" && v == KIND_B2) => {}
+            None => left_out.push(id.clone()),
+        }
+    }
+    Ok((records, left_out))
 }
 
 /// The drive destination `id`, if `suite.toml` holds it ([`load`]).
@@ -539,6 +550,45 @@ pub async fn workspace_ok(
     .await
 }
 
+/// The last backup to some drives, as far as is known. The greater one is the one to tell, so of
+/// several drives' it is the maximum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LastBackup {
+    /// None is recorded.
+    None,
+    /// None is recorded, but a damaged entry's id isn't a destination's either, so what is recorded
+    /// of that drive can't be found.
+    NotKnown,
+    /// When it was saved.
+    At(i64),
+}
+
+/// The last backup of `workspace` (with none, of any) to one of the destinations `ids`. The status
+/// line and `lil doctor` both count the drives' damaged entries ([`read_all`]) this way.
+///
+/// # Errors
+/// What is recorded of one of them can't be read, as any destination's.
+pub async fn last_backup(
+    db: &StateDb,
+    ids: &[String],
+    workspace: Option<&str>,
+) -> Result<LastBackup, StateError> {
+    let mut last = LastBackup::None;
+    for id in ids {
+        let learned = learned(db, id).await?;
+        let ok = match workspace {
+            Some(workspace) => workspace_ok(db, id, workspace).await?,
+            None => learned.last_ok,
+        };
+        last = last.max(match ok {
+            Some(at) => LastBackup::At(at),
+            None if is_destination_id(id) => LastBackup::None,
+            None => LastBackup::NotKnown,
+        });
+    }
+    Ok(last)
+}
+
 /// Records the repository's size.
 ///
 /// # Errors
@@ -810,7 +860,7 @@ mod tests {
             assert_eq!(Record::from_fields(&bad.id, &fields(&bad)), None, "row {i}");
         }
         let mut b2 = fields(&r);
-        b2[0].1 = "b2".into();
+        b2[0].1 = KIND_B2.into();
         assert_eq!(Record::from_fields(&r.id, &b2), None, "only drives");
         assert!(valid_label(&"é".repeat(64)));
     }

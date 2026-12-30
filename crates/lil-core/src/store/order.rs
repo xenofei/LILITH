@@ -20,14 +20,16 @@ use std::sync::Arc;
 
 use lil_platform::fs::{Probe, RetryClass, SystemProbe, classify};
 use lil_platform::names::{CONFLICT_MARKER, LEGACY_CONFLICT_MARKER, is_workspace_dir};
+use lil_protocol::codes;
 use lil_schema::{Manifest, ManifestView, Version};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::logs::LogKind;
 use super::paths::{Writer, WsPath, path_key, writable};
 use super::write::{ChangeKind, Seen, Store, StoreError, StoreEvent, Written, blocking, event};
+use crate::events::Op;
 
 /// An output to ingest: a file in a staging handle, moved (renamed, same volume) to `to`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +77,17 @@ impl std::fmt::Debug for CommitOp {
             .field("who", &self.who)
             .finish()
     }
+}
+
+/// What a walk for orphans found ([`Store::orphan_walk`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrphanWalk {
+    /// The orphans, sorted.
+    pub orphans: Vec<WsPath>,
+    /// What it couldn't look at, where an orphan may still be: folders that can't be listed,
+    /// assets whose manifest can't be read (a broken or cloud-only one) and, on a read-only
+    /// store, the staging folder.
+    pub skipped: Vec<WsPath>,
 }
 
 /// What [`Store::commit`] wrote.
@@ -188,16 +201,18 @@ pub(super) fn version_folder(name: &str) -> Option<Version> {
 /// Every conflict copy (`*.lil-conflict-*`, or one with the legacy [`LEGACY_CONFLICT_MARKER`])
 /// under `start` (the workspace `root`, or a folder in it), skipping `.git`, and the root's
 /// `.trash` and both workspace data folders ([`is_workspace_dir`]), and never following a
-/// link. A `start` that doesn't exist holds none. Folders are listed through `probe`.
-fn conflict_files(root: &Path, start: &Path, probe: &dyn Probe) -> io::Result<Vec<PathBuf>> {
+/// link. A `start` that doesn't exist holds none. Folders are listed through `probe`; one
+/// below `start` that can't be listed is skipped, and returned with why.
+fn conflict_files(root: &Path, start: &Path, probe: &dyn Probe) -> io::Result<Conflicts> {
     let mut found = Vec::new();
+    let mut unlisted = Vec::new();
     let mut folders = vec![start.to_path_buf()];
     while let Some(dir) = folders.pop() {
         let entries = match list_with(probe, &dir) {
             Ok(entries) => entries,
             Err(e) if dir == start => return Err(e),
             Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "the orphan scan can't list a folder");
+                unlisted.push((dir, e.to_string()));
                 continue;
             }
         };
@@ -216,8 +231,11 @@ fn conflict_files(root: &Path, start: &Path, probe: &dyn Probe) -> io::Result<Ve
             }
         }
     }
-    Ok(found)
+    Ok((found, unlisted))
 }
+
+/// The conflict copies found, and the folders that couldn't be listed, each with why.
+type Conflicts = (Vec<PathBuf>, Vec<(PathBuf, String)>);
 
 /// The index's events for the files `op`'s caller already moved: a `Removed` per entry of
 /// `op.removed`, then a `Written` per entry of `op.moved`, with its hash and identity as given.
@@ -458,30 +476,69 @@ impl Store {
     ///   core's, at a read-write open);
     /// - conflict copies, `*.lil-conflict-*` and legacy ones.
     ///
+    /// A folder that can't be listed, or an asset whose manifest can't be read, is skipped and
+    /// reported (`core.upkeep_failed`, `manifest.needs_repair`): its orphans aren't listed
+    /// ([`Store::orphan_walk`] names what was skipped).
+    ///
     /// # Errors
     /// `store.io` when the workspace can't be listed.
     pub async fn orphans(&self) -> Result<Vec<WsPath>, StoreError> {
-        let conflicts = {
+        Ok(self.orphan_walk().await?.orphans)
+    }
+
+    /// [`Store::orphans`], with what the walk skipped.
+    ///
+    /// # Errors
+    /// `store.io` when the workspace can't be listed.
+    pub async fn orphan_walk(&self) -> Result<OrphanWalk, StoreError> {
+        let (conflicts, unlisted) = {
             let (root, probe) = (self.root().to_path_buf(), self.probe().clone());
             blocking(move || conflict_files(&root, &root, probe.as_ref()))
                 .await
                 .map_err(|e| StoreError::io(&WsPath::from_disk(String::new()), &e))?
         };
+        if unlisted.is_empty() {
+            self.diagnostics()
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("orphans.list_conflicts"));
+        } else {
+            let folders: Vec<WsPath> = unlisted.iter().map(|(dir, _)| self.rel_of(dir)).collect();
+            tracing::warn!(?unlisted, "the orphan scan can't list some folders");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("orphans.list_conflicts"),
+                &format!(
+                    // Each folder on its own line, its path last (Appendix M "App reports").
+                    "The orphan scan couldn't list {} folder(s), so the conflict copies in them aren't listed:\n{}",
+                    unlisted.len(),
+                    unlisted
+                        .iter()
+                        .map(|(dir, why)| format!("{why}: {}", self.rel_of(dir)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+                json!({"folders": folders.iter().map(WsPath::as_str).collect::<Vec<_>>()}),
+            );
+        }
         let conflicts = conflicts.iter().map(|path| self.rel_of(path)).collect();
-        self.orphans_with_conflicts(conflicts).await
+        let mut walk = self.orphans_with_conflicts(conflicts).await?;
+        walk.skipped
+            .extend(unlisted.iter().map(|(dir, _)| self.rel_of(dir)));
+        Ok(walk)
     }
 
-    /// [`Store::orphans`], with the conflict copies already found (by the open's recovery walk,
+    /// [`Store::orphan_walk`], with the conflict copies already found (by the open's recovery walk,
     /// [`RecoveryReport::conflict_copies`](super::RecoveryReport::conflict_copies)), so the
-    /// whole tree isn't walked again.
+    /// whole tree isn't walked again. What that walk couldn't list isn't in `skipped`.
     ///
     /// # Errors
     /// `store.io` when the workspace can't be listed.
     pub async fn orphans_with_conflicts(
         &self,
         conflicts: Vec<WsPath>,
-    ) -> Result<Vec<WsPath>, StoreError> {
+    ) -> Result<OrphanWalk, StoreError> {
         let mut found: BTreeSet<WsPath> = BTreeSet::new();
+        let mut skipped = Vec::new();
         let root = self.root().to_path_buf();
         let root_rel = WsPath::from_disk(String::new());
         let io = |e: io::Error| StoreError::io(&root_rel, &e);
@@ -491,12 +548,18 @@ impl Store {
             blocking(move || list(&dir)).await.map_err(io)?
         };
         for project in projects.into_iter().filter(|p| p.folder) {
-            self.project_asset_orphans(&project.name, &project.path, &mut found)
+            self.project_asset_orphans(&project.name, &project.path, &mut found, &mut skipped)
                 .await?;
+        }
+        if self.writable_store().is_err() {
+            skipped.push(WsPath::from_disk(super::staging::STAGING_DIR.to_string()));
         }
         found.extend(self.staging_orphans().await?);
         found.extend(conflicts);
-        Ok(found.into_iter().collect())
+        Ok(OrphanWalk {
+            orphans: found.into_iter().collect(),
+            skipped,
+        })
     }
 
     /// The orphans of every asset folder of the project folder `dir` (named `project`).
@@ -505,6 +568,7 @@ impl Store {
         project: &str,
         dir: &Path,
         found: &mut BTreeSet<WsPath>,
+        skipped: &mut Vec<WsPath>,
     ) -> Result<(), StoreError> {
         let root_rel = WsPath::from_disk(String::new());
         let assets = {
@@ -515,8 +579,12 @@ impl Store {
         };
         for asset in assets.into_iter().filter(|a| a.folder) {
             let asset_rel = format!("projects/{project}/assets/{}", asset.name);
-            self.asset_orphans(&asset_rel, &asset.name, &asset.path, found)
-                .await?;
+            if !self
+                .asset_orphans(&asset_rel, &asset.name, &asset.path, found)
+                .await?
+            {
+                skipped.push(WsPath::from_disk(asset_rel));
+            }
         }
         Ok(())
     }
@@ -524,13 +592,14 @@ impl Store {
     /// The orphan run folders and sealed versions of one asset folder, against its manifest as
     /// the index finds it ([`asset_manifests`]: a folder moved, copied or restored under
     /// another name keeps its manifest's file name). A folder with no manifest records nothing.
+    /// `false` when the folder or its manifest can't be read: nothing of it was looked at.
     async fn asset_orphans(
         &self,
         asset_rel: &str,
         asset_id: &str,
         asset_dir: &Path,
         found: &mut BTreeSet<WsPath>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let names = {
             let (probe, dir, id) = (
                 self.probe().clone(),
@@ -539,17 +608,30 @@ impl Store {
             );
             blocking(move || asset_manifests(probe.as_ref(), &dir, &[&id])).await
         };
+        let list_asset = Op::new("orphans.list_asset", asset_rel);
         let name = match names {
-            Ok(names) => names
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| format!("{asset_id}.manifest.json")),
+            Ok(names) => {
+                self.diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, list_asset);
+                names
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("{asset_id}.manifest.json"))
+            }
             Err(e) => {
                 tracing::warn!(folder = %asset_rel, error = %e, "an asset folder can't be listed; its folders aren't checked for orphans");
-                return Ok(());
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    list_asset,
+                    &format!("An asset folder can't be listed, so its folders aren't checked for orphans: {e}"),
+                    json!({"folder": asset_rel}),
+                );
+                return Ok(false);
             }
         };
         let manifest_rel = WsPath::from_disk(format!("{asset_rel}/{name}"));
+        let read_manifest = Op::new("orphans.read_manifest", manifest_rel.as_str());
         let view = match self.read(&manifest_rel).await {
             Ok(None) => ManifestView::default(),
             Ok(Some(bytes)) => {
@@ -557,16 +639,34 @@ impl Store {
                     .ok()
                     .and_then(|t| Manifest::parse(t).ok())
                 {
-                    Some((manifest, _)) => manifest.view(),
+                    Some((manifest, _)) => {
+                        self.diagnostics()
+                            .passed(&codes::MANIFEST_NEEDS_REPAIR, read_manifest);
+                        manifest.view()
+                    }
                     None => {
                         tracing::warn!(manifest = %manifest_rel, "a manifest that doesn't parse; its folders aren't checked for orphans");
-                        return Ok(());
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::MANIFEST_NEEDS_REPAIR,
+                            read_manifest,
+                            "A manifest doesn't parse, so its asset's folders aren't checked for orphans",
+                            json!({"manifest": manifest_rel.as_str()}),
+                        );
+                        return Ok(false);
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!(manifest = %manifest_rel, error = %e, "a manifest can't be read; its folders aren't checked for orphans");
-                return Ok(());
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::MANIFEST_NEEDS_REPAIR,
+                    read_manifest,
+                    &format!("A manifest can't be read, so its asset's folders aren't checked for orphans: {e}"),
+                    json!({"manifest": manifest_rel.as_str()}),
+                );
+                return Ok(false);
             }
         };
         let io = |e: io::Error| StoreError::io(&manifest_rel, &e);
@@ -612,7 +712,7 @@ impl Store {
                 found.insert(WsPath::from_disk(format!("{asset_rel}/{}", folder.name)));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A new run id for the asset folder `asset_dir` at `now_utc` (Unix seconds):

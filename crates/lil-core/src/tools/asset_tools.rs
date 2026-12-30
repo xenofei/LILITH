@@ -120,7 +120,11 @@
 //!   carries `{code: "restored", ref: "<asset_id>@<version>"}`, the trust records go on to the
 //!   new version's paths as every sign-off carries them, and once the Record stage has recorded
 //!   the sign-off (`RecordSlot::after`; never when it fails)
-//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. Unlike a plain
+//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. A restore
+//!   that fails once its asset is found, in the tool or in its Record stage
+//!   (`RecordSlot::on_failed`), publishes `{kind: "restore_failed", version, error: {code}}`
+//!   there instead (`version`: the version asked for; the code only, no paths or names), so an
+//!   app that lost the call's answer learns it. Unlike a plain
 //!   sign-off, a restore leaves the asset's other open runs exactly as they are, neither
 //!   rejected nor pinned (`OtherRuns::Leave`, in the dry run and the sign-off alike); a run
 //!   left open signs off later by the usual rule. An unknown version is `asset.unknown`. A
@@ -716,16 +720,22 @@ fn traced(ctx: &CallCtx, mut e: ErrorBody) -> ErrorBody {
     e
 }
 
+/// An error's `data` that names the asset ([`ErrorBody::about`]).
+fn named(project: &str, asset_id: &str) -> Value {
+    json!({ "project": project, "asset_id": asset_id })
+}
+
+const NOT_A_SLUG: &str = "That is not a project slug";
+const NOT_AN_ASSET_ID: &str = "That is not an asset id: a lowercase letter, then lowercase \
+                               letters, digits and '_', at most 63 characters";
+
 pub(crate) fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
     ErrorBody::new(
         &ASSET_UNKNOWN,
-        format!(
-            "There is no asset `{}` in the project `{}`; assets.query lists the assets there \
-             are.",
-            a.asset_id, a.project
-        ),
+        "There is no such asset in this project; assets.query lists the assets there are.",
         ctx.trace_id.clone(),
     )
+    .about(named(&a.project, &a.asset_id))
 }
 
 /// The call's asset: names checked, the project must exist, and no folder on the way to the
@@ -733,16 +743,10 @@ pub(crate) fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
 /// `params.invalid` unless `project` is a project slug and `asset_id` an asset id.
 pub(crate) fn validate_ids(ctx: &CallCtx, project: &str, asset_id: &str) -> Result<(), ErrorBody> {
     if !is_slug(project) {
-        return Err(invalid(ctx, format!("{project:?} is not a project slug")));
+        return Err(invalid(ctx, NOT_A_SLUG.to_string()).about(json!({ "project": project })));
     }
     if !is_asset_id(asset_id) {
-        return Err(invalid(
-            ctx,
-            format!(
-                "{asset_id:?} is not an asset id: a lowercase letter, then lowercase letters, \
-                 digits and '_', at most 63 characters"
-            ),
-        ));
+        return Err(invalid(ctx, NOT_AN_ASSET_ID.to_string()).about(named(project, asset_id)));
     }
     Ok(())
 }
@@ -1557,8 +1561,9 @@ async fn collect(
     if view.external.is_empty() {
         return Err(invalid(
             ctx,
-            format!("`{}` has no link-external files to collect", a.asset_id),
-        ));
+            "This asset has no link-external files to collect".to_string(),
+        )
+        .about(named(&a.project, &a.asset_id)));
     }
     let paths: Vec<String> = view.external.iter().map(|e| e.path.clone()).collect();
     let files = sources(ctx, services, &a, &paths)?;
@@ -1627,13 +1632,11 @@ async fn collect(
 fn link_external_refusal(ctx: &CallCtx, a: &Asset) -> ErrorBody {
     let mut e = ErrorBody::new(
         &ASSET_LINK_EXTERNAL,
-        format!(
-            "`{}` links files outside the workspace; collect them into the workspace before \
-             signing it off.",
-            a.asset_id
-        ),
+        "This asset links files outside the workspace; collect them into the workspace before \
+         signing it off.",
         ctx.trace_id.clone(),
-    );
+    )
+    .about(named(&a.project, &a.asset_id));
     e.fix = Some(Fix {
         ui_action: UiAction {
             id: "asset.collect".to_string(),
@@ -1811,13 +1814,14 @@ async fn refuse_unrecorded_seal(
         &VERSION_EXISTS,
         format!(
             "The run `{}` can't be signed off as {version}: a sign-off that was never recorded \
-             sealed its files into `{}/`, so they are no longer in the run folder. That folder \
-             is no version of `{}`; to bring an older version back, restore it with \
-             asset.restore_version.",
-            run.run_id, sealed.dir, a.asset_id
+             sealed its files into a version's folder, so they are no longer in the run folder. \
+             That folder is no version of the asset; to bring an older version back, restore it with \
+             asset.restore_version. The folder: `{}/`",
+            run.run_id, sealed.dir
         ),
         ctx.trace_id.clone(),
-    ))
+    )
+    .about(named(&a.project, &a.asset_id)))
 }
 
 /// `asset.signoff` from the version lock on (module docs), `guard` holding it: the Record
@@ -1908,11 +1912,12 @@ async fn signoff_locked(
             return Err(invalid(
                 ctx,
                 format!(
-                    "`{name}` is not a file at the top of the run `{}`'s folder: only files at \
-                     the top of the run folder can be signed off.",
+                    "Only files at the top of the run folder can be signed off, and this file of \
+                     the run `{}` is not one.",
                     run.run_id
                 ),
-            ));
+            )
+            .about(json!({ "file": name })));
         };
         let Some(hex) = file.sha256.clone() else {
             continue;
@@ -2036,7 +2041,7 @@ async fn signoff_locked(
                 .iter()
                 .any(|(path, hex)| *path == key && recorded == Some(hex.as_str()));
             if !agrees {
-                tracing::warn!(path = %rel, file = %key, "a chosen file's hash differs from the sealed file");
+                tracing::warn!(answered = true, path = %rel, file = %key, "a chosen file's hash differs from the sealed file");
                 return Err(conflict(&rel));
             }
         }
@@ -2050,7 +2055,7 @@ async fn signoff_locked(
             .collect();
         let expected: BTreeSet<&str> = sealed_files.iter().map(|(p, _)| p.as_str()).collect();
         if recorded != expected {
-            tracing::warn!(path = %rel, "the sealed version's keys in `hashes` aren't exactly its files");
+            tracing::warn!(answered = true, path = %rel, "the sealed version's keys in `hashes` aren't exactly its files");
             return Err(conflict(&rel));
         }
         out.set("hashes", Value::Object(hashes));
@@ -2215,8 +2220,8 @@ async fn restore_files(
         ErrorBody::new(
             &STORE_HASH_CONFLICT,
             format!(
-                "`{shown}` {why}: the sealed version {} was changed outside LILITH, so it can't \
-                 be restored as it was.",
+                "The sealed version {} was changed outside LILITH, so it can't be restored as \
+                 it was; a file {why}: `{shown}`",
                 old.version
             ),
             ctx.trace_id.clone(),
@@ -2366,6 +2371,16 @@ fn restored(
     )
 }
 
+/// `{kind: "restore_failed", version, error: {code}}` on the asset's topic:
+/// a restore of `version` (the version asked for) that started on a known asset and failed,
+/// whether in the tool or in its Record stage. No paths and no names: the code only.
+fn restore_failed(events: &crate::events::EventBus, topic: &str, version: &str, code: &str) {
+    events.publish(
+        topic,
+        json!({"kind": "restore_failed", "version": version, "error": {"code": code}}),
+    );
+}
+
 async fn restore_version(
     ctx: &CallCtx,
     services: &AssetServices,
@@ -2377,7 +2392,34 @@ async fn restore_version(
             "version names a sealed version, as major.minor.patch".to_string(),
         ));
     };
-    let a = asset_of(ctx, args.project, &args.asset_id).await?;
+    let a = asset_of(ctx, args.project.clone(), &args.asset_id).await?;
+    // From here every failure is told on the asset's topic, the Record stage's too: an app
+    // that lost the call's answer reads it there.
+    let topic = a.topic();
+    let asked = args.version.clone();
+    match restore_asset(ctx, services, a, from, args).await {
+        Ok(done) => {
+            let (events, topic) = (ctx.events.clone(), topic);
+            ctx.record.on_failed(Box::new(move |code: &str| {
+                restore_failed(&events, &topic, &asked, code);
+            }));
+            Ok(done)
+        }
+        Err(e) => {
+            restore_failed(&ctx.events, &topic, &asked, &e.code);
+            Err(e)
+        }
+    }
+}
+
+/// `asset.restore_version` on the asset `a`, its version `from` parsed (CORE-177).
+async fn restore_asset(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    a: Asset,
+    from: Version,
+    args: RestoreArgs,
+) -> Result<(RestoreResult, String), ErrorBody> {
     let store = a.store().clone();
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
     let Some(m) = read_manifest(&store, &a.manifest).await.map_err(error)? else {
@@ -2409,12 +2451,10 @@ async fn restore_version(
     let Some(old) = versions.iter().find(|v| v.version == from && !v.unrecorded) else {
         return Err(ErrorBody::new(
             &ASSET_UNKNOWN,
-            format!(
-                "`{}` has no version {from}; asset.get lists its versions.",
-                a.asset_id
-            ),
+            format!("The asset has no version {from}; asset.get lists its versions."),
             ctx.trace_id.clone(),
-        ));
+        )
+        .about(named(&a.project, &a.asset_id)));
     };
     // The old sign-off, from the version's snapshot: none for a legacy version, and one that
     // doesn't parse is `manifest.needs_repair`.
@@ -2477,12 +2517,12 @@ async fn restore_version(
         return Err(ErrorBody::new(
             &VERSION_EXISTS,
             format!(
-                "Version {version} of `{}` has a folder already (`v{version}/`); confirm another \
-                 bump.",
-                a.asset_id
+                "Version {version} of the asset has a folder already; confirm another bump. \
+                 The folder: `v{version}/`"
             ),
             ctx.trace_id.clone(),
-        ));
+        )
+        .about(named(&a.project, &a.asset_id)));
     }
     let run_id = store
         .next_run_id(&a.dir, Some(&m), now)
@@ -2842,7 +2882,15 @@ pub(crate) fn resolve_take(
             }
             let mut found = found.into_iter();
             match (found.next(), found.next()) {
-                (None, _) => Err(unknown(format!("file `{file}` in a take"))),
+                (None, _) => Err(ErrorBody::new(
+                    &ASSET_UNKNOWN,
+                    format!(
+                        "The run `{}` has no file of this name in a take.",
+                        run.run_id
+                    ),
+                    "",
+                )
+                .about(json!({ "file": file }))),
                 (Some(n), None) => takes
                     .into_iter()
                     .find(|t| t.n == n)
@@ -2850,12 +2898,13 @@ pub(crate) fn resolve_take(
                 (Some(_), Some(_)) => Err(ErrorBody::new(
                     &PARAMS_INVALID,
                     format!(
-                        "`{file}` names files in more than one take of the run `{}`: name the \
+                        "This name matches files in more than one take of the run `{}`; name the \
                          take, or the file's path in the run folder.",
                         run.run_id
                     ),
                     "",
-                )),
+                )
+                .about(json!({ "file": file }))),
             }
         }
         _ => Err(ErrorBody::new(
@@ -2941,11 +2990,12 @@ fn apply_mark(m: &mut Manifest, req: &MarkRequest) -> Result<Applied, ErrorBody>
                 return Err(ErrorBody::new(
                     &ASSET_UNKNOWN,
                     format!(
-                        "The asset `{}` has no candidate run `{}`; asset.get lists its runs.",
-                        view.asset_id, addr.run_id
+                        "The asset has no candidate run `{}`; asset.get lists its runs.",
+                        addr.run_id
                     ),
                     "",
-                ));
+                )
+                .about(json!({ "asset_id": view.asset_id })));
             };
             if !run.is_open() {
                 return Err(ErrorBody::new(
@@ -3275,7 +3325,7 @@ async fn pin_input(ctx: &CallCtx, args: PinArgs) -> Result<(PinResult, String), 
             ProjectFile::Missing => return Err(traced(ctx, unknown_project(&a.project))),
             ProjectFile::Unreadable(why) => {
                 return Err(error(StoreError::YamlUnsupported(format!(
-                    "{yaml} doesn't parse ({why}); fix it first"
+                    "The project file doesn't parse; fix it first: {yaml}\n{why}"
                 ))));
             }
             ProjectFile::Parsed(p) if p.links.contains(&source) => {}
@@ -3341,7 +3391,7 @@ struct TrashResult {
 /// The project and asset id an `asset.trash` call names: `project`, else the call's project
 /// (as the confirmation's touch fills `{project}`), both checked as names.
 fn trash_names(args: &Value, call_project: Option<&str>) -> Result<(String, String), ErrorBody> {
-    let invalid = |why: String| ErrorBody::new(&PARAMS_INVALID, why, "");
+    let invalid = |why: &str| ErrorBody::new(&PARAMS_INVALID, why, "");
     let project = args
         .get("project")
         .and_then(Value::as_str)
@@ -3354,10 +3404,10 @@ fn trash_names(args: &Value, call_project: Option<&str>) -> Result<(String, Stri
         .unwrap_or_default()
         .to_string();
     if !is_slug(&project) {
-        return Err(invalid(format!("{project:?} is not a project slug")));
+        return Err(invalid(NOT_A_SLUG).about(json!({ "project": project })));
     }
     if !is_asset_id(&asset_id) {
-        return Err(invalid(format!("{asset_id:?} is not an asset id")));
+        return Err(invalid(NOT_AN_ASSET_ID).about(named(&project, &asset_id)));
     }
     Ok((project, asset_id))
 }
@@ -3375,9 +3425,9 @@ async fn live_folder(open: &OpenWorkspace, project: &str, asset_id: &str) -> Res
     let mut e = ErrorBody::new(
         &ASSET_UNKNOWN,
         format!(
-            "There is no asset folder `{asset_id}` in the project `{project}`: that name only \
-             redirects to {}/{}. asset.trash moves an asset's own folder and never follows a \
-             redirect; name that asset to trash it.",
+            "There is no such asset folder in this project; the name only \
+             redirects to another asset. asset.trash moves an asset's own folder and never \
+             follows a redirect; name that asset to trash it. The asset it redirects to: {}/{}",
             resolution.project, resolution.asset_id
         ),
         "",
@@ -3615,11 +3665,14 @@ pub(crate) async fn ai_edit(
 ) -> Result<lil_protocol::app::AiEditResult, ErrorBody> {
     let manifest = app_manifest_path(open, project, &p.asset_id, trace_id).await?;
     let error = |e: StoreError| e.to_error(trace_id);
-    let unknown = |what: &str| {
+    // What is missing first, then the file it names and the asset, each last on its line.
+    let unknown = |what: &str, file: Option<&str>| {
+        let file = file.map_or(" ".to_string(), |f| format!(" The file: {f}\n"));
         ErrorBody::new(
             &ASSET_UNKNOWN,
             format!(
-                "{project}/{} has {what}; asset.get lists its human_edits.",
+                "The asset has {what}; asset.get lists its human_edits.{file}The asset: \
+                 {project}/{}",
                 p.asset_id
             ),
             trace_id,
@@ -3630,7 +3683,7 @@ pub(crate) async fn ai_edit(
         .map_err(error)?
         .is_none()
     {
-        return Err(unknown("no manifest"));
+        return Err(unknown("no manifest", None));
     }
     let agent = lil_schema::Actor {
         kind: lil_schema::ActorKind::ClaudeCode,
@@ -3666,10 +3719,10 @@ pub(crate) async fn ai_edit(
         })
         .flatten();
     let Some(entry) = entry else {
-        return Err(unknown(&format!(
-            "no human edit of {} with that SHA-256",
-            p.path
-        )));
+        return Err(unknown(
+            "no human edit of this file with that SHA-256",
+            Some(&p.path),
+        ));
     };
     Ok(lil_protocol::app::AiEditResult {
         human_edit: entry.clone(),
@@ -3688,12 +3741,12 @@ async fn app_manifest_path(
     asset_id: &str,
     trace_id: &str,
 ) -> Result<WsPath, ErrorBody> {
-    let invalid = |why: String| ErrorBody::new(&PARAMS_INVALID, why, trace_id);
+    let invalid = |why: &str| ErrorBody::new(&PARAMS_INVALID, why, trace_id);
     if !is_slug(project) {
-        return Err(invalid(format!("{project:?} is not a project slug")));
+        return Err(invalid(NOT_A_SLUG).about(json!({ "project": project })));
     }
     if !is_asset_id(asset_id) {
-        return Err(invalid(format!("{asset_id:?} is not an asset id")));
+        return Err(invalid(NOT_AN_ASSET_ID).about(named(project, asset_id)));
     }
     let error = |e: StoreError| e.to_error(trace_id);
     if read_project(&open.store, project).await.map_err(error)? == ProjectFile::Missing {
@@ -3729,26 +3782,29 @@ pub(crate) async fn trust(
 ) -> Result<lil_protocol::app::AssetTrustResult, ErrorBody> {
     let manifest = app_manifest_path(open, project, &p.asset_id, trace_id).await?;
     let error = |e: StoreError| e.to_error(trace_id);
-    let unknown = |what: &str| {
+    // What is missing first, then the file it names and the asset, each last on its line.
+    let unknown = |what: &str, file: Option<&str>| {
+        let file = file.map_or(" ".to_string(), |f| format!(" The file: {f}\n"));
         ErrorBody::new(
             &ASSET_UNKNOWN,
             format!(
-                "{project}/{} has {what}; asset.get lists its trust records.",
+                "The asset has {what}; asset.get lists its trust records.{file}The asset: \
+                 {project}/{}",
                 p.asset_id
             ),
             trace_id,
         )
     };
     let utc = lil_schema::time::rfc3339(open.store.now_utc());
-    // What the edit found: the paths it marked, or the reason it wrote nothing.
-    let found: std::sync::Mutex<Result<Vec<String>, String>> =
+    // What the edit found: the paths it marked, or the file it doesn't have (`None`: no
+    // manifest), so it wrote nothing.
+    let found: std::sync::Mutex<Result<Vec<String>, Option<String>>> =
         std::sync::Mutex::new(Ok(Vec::new()));
     let edit = |m: &mut Manifest| -> Result<(), StoreError> {
         let marked = if m.get("asset_id").is_none() {
-            Err("no manifest".to_string())
+            Err(None)
         } else {
-            mark_trusted(m, p.paths.as_deref(), &utc)
-                .map_err(|path| format!("no file {path} in its manifest"))
+            mark_trusted(m, p.paths.as_deref(), &utc).map_err(Some)
         };
         let refused = marked.is_err();
         *found
@@ -3765,14 +3821,15 @@ pub(crate) async fn trust(
         .map_err(error)?
         .is_none()
     {
-        return Err(unknown("no manifest"));
+        return Err(unknown("no manifest", None));
     }
     let edited = open.store.edit_manifest(&manifest, &edit, who).await;
     let found = found
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match (edited, found) {
-        (_, Err(what)) => Err(unknown(&what)),
+        (_, Err(None)) => Err(unknown("no manifest", None)),
+        (_, Err(Some(path))) => Err(unknown("no such file in its manifest", Some(&path))),
         (Err(e), Ok(_)) => Err(error(e)),
         (Ok(_), Ok(trusted)) => Ok(lil_protocol::app::AssetTrustResult { trusted }),
     }

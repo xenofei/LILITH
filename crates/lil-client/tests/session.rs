@@ -867,3 +867,32 @@ fn blocking_calls_on_the_gui_thread_panic_in_debug() {
     .expect("another thread panicked");
     assert!(elsewhere, "a thread that is not the GUI thread was refused");
 }
+
+/// `*` (since `ALL_TOPICS_SINCE`): the session takes the events of topics it doesn't name, each on
+/// its own topic, and keeps no seq of them.
+#[test] // spec: APP-134, QA-106, ARCH-032
+fn every_topic_brings_the_events_of_topics_the_session_doesnt_name() {
+    let env = TestEnv::new();
+    let cfg = config(&env);
+    let rt = runtime();
+    rt.block_on(async {
+        let session = Session::start(cfg.clone(), vec!["*".to_string()]);
+        let (mut state, mut events) = (session.state(), session.events());
+        wait_ready(&mut state, None).await;
+        for (topic, n) in [("a", 1), ("b", 2), ("a", 3)] {
+            let emit = json!({"topic": topic, "data": {"n": n}});
+            ok(session
+                .call_tool("test.emit", args(emit), None, None)
+                .await
+                .expect("test.emit"));
+        }
+        for (topic, seq, n) in [("test:a", 1, 1), ("test:b", 1, 2), ("test:a", 2, 3)] {
+            let event = next_event(&mut events).await;
+            assert_eq!((event.topic.as_str(), event.seq), (topic, seq), "{event:?}");
+            assert_eq!(event.data, json!({"n": n}));
+        }
+        assert_eq!(session.last_seq("test:a"), None, "no seq is kept for it");
+        session.close().await;
+    });
+    stop(&cfg);
+}

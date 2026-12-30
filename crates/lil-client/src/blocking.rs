@@ -79,6 +79,18 @@ impl BlockingClient {
         self.rt.block_on(self.client.call_tool(name, args, key))
     }
 
+    /// [`Client::call_tool_while_answering`].
+    pub fn call_tool_while_answering(
+        &self,
+        name: &str,
+        args: serde_json::Map<String, serde_json::Value>,
+        still: &mut dyn FnMut(),
+    ) -> Result<Outcome<ToolOutput>, ClientError> {
+        not_on_gui_thread("blocking::BlockingClient::call_tool_while_answering");
+        self.rt
+            .block_on(self.client.call_tool_while_answering(name, args, still))
+    }
+
     /// [`Client::confirmations`].
     pub fn confirmations(
         &self,

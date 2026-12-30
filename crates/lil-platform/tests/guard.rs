@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use lil_platform::names::{LEGACY_APP_NAME, LEGACY_LOCAL_DIR};
-use lil_platform::{Channel, Env, RealLocations, Roots, arm_test_guard};
+use lil_platform::{Channel, Env, RealLocations, Roots, TEST_MACHINE_ID, arm_test_guard};
 
 /// The fake real Start-menu Programs folder (`FOLDERID_Programs`).
 const REAL_PROGRAMS: &str = r"C:\Users\Fake\AppData\Roaming\Microsoft\Windows\Start Menu\Programs";
@@ -165,21 +165,108 @@ impl lil_platform::VolumeResolver for OtherVolume {
     }
 }
 
+/// A stable or dev `Env` built from explicit roots that are not the real ones builds under the
+/// armed guard, and its paths are usable; its channel-only names still trip, and only the scheme
+/// to parse a received link with is given unchecked (QA-040).
 #[test] // spec: QA-040
-fn constructing_stable_or_dev_after_arming_panics() {
+fn an_env_with_explicit_roots_builds_while_the_guard_is_armed() {
+    arm();
+    let tmp = tempfile::tempdir().unwrap();
+    for (ch, folder, scheme) in [
+        (Channel::Dev, "LILITH-dev", "lil-dev"),
+        (Channel::Stable, "LILITH", "lil"),
+    ] {
+        let base = tmp.path().join(folder);
+        let env = Env::with_roots(
+            ch.clone(),
+            Roots {
+                roaming: base.join("roaming"),
+                local: base.join("local"),
+                user_profile: base.join("profile"),
+            },
+            "S-1".into(),
+        );
+        assert_eq!(env.data_dir(), base.join("roaming").join(folder));
+        assert_eq!(env.logs_dir(), base.join("local").join(folder).join("logs"));
+        std::fs::create_dir_all(env.data_dir()).unwrap();
+        std::fs::write(env.suite_toml(), "default_workspace = 'x'\n").unwrap();
+        assert_eq!(
+            env.read_suite_toml().unwrap(),
+            "default_workspace = 'x'\n",
+            "{ch}"
+        );
+        assert_eq!(env.channel().scheme_to_parse(), scheme);
+        assert_eq!(
+            env.machine_id(),
+            TEST_MACHINE_ID,
+            "{ch}: no real machine id"
+        );
+        for f in [
+            (|e: &Env| drop(e.activation_scheme())) as fn(&Env),
+            |e| drop(e.pipe_name()),
+            |e| drop(e.notification_aumid()),
+            |e| drop(e.registry_root()),
+            |e| drop(e.credential_prefix()),
+        ] {
+            let msg = panics(|| f(&env)).unwrap_or_else(|| panic!("{ch}: must panic"));
+            assert!(msg.contains("real LILITH location"), "{ch}: {msg}");
+        }
+    }
+}
+
+/// A stable or dev `Env` built from explicit roots that are the real ones builds, and trips at
+/// its first path read (QA-040).
+#[test] // spec: QA-040
+fn an_env_with_explicit_real_roots_trips_when_a_path_is_read() {
+    arm();
+    let real = fake_real();
+    for ch in [Channel::Dev, Channel::Stable] {
+        let env = Env::with_roots(
+            ch.clone(),
+            Roots {
+                roaming: real.roaming.clone(),
+                local: real.local.clone(),
+                user_profile: real.user_profile.clone(),
+            },
+            "S-1".into(),
+        );
+        for f in [
+            (|e: &Env| drop(e.data_dir())) as fn(&Env),
+            |e| drop(e.local_dir()),
+            |e| drop(e.logs_dir()),
+            |e| drop(e.suite_toml()),
+            |e| drop(e.legacy_data_dir()),
+            |e| drop(e.claude_default_profile_dir()),
+        ] {
+            let msg = panics(|| f(&env)).unwrap_or_else(|| panic!("{ch}: must panic"));
+            assert!(
+                msg.contains("test resolved a real LILITH location"),
+                "{ch}: {msg}"
+            );
+        }
+    }
+}
+
+/// Resolving a stable or dev `Env` from the real system trips before it reads the real roots:
+/// `from_system`, and `from_vars` (what `from_process` calls) on a stable or a dev build
+/// (QA-040).
+#[test] // spec: QA-040
+fn resolving_stable_or_dev_from_the_real_system_trips() {
     arm();
     for ch in [Channel::Stable, Channel::Dev] {
         let msg = panics(|| {
-            let _ = Env::with_roots(ch.clone(), roots(r"D:\Scratch"), "S-1".into());
+            let _ = Env::from_system(ch.clone());
         })
-        .unwrap_or_else(|| panic!("{ch} must panic"));
+        .unwrap_or_else(|| panic!("from_system({ch}) must panic"));
         assert!(msg.contains("real LILITH location"), "{msg}");
     }
-    let msg = panics(|| {
-        let _ = Env::from_system(Channel::Stable);
-    })
-    .expect("from_system(Stable) must panic");
-    assert!(msg.contains("real LILITH location"), "{msg}");
+    for build in ["stable", "dev"] {
+        let msg = panics(|| {
+            let _ = Env::from_vars(build, &|_| None);
+        })
+        .unwrap_or_else(|| panic!("from_vars({build}) must panic"));
+        assert!(msg.contains("real LILITH location"), "{msg}");
+    }
 }
 
 #[test] // spec: QA-040

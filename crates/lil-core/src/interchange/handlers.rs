@@ -21,10 +21,13 @@
 
 use std::path::{Path, PathBuf};
 
-use lil_protocol::CallerKind;
+use lil_protocol::{CallerKind, codes};
 use lil_schema::refs::AssetRef;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::events::{Op, PlacedSink};
 
 /// What the requester wants done (APP-066). The set is closed.
 #[derive(
@@ -86,26 +89,48 @@ struct RawRegistration {
 
 /// Loads the registrations in `<core_dir>\apps` (installed apps) and `<data_dir>\apps`
 /// (external programs), by file name. A missing folder has none. `test_app`: the test app may
-/// be registered from outside although it is in the core's folder (module docs).
+/// be registered from outside although it is in the core's folder (module docs). A registration
+/// skipped is reported at `diagnostics` (`store.file_unusable`).
 pub fn load_registrations(
     core_dir: &Path,
     data_dir: &Path,
     test_app: bool,
+    diagnostics: &PlacedSink,
 ) -> Vec<AppRegistration> {
     let mut found: Vec<AppRegistration> = Vec::new();
     let mut suite: Option<Vec<FileKey>> = None;
     for (dir, external) in [(core_dir, false), (data_dir, true)] {
-        for reg in load_folder(&dir.join("apps"), core_dir, external, test_app) {
+        let folder = &dir.join("apps");
+        for (file, reg) in load_folder(folder, core_dir, external, test_app, diagnostics) {
+            // Each registration file is its own place's subject (`file:<name>`), so a taken
+            // one is a good run of taking that file only (QA-114).
+            let diagnostics = diagnostics.file(&file.to_string_lossy());
             if external && !is_test_app(&reg.exe, test_app) {
                 let suite = suite.get_or_insert_with(|| suite_exes(core_dir, &found));
                 if file_key(&reg.exe).is_some_and(|key| suite.contains(&key)) {
                     tracing::warn!(app = %reg.app, exe = %reg.exe.display(), "an external registration names a suite program (the same file by another path); it is skipped");
+                    diagnostics.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        Op::of("interchange.take_registration"),
+                        &format!("The app registration {}.toml names one of the suite's own programs, so it is skipped.", reg.app),
+                        json!({"app": reg.app}),
+                    );
                     continue;
                 }
             }
             if found.iter().any(|f| f.app == reg.app) {
                 tracing::warn!(app = %reg.app, external, "an app of this name is registered already; this registration is skipped");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("interchange.take_registration"),
+                    &format!("An app named {} is registered already, so a second registration of that name is skipped.", reg.app),
+                    json!({"app": reg.app}),
+                );
             } else {
+                diagnostics.passed(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("interchange.take_registration"),
+                );
                 found.push(reg);
             }
         }
@@ -151,7 +176,8 @@ fn load_folder(
     core_dir: &Path,
     external: bool,
     test_app: bool,
-) -> Vec<AppRegistration> {
+    diagnostics: &PlacedSink,
+) -> Vec<(PathBuf, AppRegistration)> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -169,9 +195,25 @@ fn load_folder(
         .into_iter()
         .filter_map(
             |file| match read_registration(&file, core_dir, external, test_app) {
-                Ok(reg) => Some(reg),
+                Ok(reg) => {
+                    diagnostics.file(&file.to_string_lossy()).passed(
+                        &codes::STORE_FILE_UNUSABLE,
+                        Op::of("interchange.read_registration"),
+                    );
+                    Some((file, reg))
+                }
                 Err(why) => {
                     tracing::warn!(file = %file.display(), %why, "an app registration is skipped");
+                    let name = file
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let diagnostics = diagnostics.file(&file.to_string_lossy());
+                    diagnostics.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        Op::of("interchange.read_registration"),
+                        &format!("The app registration {name} is skipped: {why}"),
+                        json!({"file": name}),
+                    );
                     None
                 }
             },

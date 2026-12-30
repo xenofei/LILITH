@@ -21,6 +21,7 @@ use lil_core::backup::records::{self, Learned, Record, RunOutcome, Step};
 use lil_core::backup::run::{self, Cancelled, Facts, Phase, RunCtx, RunResult};
 use lil_core::backup::secret::{Secret, SecretEnv, entry};
 use lil_core::backup::stage;
+use lil_core::events::PlacedSink;
 use lil_core::state::{StateRegistry, WorkspaceRef};
 use lil_core::store::{Access, FailPoints};
 use lil_core::write_gate::DRAIN_WITHIN;
@@ -252,6 +253,7 @@ impl Fixture {
             cancel: CancellationToken::new(),
             drain_within: DRAIN_WITHIN,
             restic_within: DEADLINE,
+            diagnostics: PlacedSink::default(),
             while_paused: None,
         }
     }

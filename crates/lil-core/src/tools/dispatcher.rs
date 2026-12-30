@@ -87,7 +87,9 @@
 //!
 //! **Tracing.** The pipeline and the tool's own task run in a `tool_call` span with `tool` and
 //! `trace_id`, so every line they log, the panic hook's among them (ARCH-119), carries the
-//! call's trace id.
+//! call's trace id. They also run in the call's event span (`server`, QA-107, PDF-R5;
+//! [`crate::events::span`]), so every event they publish carries it; it ends with the call,
+//! `error` for an error outcome and `ok` for any other.
 //!
 //! **Cancellation.** [`Dispatcher::call`] runs the pipeline in a task of its own, so a caller
 //! that goes away (a client killed mid-call) cannot stop it between `idem_begin` and
@@ -101,9 +103,9 @@ use std::time::UNIX_EPOCH;
 use lil_platform::{Clock, IdSource};
 use lil_protocol::app::SetContextResult;
 use lil_protocol::{
-    CallerKind, CodeSpec, Detail, EffectClass, ErrorBody, Outcome, PendingConfirmation,
-    ToolCallParams, ToolDescriptor, ToolOutput, WorkspaceInfo, args_hash, codes,
-    fits_response_result,
+    CallerKind, CodeSpec, Detail, EffectClass, ErrorBody, Outcome, PROBE_TOOL, PendingConfirmation,
+    SpanKind, SpanStatus, ToolCallParams, ToolDescriptor, ToolOutput, WorkspaceInfo, args_hash,
+    codes, fits_response_result,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinError;
@@ -114,7 +116,9 @@ use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
 };
-use crate::events::EventBus;
+use crate::events::{
+    CORE_PROCESS, DiagnosticsSink, EventBus, Op, span as event_span, spawn_watched,
+};
 use crate::jobs::{JobId, JobSummary, Jobs, RetryPlan, SubmittedSlot};
 use crate::lifecycle::{CallGuard, FollowUp, Lifecycle};
 use crate::pipeline::RecordSlot;
@@ -125,11 +129,16 @@ use crate::store::StoreError;
 use crate::workspace::{Access, OpenWorkspace, WorkspaceHub};
 
 /// Hears of every error outcome of a `tools/call`: the diagnostics' recent errors (ARCH-121;
-/// Appendix G "Diagnostics"). `tools` defines it so that it names no `diagnostics` type.
+/// Appendix G "Diagnostics"). `tools` defines it so that it names no `diagnostics` type. A
+/// background failure a tool meets is reported through the bus's reporting route
+/// ([`crate::events::DiagnosticsSink`]), not here.
 pub trait ErrorSink: Send + Sync + 'static {
     /// The call of `tool` ended with error `code` and `message` at `at_ms` (Unix ms).
     fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64);
 }
+
+/// A finding's place's component, defined with the reporting route in `events`.
+pub use crate::events::PlaceComponent;
 
 /// Hears of every `tools/call` as it starts and ends, with its caller and its tool's effect
 /// (`None` for a tool this core doesn't have): the integrity pass's idle time (OPS-109), which
@@ -337,8 +346,21 @@ impl Dispatcher {
         if file == ProjectFile::Missing {
             return Err(traced(unknown_project(slug)));
         }
-        if let Err(e) = remember_project(&self.inner.active, &session.id, &open, slug).await {
+        let remembered = remember_project(&self.inner.active, &session.id, &open, slug).await;
+        if remembered.is_ok() {
+            open.store.diagnostics().passed(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                Op::of("tools.remember_project"),
+            );
+        }
+        if let Err(e) = remembered {
             tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
+            let diagnostics = open.store.diagnostics();
+            diagnostics.report(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED, Op::of("tools.remember_project"),
+                &format!("The workspace's note of its active project could not be written, so a new session starts without it: {e}"),
+                serde_json::json!({"project": slug}),
+            );
         }
         Ok(SetContextResult {
             workspace,
@@ -539,26 +561,46 @@ impl Dispatcher {
         // ERROR level, so the span and its `trace_id` stay on every line even under a raised
         // level filter.
         let span = tracing::error_span!("tool_call", tool = %name, trace_id = %trace_id);
+        // A tool that waits by design gets a span with no slow-operation budget.
+        let call = if self
+            .inner
+            .reg
+            .get(&name)
+            .is_some_and(|t| t.waits_by_design())
+        {
+            self.inner
+                .events
+                .open_unbudgeted_span(SpanKind::Server, Vec::new())
+        } else {
+            self.inner.events.open_span(SpanKind::Server, Vec::new())
+        };
+        let ended = call.clone();
         // Its own task: a caller that goes away cannot cut the pipeline short. The call stays
         // in flight until the pipeline ends.
         let pipeline = tokio::spawn(
-            async move {
-                let _observed = observed;
-                inner
-                    .pipeline(&in_flight, session, p, trace, delivery)
-                    .await
-            }
-            .instrument(span),
+            call.clone()
+                .scope(async move {
+                    let _observed = observed;
+                    let outcome = inner
+                        .pipeline(&in_flight, &call, session, p, trace, delivery)
+                        .await;
+                    inner.events.end_span(&call);
+                    outcome
+                })
+                .instrument(span),
         );
         match pipeline.await {
             Ok(outcome) => outcome,
             Err(e) => {
                 let text = join_error_text(e);
-                tracing::error!(tool = %name, trace_id, panic = %text, "the dispatcher pipeline panicked");
+                tracing::error!(answered = true, tool = %name, trace_id, panic = %text, "the dispatcher pipeline panicked");
                 let panicked = Outcome::Error {
                     error: core_bug(&name, text, &trace_id),
                 };
-                self.inner.record_error(&name, &panicked);
+                // In the call's span, ended with `error`, so the `core.bug` event carries it.
+                ended.set_status(SpanStatus::Error);
+                ended.enter(|| self.inner.record_error(&name, &panicked));
+                self.inner.events.end_span(&ended);
                 panicked
             }
         }
@@ -578,7 +620,9 @@ impl Inner {
     /// Diagnostics panel reads again on each `diagnostics` event, so recording its own refusal
     /// (`workspace.unsupported` for a session whose workspace is no longer the default) would feed
     /// itself and push every real error out of the ring. Any other outcome of it is recorded: a
-    /// failure of the handler or an arguments error is evidence like any tool's.
+    /// failure of the handler or an arguments error is evidence like any tool's. The same goes for
+    /// `caps.get` ([`PROBE_TOOL`]): the app sends it every 15 s while only long calls wait (plan
+    /// DF, PDF-R22), so its refusals would push real errors out the same way.
     fn record(&self, tool: &str, error: &ErrorBody) {
         let is_read = || {
             self.reg
@@ -587,7 +631,10 @@ impl Inner {
         };
         let refused_before_running =
             error.code.starts_with("workspace.") || error.code == codes::CORE_DRAINING.code;
-        if refused_before_running && tool.starts_with("diagnostics.") && is_read() {
+        if refused_before_running
+            && (tool.starts_with("diagnostics.") || tool == PROBE_TOOL)
+            && is_read()
+        {
             return;
         }
         self.sink_error(&error.code, tool, &error.message);
@@ -616,6 +663,7 @@ impl Inner {
     async fn pipeline(
         &self,
         in_flight: &CallGuard,
+        call: &event_span::Span,
         session: Arc<Session>,
         p: ToolCallParams,
         trace_id: String,
@@ -636,6 +684,8 @@ impl Inner {
                 tool = %name, caller = %session.caller, trace_id, code = %error.code, "tool call failed"
             ),
         }
+        // The status first, so the error event carries the call's final one.
+        call.set_status(status_of(&outcome));
         self.record_error(&name, &outcome);
         outcome
     }
@@ -846,6 +896,7 @@ impl Inner {
         // tool's work ([`CallHold`]).
         let unsettled = Unsettled {
             hold: hold.clone(),
+            sink: self.events.diagnostics_sink(),
             fp: self.hub.failpoints().clone(),
             row: db
                 .clone()
@@ -890,10 +941,23 @@ impl Inner {
         };
         // The tool undid what it did: its row goes, stored or left `running`, so no replay
         // answers with what was undone and a retry with the same key runs as a new call.
-        if let (Some(db), Some(key)) = (db, &key)
-            && let Err(e) = db.get().idem_forget(&scope, key).await
-        {
-            tracing::warn!(tool = %p.name, trace_id, kind = e.kind(), "an undone call's idempotency row couldn't be released; a retry with its key finds that row as it is (the tool's replay hook may refuse it)");
+        if let (Some(db), Some(key)) = (db, &key) {
+            let diagnostics = self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS);
+            let op = Op::new("tools.release_row", &p.name);
+            if let Err(e) = db.get().idem_forget(&scope, key).await {
+                tracing::warn!(tool = %p.name, trace_id, kind = e.kind(), "an undone call's idempotency row couldn't be released; a retry with its key finds that row as it is (the tool's replay hook may refuse it)");
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    op,
+                    "The record of a call that was undone couldn't be removed, so asking for the same thing again may be refused.",
+                    json!({"tool": p.name, "error": e.kind()}),
+                );
+            } else {
+                diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+            }
         }
         replaced
     }
@@ -1079,14 +1143,32 @@ impl Inner {
     /// Releases the key of a stored `pending_confirmation` whose confirmation was denied or
     /// expired: the row is taken back and deleted (a concurrent retry may have done it first).
     async fn release(&self, db: &DbHandle, idem: IdemRef<'_>) {
+        let diagnostics = match db {
+            DbHandle::Workspace(open) => open.store.diagnostics().clone(),
+            DbHandle::Suite(_) => self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        };
         let db = db.get();
         let released = match db.idem_reclaim(idem.scope, idem.key, idem.args_hash).await {
             Ok(true) => db.idem_finish(idem.scope, idem.key, None).await,
             Ok(false) => Ok(()),
             Err(e) => Err(e),
         };
+        if released.is_ok() {
+            diagnostics.passed(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                Op::of("tools.release_idem_key"),
+            );
+        }
         if let Err(e) = released {
             tracing::warn!(key = idem.key, error = %e, "the key of an ended confirmation could not be released");
+            diagnostics.report(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED, Op::of("tools.release_idem_key"),
+                &format!("The idempotency key of a call whose confirmation was denied or expired could not be released: {e}"),
+                Value::Null,
+            );
         }
     }
 
@@ -1262,9 +1344,12 @@ impl Inner {
         };
         let running = tool.clone();
         let run_ctx = ctx.clone();
-        // In the pipeline's span: a panic in the tool is logged with the call's trace id.
-        let joined =
-            tokio::spawn(async move { running.run(&run_ctx, args).await }.in_current_span()).await;
+        // In the pipeline's spans: a panic in the tool is logged with the call's trace id, and
+        // its events carry the call's span.
+        let joined = tokio::spawn(event_span::in_current(
+            async move { running.run(&run_ctx, args).await }.in_current_span(),
+        ))
+        .await;
         let mut outcome = match joined {
             Ok(Ok(output)) => Outcome::Ok(output),
             Ok(Err(mut error)) => {
@@ -1273,7 +1358,7 @@ impl Inner {
             }
             Err(e) => {
                 let text = join_error_text(e);
-                tracing::error!(tool = %d.name, trace_id, panic = %text, "a tool panicked");
+                tracing::error!(answered = true, tool = %d.name, trace_id, panic = %text, "a tool panicked");
                 Outcome::Error {
                     error: core_bug(&d.name, text, trace_id),
                 }
@@ -1287,14 +1372,42 @@ impl Inner {
         // and, on a read-write workspace, the workspace's hint (ARCH-088).
         if let (Outcome::Ok(_), Some(open), Some(slug)) = (&outcome, &open, &named)
             && lil_schema::is_slug(slug)
-            && let Err(e) = remember_project(&self.active, &session.id, open, slug).await
         {
-            tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
+            match remember_project(&self.active, &session.id, open, slug).await {
+                Ok(_) => open.store.diagnostics().passed(
+                    &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                    Op::of("tools.remember_project"),
+                ),
+                Err(e) => {
+                    tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
+                    let diagnostics = open.store.diagnostics();
+                    diagnostics.report(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED, Op::of("tools.remember_project"),
+                &format!("The workspace's note of its active project could not be written, so a new session starts without it: {e}"),
+                serde_json::json!({"project": slug}),
+            );
+                }
+            }
         }
         // A call that submitted a job leaves 8 and 9 to the job's completion (CORE-015 step 7).
         if let Some(job) = ctx.submitted.get() {
-            if ctx.record.take().is_some() {
+            let sink = self.events.diagnostics_sink();
+            if ctx.record.take().is_none() {
+                sink.passed(
+                    &lil_protocol::codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::new("tools.dispatch", &d.name),
+                );
+            } else {
                 tracing::error!(tool = %d.name, job_id = %job, "a tool that submitted a job also left a record plan; it is dropped");
+                sink.report(
+                    &lil_protocol::codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS, Op::new("tools.dispatch", &d.name),
+                    &format!("The tool {} submitted a job and also left a record plan; the plan is dropped.", d.name),
+                    serde_json::json!({"tool": d.name}),
+                );
             }
             return (outcome, Some(job));
         }
@@ -1501,15 +1614,6 @@ impl Redispatch {
             .await
     }
 
-    /// Tells the error sink (the Diagnostics' recent errors, ARCH-121) of an error of a call of
-    /// `tool` that isn't its outcome: the pick log's `pick_log.append_failed` (CORE-176), a
-    /// listed code that never fails the call. Nothing once the core is gone.
-    pub(crate) fn report_error(&self, code: &str, tool: &str, message: &str) {
-        if let Some(inner) = self.inner.upgrade() {
-            inner.sink_error(code, tool, message);
-        }
-    }
-
     /// The tool `name` as `caller` may see it (`job.estimate` checks a call of it): `None`
     /// for no such tool, one the caller may not see, or a core that is shutting down.
     pub(crate) fn tool(&self, name: &str, caller: &CallerKind) -> Option<Arc<dyn Tool>> {
@@ -1706,6 +1810,8 @@ struct Unsettled {
     hold: CallHold,
     fp: Arc<crate::store::failpoints::FailPoints>,
     row: Option<(DbHandle, String, String)>,
+    /// Hears of a fault in the release's own task.
+    sink: DiagnosticsSink,
 }
 
 impl Unsettled {
@@ -1736,30 +1842,45 @@ impl Drop for Unsettled {
         let held = self.hold.take_any();
         let (fp, hold) = (self.fp.clone(), self.hold.clone());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                // A test may hold the release here, the row still stored: it waits while the
-                // fail point errs, a minute at most.
-                let point = "tools.before_unsettled_release";
-                let released = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                    while fp.hit(point).is_err() {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            spawn_watched(
+                &rt,
+                self.sink.clone(),
+                "tools.release_unsettled",
+                async move {
+                    // A test may hold the release here, the row still stored: it waits while the
+                    // fail point errs, a minute at most.
+                    let point = "tools.before_unsettled_release";
+                    let released =
+                        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                            while fp.hit(point).is_err() {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await;
+                    if released.is_err() {
+                        fp.hold_ran_out(point);
                     }
-                })
-                .await;
-                if released.is_err() {
-                    fp.hold_ran_out(point);
-                }
-                // The error's kind only: its text may name a path or be SQLite's own.
-                let forgot = match fp.hit("tools.row_release") {
-                    Ok(()) => db.get().idem_forget(&scope, &key).await.map_err(|e| e.kind()),
-                    Err(_) => Err("io"),
-                };
-                if let Err(kind) = forgot {
-                    tracing::warn!(scope, key, kind, "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused");
-                    hold.keep_row();
-                }
-                drop(held);
-            });
+                    // The error's kind only: its text may name a path or be SQLite's own.
+                    let forgot = match fp.hit("tools.row_release") {
+                        Ok(()) => db
+                            .get()
+                            .idem_forget(&scope, &key)
+                            .await
+                            .map_err(|e| e.kind()),
+                        Err(_) => Err("io"),
+                    };
+                    if let Err(kind) = forgot {
+                        tracing::warn!(
+                            scope,
+                            key,
+                            kind,
+                            "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused"
+                        );
+                        hold.keep_row();
+                    }
+                    drop(held);
+                },
+            );
         }
     }
 }
@@ -1795,7 +1916,7 @@ impl Drop for Claim {
             return;
         }
         let (db, scope, key) = (self.db.clone(), self.scope.clone(), self.key.clone());
-        tracing::warn!(scope, key, "an unfinished idempotency claim is released");
+        tracing::info!(scope, key, "an unfinished idempotency claim is released");
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let in_flight = self.follow_up.take().map(FollowUp::start);
             rt.spawn(async move {
@@ -1844,6 +1965,7 @@ fn too_large(tool: &str, trace_id: &str) -> Outcome<ToolOutput> {
 fn replay(stored: &str, key: &str, trace_id: &str) -> Outcome<ToolOutput> {
     if !fits_response_result(stored) {
         tracing::error!(
+            answered = true,
             key,
             bytes = stored.len(),
             "a stored outcome is too large to send; the caller gets core.bug"
@@ -1857,7 +1979,7 @@ fn replay(stored: &str, key: &str, trace_id: &str) -> Outcome<ToolOutput> {
         };
     }
     serde_json::from_str(stored).unwrap_or_else(|e| {
-        tracing::error!(key, error = %e, "a stored outcome does not parse");
+        tracing::error!(answered = true, key, error = %e, "a stored outcome does not parse");
         Outcome::Error {
             error: ErrorBody::new(
                 &codes::CORE_BUG,
@@ -1871,7 +1993,7 @@ fn replay(stored: &str, key: &str, trace_id: &str) -> Outcome<ToolOutput> {
 /// `state.unavailable` for a call whose tool ran but whose outcome couldn't be stored: its row
 /// stays `running` until the core restarts, and `data.ran` is `true`.
 fn ran_but_not_saved(e: &StateError, tool: &str, trace_id: &str) -> Outcome<ToolOutput> {
-    tracing::error!(tool, trace_id, error = %e, "a tool ran, but its outcome could not be stored; its idempotency row stays running");
+    tracing::error!(answered = true, tool, trace_id, error = %e, "a tool ran, but its outcome could not be stored; its idempotency row stays running");
     let mut error = ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         "The call ran, but the core could not save its result. Until the core restarts, a retry \
@@ -1884,13 +2006,21 @@ fn ran_but_not_saved(e: &StateError, tool: &str, trace_id: &str) -> Outcome<Tool
 }
 
 fn state_unavailable(e: &StateError, trace_id: &str) -> Outcome<ToolOutput> {
-    tracing::error!(trace_id, error = %e, "state.db failed during a tool call");
+    tracing::error!(answered = true, trace_id, error = %e, "state.db failed during a tool call");
     Outcome::Error {
         error: ErrorBody::new(
             &codes::STATE_UNAVAILABLE,
             "The core's state database is not available; retry with the same idempotency key.",
             trace_id,
         ),
+    }
+}
+
+/// The status a call's span ends with: `error` for an error outcome, `ok` for any other.
+fn status_of(outcome: &Outcome<ToolOutput>) -> SpanStatus {
+    match outcome {
+        Outcome::Error { .. } => SpanStatus::Error,
+        _ => SpanStatus::Ok,
     }
 }
 

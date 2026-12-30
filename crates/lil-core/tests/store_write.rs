@@ -831,7 +831,8 @@ fn another_path_invalid_reason_is_as_before() {
                 "code": "store.path_invalid",
                 "category": "user_fixable",
                 "message": format!(
-                    "`{over}` can't be written: the path is 181 characters long; the budget is 180"
+                    "a path can't be written (the path is 181 characters long; the budget is \
+                     180): `{over}`"
                 ),
                 "data": {
                     "path": over,
@@ -846,7 +847,8 @@ fn another_path_invalid_reason_is_as_before() {
             serde_json::json!({
                 "code": "store.path_invalid",
                 "category": "user_fixable",
-                "message": "`con.txt` can't be written: `con.txt` is a reserved Windows name",
+                "message": "a path can't be written (`con.txt` is a reserved Windows name): \
+                            `con.txt`",
                 "data": {"path": "con.txt", "why": "`con.txt` is a reserved Windows name"},
                 "trace_id": null,
                 "retry": "after_resolve",
@@ -1516,19 +1518,18 @@ async fn failpoints_arm_only_on_test_channels_of_non_stable_builds() {
                 .flatten()
         }
     };
-    let points = FailPoints::from_env(&env.env, &var(Some("store.replace=io")));
+    let points = FailPoints::from_env(&env.env, &var(Some("store.replace=io"))).unwrap();
     assert!(
         points.hit("store.replace").is_err(),
         "armed on a test channel"
     );
     assert!(points.hit("store.after_replace").is_ok());
-    let none = FailPoints::from_env(&env.env, &var(None));
+    let none = FailPoints::from_env(&env.env, &var(None)).unwrap();
     assert!(none.hit("store.replace").is_ok());
-    let typo = FailPoints::from_env(&env.env, &var(Some("store.replcae=io")));
-    assert!(
-        typo.hit("store.replace").is_ok(),
-        "a spec that doesn't parse arms nothing"
-    );
+    let typo = FailPoints::from_env(&env.env, &var(Some("store.replcae=io")))
+        .expect_err("a spec that doesn't parse refuses the start, so nothing runs unarmed");
+    assert_eq!(typo.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(typo.to_string().contains("store.replcae"), "{typo}");
 }
 
 #[test] // spec: QA-003, QA-005

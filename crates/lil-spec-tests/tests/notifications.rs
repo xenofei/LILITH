@@ -15,14 +15,16 @@ use p4a::*;
 use serde_json::{Value, json};
 use support::*;
 
-/// The categories of Appendix G, each on by default; there is no `job_progress`.
-const CATEGORIES: [&str; 6] = [
+/// The categories of Appendix G and Appendix M (`diagnostics`), each on by default; there is no
+/// `job_progress`.
+const CATEGORIES: [&str; 7] = [
     "job_finished",
     "job_failed",
     "confirmation_waiting",
     "cap_alert",
     "director_decision",
     "agent_activity",
+    "diagnostics",
 ];
 
 /// A core whose fake desktop polls every 50 ms, ready for toasts.
@@ -83,7 +85,7 @@ fn token_of(deny_url: &str) -> String {
     deny_url.rsplit('/').next().unwrap_or_default().to_string()
 }
 
-#[test] // spec: APP-146, APP-022
+#[test] // spec: APP-146, APP-022, QA-115
 fn toasts_follow_categories_and_defaults() {
     let env = TestEnv::new();
     let (_core, mut pipe) = ready_core(&env);

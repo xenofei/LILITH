@@ -5,7 +5,8 @@
 //! any `Env` method in the process that would return the owner's real `<App>` location, under
 //! the new or the legacy app name (roaming or local `<App>*` folders, a per-volume local-data
 //! folder, the real registry root or credential prefix), panics with
-//! `test resolved a real LILITH location: ...`, and building a stable or dev `Env` panics too.
+//! `test resolved a real LILITH location: ...`, and resolving a stable or dev `Env` from the
+//! real system panics too (one built from explicit roots is checked at use).
 //!
 //! A `TestEnv` also runs the real `lil` with the child environment of its test channel
 //! ([`TestEnv::lil`]), lays out workspaces and state databases, and on drop drains any core
@@ -16,28 +17,48 @@
 //! channel's Qt cache folder, `LILITH-test-<id>` in the real local app-data folder, which an
 //! app run on the channel creates there. Its channel's registry root,
 //! `HKCU\Software\LILITH-test-<id>`, names its owner process from the start and is removed on
-//! drop; the one a killed test leaves is swept by a later process's first `TestEnv`
-//! ([`sweep_test_registry_roots`]). That first `TestEnv` also sweeps the old folders killed
-//! tests left, `lil-testenv-*` in the temporary folder and `LILITH-test-<id>` in the real local
-//! folder ([`folders_to_sweep`]: only a folder at least an hour old whose channel has no live
-//! owner), a few at a time under a cross-process lock, and, when the leftovers log is long,
-//! renames it to `<log>.old` and cuts that copy to its tail ([`trim_log`]).
+//! drop, before its folders. A later process's first `TestEnv` sweeps what killed tests left
+//! ([`sweep`]): in the temporary folder and in the real local folder, every folder named
+//! `lil-testenv-*` or `LILITH-test-<id>`, and the registry root of each id they name, looked up
+//! by its exact name (a root without an owner, an older test kit's, goes with the folder that
+//! names it too). A few at a time, under a cross-process lock: the next processes go on at once
+//! until all ids had their turn, and then none sweeps for 10 minutes ([`sweep_when_due`]). It
+//! also renames a long leftovers log to `<log>.old` and cuts that copy to its tail
+//! ([`trim_log`]).
+//!
+//! A registry root with no folder left is never found that way, and stays. Finding it takes a
+//! listing of `HKCU\Software`, which can take seconds while other tests write their keys there and
+//! holds up every process start meanwhile. So nothing here removes a folder while its root is
+//! still there: a root that can't be removed keeps its folders, in the drop and in the sweep. Two
+//! things can still part them: a cleaner from outside, such as Windows emptying the temporary
+//! folder, and a program that outlives its test and writes the root again after the removal (a
+//! `lil doctor` or an app that registers its handlers). The root left is one small key that
+//! nothing reads; `lil-test-keys`, run by hand while no test runs, lists those and removes them
+//! ([`orphaned_keys`]).
 
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead as _, Read, Write as _};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use lil_platform::desktop::TestRegistryRoot;
 use lil_platform::{
-    Channel, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, ENV_TEST_PARENT_PID, ENV_TEST_ROOT, Env,
-    RealLocations, Roots, TEST_PIPE_SID, arm_test_guard, names,
+    Channel, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, ENV_TEST_GIT_VERSIONS, ENV_TEST_PARENT_PID,
+    ENV_TEST_ROOT, Env, RealLocations, Roots, TEST_PIPE_SID, arm_test_guard, names,
 };
 
 use crate::bins::ensure_built;
+
+/// The Git and Git LFS versions every child of a test env gives the diagnostics check
+/// `git_floor` (`LIL_TEST_GIT_VERSIONS`): both at or above the floor (OPS-006), so no test
+/// depends on the machine's Git. A test that needs others replaces the variable.
+pub const PASSING_GIT_VERSIONS: &str = "2.47.1.windows.1|3.8.0";
 use crate::core::DrainCounts;
 use crate::gitops::LEAKY_GIT_VARS;
 
@@ -85,7 +106,7 @@ pub struct LilOutput {
 impl TestEnv {
     /// Arms the guard with the real locations, then builds the isolated `Env`. Its folder is
     /// `%TEMP%\lil-testenv-<id>-<random>`, `<id>` being its channel's. The first one in a
-    /// process sweeps the registry keys killed tests left ([`sweep_test_registry_roots`]).
+    /// process sweeps what killed tests left, when that is due ([`sweep_when_due`]).
     ///
     /// # Panics
     /// If the known folders cannot be resolved or the temporary directory cannot be created.
@@ -102,19 +123,17 @@ impl TestEnv {
 
     fn make(prefix: String) -> TestEnv {
         static SWEPT: Once = Once::new();
-        static SWEPT_FOLDERS: Once = Once::new();
         arm_test_guard(real_locations().clone());
-        SWEPT.call_once(|| match sweep_test_registry_roots() {
-            Ok(sweep) => {
-                for (key, e) in sweep.failed {
-                    eprintln!("the sweep could not remove the leftover test key {key}: {e}");
-                }
-            }
-            Err(e) => eprintln!("the sweep of leftover test registry keys failed: {e}"),
+        SWEPT.call_once(|| {
+            sweep_when_due(
+                SWEEP_LOCK,
+                &std::env::temp_dir(),
+                SystemTime::now,
+                &sweep_leftovers,
+            );
         });
-        SWEPT_FOLDERS.call_once(sweep_test_folders);
 
-        // The id in the folder's name lets the sweep match a registry key to its folder.
+        // The id in the folder's name is how the sweep finds the channel's registry key.
         let id = unique_id();
         let root = tempfile::Builder::new()
             .prefix(&format!("{prefix}{id}-"))
@@ -153,7 +172,8 @@ impl TestEnv {
     }
 
     /// The variables that put a child process on this test channel: `LIL_CHANNEL=test-<id>`,
-    /// `LIL_TEST_ROOT=<root>` and `LIL_TEST_PARENT_PID=<this process>`, then
+    /// `LIL_TEST_ROOT=<root>` and `LIL_TEST_PARENT_PID=<this process>`, the test answers of
+    /// `lil doctor` and the Git versions of `git_floor` ([`PASSING_GIT_VERSIONS`]), then
     /// [`TestEnv::git_env`], so every `lil` and core a test starts, and every `git` they run,
     /// is isolated from the system and user git config (QA-038). Before the git isolation, a
     /// core's restic is the stand-in (`LIL_TEST_RESTIC_EXE`), pinned to its own SHA-256
@@ -177,6 +197,11 @@ impl TestEnv {
             // Tests answer `lil doctor` through a pipe (a person's `lil doctor` takes answers
             // only from a terminal).
             (OsString::from(ENV_TEST_DOCTOR_STDIN), OsString::from("1")),
+            // The diagnostics check `git_floor` reads these instead of the machine's Git.
+            (
+                OsString::from(ENV_TEST_GIT_VERSIONS),
+                OsString::from(PASSING_GIT_VERSIONS),
+            ),
             (
                 OsString::from(ENV_TEST_RESTIC_EXE),
                 ensure_built().test_restic.as_os_str().to_owned(),
@@ -588,35 +613,80 @@ impl TestEnv {
     /// core still on the channel, removes the folder (retrying for up to 2 s while another
     /// handle holds a file), and does the same for the channel's Qt cache folder in the real
     /// local app-data folder (`LILITH-test-<id>`); it returns what it had to leave, each entry as
-    /// `<path>: <error>`. Leftovers are also reported as the drop reports them.
+    /// `<path>: <error>`. Leftovers are also reported as the drop reports them. When the
+    /// channel's registry root can't be removed, both folders stay, for the sweep to find it by.
     ///
     /// # Errors
     /// The entries left behind.
     pub fn close(mut self) -> Result<(), Vec<String>> {
         self.closed = true;
-        self.clean_up()
+        self.clean_up(
+            &lil_platform::desktop::remove_test_registry,
+            &crate::cleanup::report_leftovers,
+        )
     }
 
-    /// The drop's work; `Err` lists what was left (already reported).
-    fn clean_up(&self) -> Result<(), Vec<String>> {
+    /// The timing lines ([`lil_platform::timing`]) a failed test prints: what an in-process core
+    /// kept, and those in the logs of the channel's processes.
+    fn timing_lines(&self) -> String {
+        let mut lines = lil_platform::timing::take_kept();
+        for file in std::fs::read_dir(self.env.logs_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let log = std::fs::read(file.path()).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            let timed = log
+                .lines()
+                .filter(|l| l.contains(lil_platform::timing::TARGET));
+            timed.for_each(|line| {
+                lines.push_str(line);
+                lines.push('\n');
+            });
+        }
+        lines
+    }
+
+    /// The drop's work, removing the channel's registry root with `remove_registry` and telling
+    /// `report_leftovers` each folder it had to leave, with why; `Err` lists what was left.
+    fn clean_up(
+        &self,
+        remove_registry: &dyn Fn(&Env) -> std::io::Result<()>,
+        report_leftovers: &dyn Fn(&Path, &[crate::cleanup::Leftover]),
+    ) -> Result<(), Vec<String>> {
         crate::core::drain_channel(
             &self.env.pipe_name(),
             self.launched.load(Ordering::Relaxed),
             Arc::clone(&self.drain_counts),
         );
-        // `HKCU\Software\LILITH-test-<id>`, by its exact name (test channels only).
-        if let Err(e) = lil_platform::desktop::remove_test_registry(&self.env) {
-            eprintln!("{} could not be removed: {e}", self.env.registry_root());
+        if std::thread::panicking() {
+            let lines = self.timing_lines();
+            if !lines.is_empty() {
+                eprintln!("lil-testkit: how long the core's steps took:\n{lines}");
+            }
         }
         let mut left = Vec::new();
+        let mut report = |path: &Path, entries: Vec<crate::cleanup::Leftover>| {
+            report_leftovers(path, &entries);
+            left.extend(
+                entries
+                    .iter()
+                    .map(|(entry, e)| format!("{}: {e}", entry.display())),
+            );
+        };
+        // `HKCU\Software\LILITH-test-<id>`, by its exact name (test channels only), and first:
+        // the folders lead the sweep to it, so they stay while it does.
+        if let Err(e) = remove_registry(&self.env) {
+            report(
+                &self.root,
+                vec![(PathBuf::from(self.env.registry_root()), e)],
+            );
+            return Err(left);
+        }
         let mut remove = |path: &Path| {
             if let Err(entries) = crate::cleanup::remove_tree(path, crate::cleanup::RETRY_FOR) {
-                crate::cleanup::report_leftovers(path, &entries);
-                left.extend(
-                    entries
-                        .iter()
-                        .map(|(entry, e)| format!("{}: {e}", entry.display())),
-                );
+                report(path, entries);
             }
         };
         remove(&self.root);
@@ -638,21 +708,24 @@ impl TestEnv {
 impl Drop for TestEnv {
     /// Drains any core still serving this channel, for example one that `lil` started and this
     /// process holds no handle for, and waits up to 5 s for it to go (QA-041). Then removes the
-    /// temporary directory and this channel's Qt cache folder (`LILITH-test-<id>` in the real
-    /// local app-data folder) with [`crate::cleanup::remove_tree`], retrying for up to 2 s while
-    /// another handle still holds a file, and reports what it had to leave, each folder under
-    /// its own path, on stderr and in [`crate::cleanup::leftovers_log`]. Never panics. After
-    /// [`TestEnv::close`] it does nothing.
+    /// channel's registry root and, once that is gone, the temporary directory and this channel's
+    /// Qt cache folder (`LILITH-test-<id>` in the real local app-data folder) with
+    /// [`crate::cleanup::remove_tree`], retrying for up to 2 s while another handle still holds a
+    /// file, and reports what it had to leave, each folder under its own path, on stderr and in
+    /// [`crate::cleanup::leftovers_log`]. Never panics. After [`TestEnv::close`] it does nothing.
     fn drop(&mut self) {
         if !self.closed {
-            let _ = self.clean_up();
+            let _ = self.clean_up(
+                &lil_platform::desktop::remove_test_registry,
+                &crate::cleanup::report_leftovers,
+            );
         }
     }
 }
 
-/// How long ago a test registry root must have been written before the sweep may remove it: 6
-/// times nextest's longest stop (`terminate-after` 120 s × 5), so no live test of any worktree
-/// or test kit is that old.
+/// How long ago a test registry root or folder must have been written before the sweep may remove
+/// it: 6 times nextest's longest stop (`terminate-after` 120 s × 5), so no live test of any
+/// worktree or test kit is that old.
 pub const SWEEP_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The folder name every `TestEnv` folder starts with.
@@ -662,18 +735,24 @@ const FOLDER_PREFIX: &str = "lil-testenv-";
 /// `LILITH-test-<id>`.
 const QT_CACHE_PREFIX: &str = "LILITH-test-";
 
-/// How many folders one sweep pass removes. Nextest starts a process per test and each runs the
-/// sweep once, so the first passes after a purge take a share each instead of one process
-/// holding its test up for all of them.
-const SWEEP_FOLDERS_PER_PASS: usize = 40;
+/// How many ids one sweep looks up at most, and after how many removed folders it begins no other
+/// id, so that a temporary folder full of leftovers doesn't hold up the test whose process sweeps.
+const SWEEP_LIMIT: usize = 40;
 
 /// The leftovers log is renamed to `<log>.old`, and that copy cut to [`LOG_KEEP`] bytes, once the
 /// log is over [`LOG_LIMIT`].
 const LOG_LIMIT: u64 = 4 * 1024 * 1024;
 const LOG_KEEP: u64 = 1024 * 1024;
 
-/// The mutex that lets one process at a time sweep folders and trim the log.
-const SWEEP_LOCK: &str = r"Local\LILITH-testenv-folder-sweep";
+/// How long after a sweep that got through everything the next one is due.
+const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// The file whose modification time is when the last sweep that ended began, and whose text is
+/// the id it ended at (empty when it got through everything), in the system temporary folder.
+const SWEEP_STAMP: &str = "lil-testkit-last-sweep";
+
+/// The mutex that lets one process at a time sweep and trim the log.
+pub const SWEEP_LOCK: &str = r"Local\LILITH-testenv-folder-sweep";
 
 /// The real folders, resolved once from the known folders (never from the environment).
 fn real_locations() -> &'static RealLocations {
@@ -683,142 +762,25 @@ fn real_locations() -> &'static RealLocations {
     })
 }
 
-/// What a sweep did: the keys removed, and each key it couldn't remove with why.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RegistrySweep {
-    pub removed: Vec<String>,
-    pub failed: Vec<(String, String)>,
-}
-
-/// Removes the registry roots `HKCU\Software\LILITH-test-<8 lowercase hex>` that tests killed
-/// before their drop left (nextest's `terminate-after`; Task 3's review M9; a test that ends
-/// removes its own in its drop). [`sweep_with`] decides, over
-/// `lil_platform::desktop::test_registry_roots`, the `lil-testenv-*` folders in the system
-/// temporary folder (listed after the keys, so a test that starts in between is seen with its
-/// folder), the clock and [`owner_alive`]. Removal is by exact name through
-/// `remove_test_registry`, which refuses anything but a test channel; nothing else is touched.
-///
-/// # Errors
-/// When the keys or the temporary folder can't be listed. A key that can't be removed is in
-/// [`RegistrySweep::failed`], and the sweep goes on.
-pub fn sweep_test_registry_roots() -> std::io::Result<RegistrySweep> {
-    let roots = lil_platform::desktop::test_registry_roots()?;
-    if roots.is_empty() {
-        return Ok(RegistrySweep::default());
-    }
-    let folders: Vec<String> = std::fs::read_dir(std::env::temp_dir())?
-        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
-        .filter(|n| n.starts_with(FOLDER_PREFIX))
-        .collect();
-    let scratch = std::env::temp_dir().join("lil-registry-sweep");
-    let mut remove = |id: &str| {
-        let env = Env::with_roots(
-            Channel::Test(id.to_string()),
-            Roots {
-                roaming: scratch.clone(),
-                local: scratch.clone(),
-                user_profile: scratch.clone(),
-            },
-            TEST_PIPE_SID.to_string(),
-        );
-        lil_platform::desktop::remove_test_registry(&env)
-    };
-    Ok(sweep_with(
-        &roots,
-        &folders,
-        std::time::SystemTime::now(),
-        &owner_alive,
-        &mut remove,
-    ))
-}
-
-/// The sweep's rule (I3, amended by the re-review's N3): a root is removed only when it was
-/// last written at least [`SWEEP_MIN_AGE`] before `now` (a time after `now` keeps it), and
-/// - it names an owner that isn't `alive`, whether or not its folder is left (a killed test
-///   leaves both); or
-/// - it names no owner (an older test kit's root), and no `folders` entry is a
-///   `lil-testenv-*<id>-*` folder.
-///
-/// `remove` is called with the id of each root to remove; one that fails is reported in
-/// [`RegistrySweep::failed`] and the others are still tried.
-pub fn sweep_with(
-    roots: &[lil_platform::desktop::TestRegistryRoot],
-    folders: &[String],
-    now: std::time::SystemTime,
-    alive: &dyn Fn(&str) -> bool,
-    remove: &mut dyn FnMut(&str) -> std::io::Result<()>,
-) -> RegistrySweep {
-    let mut sweep = RegistrySweep::default();
-    for root in roots {
-        let tail = format!("{}-", root.id);
-        let has_folder = folders.iter().any(|f| {
-            f.strip_prefix(FOLDER_PREFIX)
-                .is_some_and(|rest| rest.contains(&tail))
-        });
-        let old = now
-            .duration_since(root.last_written)
-            .is_ok_and(|age| age >= SWEEP_MIN_AGE);
-        let gone = match root.owner.as_deref() {
-            Some(owner) => !alive(owner),
-            None => !has_folder,
-        };
-        if !old || !gone {
-            continue;
-        }
-        let key = format!(r"HKCU\Software\{}-test-{}", names::APP_NAME, root.id);
-        match remove(&root.id) {
-            Ok(()) => sweep.removed.push(key),
-            Err(e) => sweep.failed.push((key, e.to_string())),
-        }
-    }
-    sweep
-}
-
-/// A folder the sweep of leftover test folders looks at: `lil-testenv-*` in the system
-/// temporary folder, `LILITH-test-*` in the real local app-data folder.
+/// A folder a test may have left in one of [`leftover_dirs`], named `lil-testenv-*` or
+/// `LILITH-test-*`.
 #[derive(Debug, Clone)]
 pub struct SweepEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     /// When the folder was last written.
-    pub modified: std::time::SystemTime,
+    pub modified: SystemTime,
 }
 
-/// The sweep's rule for folders (SC-06, SC-05): the paths among `entries` to remove. A folder is
-/// chosen only when
-/// - it is a directory (a file, such as the leftovers log, never is);
-/// - its name is `lil-testenv-[<label>-]<id>-<random>` or `LILITH-test-<id>`, `<id>` being 8
-///   lowercase hex characters (a name that doesn't parse, as the old no-id form, is kept);
-/// - it was last written at least [`SWEEP_MIN_AGE`] before `now` (a time after `now` keeps it);
-/// - and no registry root with its id has an owner that is `alive`.
-pub fn folders_to_sweep(
-    entries: &[SweepEntry],
-    roots: &[lil_platform::desktop::TestRegistryRoot],
-    now: std::time::SystemTime,
-    alive: &dyn Fn(&str) -> bool,
-) -> Vec<PathBuf> {
-    entries
-        .iter()
-        .filter(|entry| entry.is_dir)
-        .filter(|entry| {
-            let name = entry.path.file_name().map(|n| n.to_string_lossy());
-            let Some(id) = name.as_deref().and_then(swept_id) else {
-                return false;
-            };
-            let old = now
-                .duration_since(entry.modified)
-                .is_ok_and(|age| age >= SWEEP_MIN_AGE);
-            old && !roots
-                .iter()
-                .any(|root| root.id == id && root.owner.as_deref().is_some_and(alive))
-        })
-        .map(|entry| entry.path.clone())
-        .collect()
+impl SweepEntry {
+    /// The channel id in its name, when it is one a `TestEnv` gives: the 8 lowercase hex
+    /// characters before the random tail of `lil-testenv-[<label>-]<id>-<random>`, or all of
+    /// `<id>` in `LILITH-test-<id>`.
+    pub fn id(&self) -> Option<String> {
+        swept_id(&self.path.file_name()?.to_string_lossy()).map(str::to_string)
+    }
 }
 
-/// The channel id in the name of a folder the sweep may take: the 8 lowercase hex characters
-/// before the random tail of `lil-testenv-[<label>-]<id>-<random>`, or all of `<id>` in
-/// `LILITH-test-<id>`.
 fn swept_id(name: &str) -> Option<&str> {
     fn hex8(s: &str) -> bool {
         s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -831,66 +793,322 @@ fn swept_id(name: &str) -> Option<&str> {
     name.strip_prefix(QT_CACHE_PREFIX).filter(|id| hex8(id))
 }
 
-/// [`folders_to_sweep`] over the folders of `dirs`, removing at most `cap` of them with
-/// [`crate::cleanup::remove_tree`] and no retry; returns how many went. A folder that can't be
-/// removed is left for a later sweep and is never reported.
-pub fn sweep_folders_in(
-    dirs: &[&Path],
-    roots: &[lil_platform::desktop::TestRegistryRoot],
-    now: std::time::SystemTime,
-    alive: &dyn Fn(&str) -> bool,
-    cap: usize,
-) -> usize {
-    let entries: Vec<SweepEntry> = dirs
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flatten()
-        .filter_map(|e| {
-            let e = e.ok()?;
-            let name = e.file_name();
-            swept_id(&name.to_string_lossy())?;
-            let meta = std::fs::symlink_metadata(e.path()).ok()?;
-            Some(SweepEntry {
-                path: e.path(),
-                is_dir: meta.is_dir(),
-                modified: meta.modified().ok()?,
-            })
-        })
-        .collect();
-    folders_to_sweep(&entries, roots, now, alive)
-        .into_iter()
-        .take(cap)
-        .filter(|path| crate::cleanup::remove_tree(path, Duration::ZERO).is_ok())
-        .count()
+/// The two folders tests leave theirs in, the system temporary folder and the real local app-data
+/// folder. Each is searched for both names.
+pub fn leftover_dirs() -> [PathBuf; 2] {
+    [std::env::temp_dir(), real_locations().local.clone()]
 }
 
-/// The sweep of leftover folders (SC-06, SC-05) and the trim of the leftovers log, for the first
-/// `TestEnv` of a process. One process at a time does it (a named mutex it doesn't wait for), at
-/// most [`SWEEP_FOLDERS_PER_PASS`] folders each. Its own failures are never reported: the
-/// leftovers log is for tests' folders.
-fn sweep_test_folders() {
-    use lil_platform::named_mutex::{Taken, try_lock};
-    let Ok(Taken::Acquired(_lock) | Taken::Abandoned(_lock)) = try_lock(SWEEP_LOCK) else {
-        return;
-    };
-    let _ = trim_log(&crate::cleanup::leftovers_log(), LOG_LIMIT, LOG_KEEP);
-    let Ok(roots) = lil_platform::desktop::test_registry_roots() else {
-        return;
-    };
-    let temp = std::env::temp_dir();
-    sweep_folders_in(
-        &[&temp, &real_locations().local],
-        &roots,
-        std::time::SystemTime::now(),
-        &owner_alive,
-        SWEEP_FOLDERS_PER_PASS,
+/// The entries of `dirs` whose names have a test channel's id. One whose details can't be read
+/// is given as a file, which no sweep removes.
+///
+/// # Errors
+/// When one of `dirs` can't be listed.
+pub fn folders_with_ids(dirs: &[PathBuf]) -> std::io::Result<Vec<SweepEntry>> {
+    let mut entries = Vec::new();
+    for dir in dirs {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            if swept_id(&e.file_name().to_string_lossy()).is_none() {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(e.path()).ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            entries.push(SweepEntry {
+                path: e.path(),
+                is_dir: modified.is_some() && meta.is_some_and(|m| m.is_dir()),
+                modified: modified.unwrap_or(SystemTime::UNIX_EPOCH),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Whether something last written at `written` is at least [`SWEEP_MIN_AGE`] old at `now` (a
+/// time after `now` isn't).
+fn is_old(written: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(written)
+        .is_ok_and(|age| age >= SWEEP_MIN_AGE)
+}
+
+/// Whether a registry root is past the minimum age and names no owner that is `alive`.
+fn is_left(root: &TestRegistryRoot, now: SystemTime, alive: &dyn Fn(&str) -> bool) -> bool {
+    is_old(root.last_written, now) && !root.owner.as_deref().is_some_and(alive)
+}
+
+/// What [`sweep`] reads and removes, so that its rule can be checked over a fake one.
+pub trait Leftovers {
+    /// The registry root of the channel `test-<id>`; `None` only when there is none.
+    ///
+    /// # Errors
+    /// When it is there, or may be, but can't be read.
+    fn root(&self, id: &str) -> std::io::Result<Option<TestRegistryRoot>>;
+    /// Whether `owner` still runs.
+    fn alive(&self, owner: &str) -> bool;
+    /// Removes the registry root of the channel `test-<id>`.
+    ///
+    /// # Errors
+    /// When it is still there.
+    fn remove_root(&self, id: &str) -> std::io::Result<()>;
+    /// Removes a folder. What can't be removed is left for a later sweep, unreported.
+    fn remove_folder(&self, path: &Path);
+}
+
+/// This PC's registry and folders.
+struct RealLeftovers;
+
+impl Leftovers for RealLeftovers {
+    fn root(&self, id: &str) -> std::io::Result<Option<TestRegistryRoot>> {
+        lil_platform::desktop::test_registry_root(id)
+    }
+
+    fn alive(&self, owner: &str) -> bool {
+        owner_alive(owner)
+    }
+
+    fn remove_root(&self, id: &str) -> std::io::Result<()> {
+        remove_root(id)
+    }
+
+    fn remove_folder(&self, path: &Path) {
+        let _ = crate::cleanup::remove_tree(path, Duration::ZERO);
+    }
+}
+
+/// Removes `HKCU\Software\LILITH-test-<id>`, by its exact name, through `remove_test_registry`,
+/// which refuses anything but a test channel.
+///
+/// # Errors
+/// When it can't be removed.
+fn remove_root(id: &str) -> std::io::Result<()> {
+    let scratch = std::env::temp_dir().join("lil-registry-sweep");
+    let env = Env::with_roots(
+        Channel::Test(id.to_string()),
+        Roots {
+            roaming: scratch.clone(),
+            local: scratch.clone(),
+            user_profile: scratch,
+        },
+        TEST_PIPE_SID.to_string(),
     );
+    lil_platform::desktop::remove_test_registry(&env)
+}
+
+/// What a [`sweep`] has to say.
+#[derive(Debug, Default)]
+pub struct Swept {
+    /// The last id it looked up, for the next sweep to begin after; empty when no id was left
+    /// after it, so the round is complete.
+    pub last: String,
+    /// The registry roots it couldn't read or remove, with why.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Removes what tests killed before their drop left (nextest's `terminate-after`; a test that
+/// ends removes its own): the folders among `entries`, and the registry root of each id they
+/// name. Nothing is listed to find a root: `left` is asked for it by its exact name.
+///
+/// - A folder is a directory whose name has a test channel's id ([`SweepEntry::id`]). It goes
+///   when it was last written at least [`SWEEP_MIN_AGE`] before `now` and its id's registry root
+///   is gone. An id with no such old folder isn't looked up.
+/// - A registry root goes when it was last written that long ago too and its owner isn't alive.
+///   One that names no owner (an older test kit's) goes only when all folders with its id are
+///   that old.
+/// - The root goes before its folders, and while it stays, for whatever reason, they stay: a
+///   sweep killed part-way, or a root that can't be read or removed, leaves what leads to it.
+///
+/// The ids have their turn in their order, from the first one after `after`. The sweep ends once
+/// `limit` ids are looked up or `limit` folders removed (all of an id's go together), and the next
+/// one goes on from there. A round is complete when a sweep gets past the highest id. So ids that
+/// have to stay are passed by, once a round however many there are, and one that is new behind the
+/// sweep waits for the next round.
+pub fn sweep(
+    entries: Vec<SweepEntry>,
+    after: &str,
+    now: SystemTime,
+    limit: usize,
+    left: &dyn Leftovers,
+) -> Swept {
+    let old = |folder: &&SweepEntry| is_old(folder.modified, now);
+    let mut ids: BTreeMap<String, Vec<SweepEntry>> = BTreeMap::new();
+    for entry in entries.into_iter().filter(|e| e.is_dir) {
+        if let Some(id) = entry.id() {
+            ids.entry(id).or_default().push(entry);
+        }
+    }
+    ids.retain(|_, folders| folders.iter().any(|f| old(&f)));
+    let turn = ids.range::<str, _>((Bound::Excluded(after), Bound::Unbounded));
+    let mut swept = Swept::default();
+    let mut last = after;
+    let mut removed = 0;
+    for (looked_up, (id, folders)) in turn.enumerate() {
+        if looked_up >= limit || removed >= limit {
+            swept.last = last.to_string();
+            break;
+        }
+        last = id;
+        let root_gone = left.root(id).and_then(|root| match root {
+            None => Ok(true),
+            Some(root)
+                if is_left(&root, now, &|owner| left.alive(owner))
+                    && (root.owner.is_some() || folders.iter().all(|f| old(&f))) =>
+            {
+                left.remove_root(id).map(|()| true)
+            }
+            Some(_) => Ok(false),
+        });
+        match root_gone {
+            Ok(true) => {
+                for folder in folders.iter().filter(old) {
+                    removed += 1;
+                    left.remove_folder(&folder.path);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let key = format!(r"HKCU\Software\{}-test-{id}", names::APP_NAME);
+                swept.failed.push((key, e.to_string()));
+            }
+        }
+    }
+    swept
+}
+
+/// The ids of the registry `roots` that no sweep finds any more and nothing uses: none of
+/// `folders` has the id, the root is past the minimum age, and no owner of it is `alive`.
+pub fn orphaned_roots(
+    roots: &[TestRegistryRoot],
+    folders: &[SweepEntry],
+    now: SystemTime,
+    alive: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    without_folder(roots, folders)
+        .filter(|root| is_left(root, now, alive))
+        .map(|root| root.id.clone())
+        .collect()
+}
+
+fn without_folder<'a>(
+    roots: &'a [TestRegistryRoot],
+    folders: &[SweepEntry],
+) -> impl Iterator<Item = &'a TestRegistryRoot> {
+    let with_folder: HashSet<String> = folders.iter().filter_map(SweepEntry::id).collect();
+    roots
+        .iter()
+        .filter(move |root| !with_folder.contains(&root.id))
+}
+
+/// What [`orphaned_keys`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OrphanedKeys {
+    /// How many test keys there are, and how many more can't be read (never removed).
+    pub readable: usize,
+    pub unreadable: usize,
+    /// How many of the readable ones no folder names.
+    pub without_folder: usize,
+    /// The ids of the [`orphaned_roots`] among those.
+    pub orphans: Vec<String>,
+    /// The ids of the orphans that couldn't be removed, with why.
+    pub failed: Vec<(String, String)>,
+}
+
+/// `lil-test-keys`: finds the test keys directly below `HKCU\<parent>` that no folder in `dirs`
+/// names ([`orphaned_roots`], at `now`), and with `remove` removes them. Every key it reads or
+/// removes is below `parent`.
+///
+/// # Errors
+/// When `parent` or one of `dirs` can't be listed; nothing is removed then.
+pub fn orphaned_keys(
+    parent: &str,
+    dirs: &[PathBuf],
+    now: SystemTime,
+    remove: bool,
+) -> std::io::Result<OrphanedKeys> {
+    use lil_platform::desktop::{remove_test_registry_root, test_registry_roots};
+    // The roots first, so that a test that starts in between is seen with its folder.
+    let (roots, unreadable) = test_registry_roots(parent)?;
+    let folders = folders_with_ids(dirs)?;
+    let mut found = OrphanedKeys {
+        readable: roots.len(),
+        unreadable,
+        without_folder: without_folder(&roots, &folders).count(),
+        orphans: orphaned_roots(&roots, &folders, now, &owner_alive),
+        failed: Vec::new(),
+    };
+    for id in found.orphans.iter().filter(|_| remove) {
+        if let Err(e) = remove_test_registry_root(parent, id) {
+            found.failed.push((id.clone(), e.to_string()));
+        }
+    }
+    Ok(found)
+}
+
+/// Runs `sweep` for the first `TestEnv` of a process, unless the stamp in `stamp_dir` says a
+/// sweep that got through everything began less than [`SWEEP_EVERY`] ago, so that not every test
+/// waits for one. One process at a time sweeps: one that finds the mutex `lock` taken skips it and
+/// doesn't wait.
+///
+/// `sweep` gets the id the last one ended at (empty when that got through everything or isn't
+/// known) and gives the id it ended at itself, or an empty text when it got through everything.
+/// The stamp is written then, so the next process makes up for a sweep that failed or was killed.
+/// A stamp from the future (a clock set back) counts as old, and one that can't be read or written
+/// as none: nothing here fails a test.
+pub fn sweep_when_due(
+    lock: &str,
+    stamp_dir: &Path,
+    clock: impl Fn() -> SystemTime,
+    sweep: &dyn Fn(&str) -> std::io::Result<String>,
+) {
+    use lil_platform::named_mutex::{Taken, try_lock};
+    let Ok(Taken::Acquired(_lock) | Taken::Abandoned(_lock)) = try_lock(lock) else {
+        return;
+    };
+    let stamp = stamp_dir.join(SWEEP_STAMP);
+    let now = clock();
+    let ended_at = std::fs::read_to_string(&stamp).unwrap_or_default();
+    let last = std::fs::metadata(&stamp).and_then(|m| m.modified());
+    if ended_at.is_empty()
+        && last.is_ok_and(|last| {
+            now.duration_since(last)
+                .is_ok_and(|since| since < SWEEP_EVERY)
+        })
+    {
+        return;
+    }
+    match sweep(&ended_at) {
+        Ok(ended_at) => {
+            let _ = std::fs::File::create(&stamp).and_then(|mut f| {
+                f.write_all(ended_at.as_bytes())?;
+                f.set_modified(now)
+            });
+        }
+        Err(e) => eprintln!("the sweep of what killed tests left failed: {e}"),
+    }
+}
+
+/// The [`sweep`] of this PC, and the trim of the leftovers log. Folders it can't remove are never
+/// reported: the leftovers log is for tests' folders.
+fn sweep_leftovers(after: &str) -> std::io::Result<String> {
+    let _ = trim_log(&crate::cleanup::leftovers_log(), LOG_LIMIT, LOG_KEEP);
+    let entries = folders_with_ids(&leftover_dirs())?;
+    let swept = sweep(
+        entries,
+        after,
+        SystemTime::now(),
+        SWEEP_LIMIT,
+        &RealLeftovers,
+    );
+    for (key, e) in swept.failed {
+        eprintln!("the sweep could not read or remove the leftover test key {key}: {e}");
+    }
+    Ok(swept.last)
 }
 
 /// When the log at `path` is longer than `over` bytes, renames it to `<path>.old` (replacing an
 /// earlier one) and cuts that copy to its last `keep` bytes, from the start of a line; `true`
-/// when it did. The rename comes first, so a report appended meanwhile starts a fresh log at
-/// `path` and none is lost.
+/// when it did. The rename comes first, so a report that opens the log after it starts a fresh
+/// one at `path`. One that opened it before still writes into the copy, and is lost when that is
+/// cut after it was read.
 ///
 /// # Errors
 /// When the log can't be read or renamed.
@@ -1248,7 +1466,9 @@ mod tests {
             local: t.root().join("l"),
             user_profile: t.root().join("u"),
         };
-        let _ = Env::with_roots(Channel::Stable, roots, "S-1".into());
+        // Built from explicit roots it builds, and trips at its first real name: the stable
+        // registry root is the same whatever the roots.
+        let _ = Env::with_roots(Channel::Stable, roots, "S-1".into()).registry_root();
     }
 
     #[test] // spec: QA-040
@@ -1289,6 +1509,10 @@ mod tests {
         );
         assert_eq!(get("LIL_TEST_DOCTOR_STDIN"), OsString::from("1"));
         assert_eq!(
+            get("LIL_TEST_GIT_VERSIONS"),
+            OsString::from(PASSING_GIT_VERSIONS)
+        );
+        assert_eq!(
             get("LIL_TEST_RESTIC_EXE"),
             ensure_built().test_restic.as_os_str()
         );
@@ -1296,10 +1520,10 @@ mod tests {
             get("LIL_TEST_RESTIC_PIN"),
             OsString::from(crate::files::sha256_file(&ensure_built().test_restic))
         );
-        // The three channel variables, the doctor's test override and the stand-in restic
-        // come first; the git isolation follows them.
-        assert_eq!(vars.len(), 6 + t.git_env().len(), "{vars:?}");
-        assert_eq!(&vars[6..], t.git_env().as_slice(), "{vars:?}");
+        // The three channel variables, the two test overrides and the stand-in restic come
+        // first; the git isolation follows them.
+        assert_eq!(vars.len(), 7 + t.git_env().len(), "{vars:?}");
+        assert_eq!(&vars[7..], t.git_env().as_slice(), "{vars:?}");
 
         // A child given these variables resolves the same isolated folders.
         let child = Env::from_vars("dev", &|name| {
@@ -1481,6 +1705,44 @@ mod tests {
             is_read_only(&kept),
             "the read-only flag was cleared through the junction"
         );
+    }
+
+    /// The folder's name is all that leads a sweep to the channel's registry root, so it stays
+    /// while the root does, and is reported.
+    #[test] // spec: QA-038
+    fn a_registry_root_that_cannot_be_removed_keeps_its_folder() {
+        let t = TestEnv::new();
+        let reported = std::cell::RefCell::new(Vec::new());
+        let left = t
+            .clean_up(
+                &|_| Err(std::io::Error::other("access denied")),
+                &|path, _| {
+                    reported.borrow_mut().push(path.to_path_buf());
+                },
+            )
+            .unwrap_err();
+        assert_eq!(reported.take(), [t.root()]);
+        assert!(t.root().join("local").is_dir(), "the folder went");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with(&t.env.registry_root()), "{left:?}");
+        let root = t.root().to_path_buf();
+        t.close().unwrap();
+        assert!(!root.exists());
+    }
+
+    /// A step that never ends is what the timing lines are for: a failed test prints that it
+    /// began, and no end.
+    #[test] // spec: QA-031
+    fn a_stuck_step_is_printed_as_started() {
+        let t = TestEnv::new();
+        lil_platform::timing::keep_on_this_thread();
+        let step = std::future::pending::<()>();
+        let mut stuck = std::pin::pin!(lil_platform::timing::timed("git", "ls-files", step));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(stuck.as_mut().poll(&mut cx).is_pending());
+        let lines = t.timing_lines();
+        assert_eq!(lines.lines().count(), 1, "{lines}");
+        assert!(lines.contains("ls-files") && lines.contains("\"started\":true"));
     }
 
     #[test] // spec: QA-040

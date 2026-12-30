@@ -867,16 +867,36 @@ fn idem_rows(path: &Path) -> Vec<(String, String, String)> {
         .unwrap()
 }
 
-/// A dispatcher over `env` with the test tools and `extra`, its state registry and its hub.
+/// A dispatcher over `env` with the test tools and `extra`, its state registry (closed when
+/// dropped) and its hub.
 fn direct(
     env: &TestEnv,
     extra: Vec<Arc<dyn lil_core::tools::Tool>>,
 ) -> (
     lil_core::tools::Dispatcher,
-    Arc<lil_core::state::StateRegistry>,
+    ClosesStates,
     Arc<lil_core::workspace::WorkspaceHub>,
 ) {
-    use lil_core::tools::{PipelineHooks, TestGates, core_registry};
+    direct_with(
+        env,
+        extra,
+        lil_core::tools::PipelineHooks::plan2(),
+        FakeClock::new(),
+    )
+}
+
+/// [`direct`] with `hooks` and `clock`.
+fn direct_with(
+    env: &TestEnv,
+    extra: Vec<Arc<dyn lil_core::tools::Tool>>,
+    hooks: lil_core::tools::PipelineHooks,
+    clock: Arc<FakeClock>,
+) -> (
+    lil_core::tools::Dispatcher,
+    ClosesStates,
+    Arc<lil_core::workspace::WorkspaceHub>,
+) {
+    use lil_core::tools::{TestGates, core_registry};
     let states = Arc::new(
         lil_core::state::StateRegistry::open(
             &env.env,
@@ -885,7 +905,7 @@ fn direct(
         .expect("the suite state.db"),
     );
     let gates = Arc::new(TestGates::new());
-    let clock: Arc<dyn lil_platform::Clock> = FakeClock::new();
+    let clock: Arc<dyn lil_platform::Clock> = clock;
     let events = Arc::new(lil_core::events::EventBus::new(clock.clone()));
     let ids: Arc<dyn lil_platform::IdSource> = Arc::new(SeqIds::new());
     let probe: Arc<dyn lil_platform::fs::Probe> = Arc::new(lil_platform::fs::SystemProbe);
@@ -915,7 +935,7 @@ fn direct(
     let lifecycle = lil_core::Lifecycle::new(clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);
     let dispatcher = lil_core::tools::Dispatcher::new(
         reg,
-        PipelineHooks::plan2(),
+        hooks,
         states.clone(),
         events,
         hub.clone(),
@@ -923,7 +943,26 @@ fn direct(
         clock,
         lifecycle,
     );
-    (dispatcher, states, hub)
+    (dispatcher, ClosesStates(states), hub)
+}
+
+/// A direct dispatcher's state registry, closed when this drops. A test binds it after its
+/// `TestEnv`, so it drops first: no state database is still open (a running job's task can
+/// outlive the test's body) when the env removes its folder.
+struct ClosesStates(Arc<lil_core::state::StateRegistry>);
+
+impl std::ops::Deref for ClosesStates {
+    type Target = Arc<lil_core::state::StateRegistry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ClosesStates {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// `ws` as a resolved workspace: its canonical path without `\\?\`, and its id.
@@ -1297,8 +1336,15 @@ fn destructive_job_tool() -> Arc<dyn lil_core::tools::Tool> {
 }
 
 /// A dispatcher over `env` with the test tools, `x.destructive_job`, the `test.job` handler
-/// and the confirm stage of a [`lil_core::confirm::Confirm`] (no app connected yet).
-fn confirming(env: &TestEnv) -> (lil_core::tools::Dispatcher, Arc<lil_core::confirm::Confirm>) {
+/// and the confirm stage of a [`lil_core::confirm::Confirm`] (no app connected yet), and its
+/// state registry.
+fn confirming(
+    env: &TestEnv,
+) -> (
+    lil_core::tools::Dispatcher,
+    Arc<lil_core::confirm::Confirm>,
+    ClosesStates,
+) {
     use lil_core::confirm::{
         AgentConfirm, Confirm, McpConfirmation, NoNotificationPath, UiPresence,
     };
@@ -1352,12 +1398,20 @@ fn confirming(env: &TestEnv) -> (lil_core::tools::Dispatcher, Arc<lil_core::conf
         ..PipelineHooks::plan2()
     };
     let lifecycle = lil_core::Lifecycle::new(clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);
-    let dispatcher =
-        lil_core::tools::Dispatcher::new(reg, hooks, states, events, hub, ids, clock, lifecycle);
+    let dispatcher = lil_core::tools::Dispatcher::new(
+        reg,
+        hooks,
+        states.clone(),
+        events,
+        hub,
+        ids,
+        clock,
+        lifecycle,
+    );
     dispatcher
         .jobs()
         .register(Arc::new(TestJobHandler::new(gates)));
-    (dispatcher, confirm)
+    (dispatcher, confirm, ClosesStates(states))
 }
 
 fn ui_session() -> Arc<lil_core::session::Session> {
@@ -1434,7 +1488,7 @@ async fn job_count(d: &lil_core::tools::Dispatcher) -> usize {
 #[tokio::test] // spec: CORE-146, ARCH-052, ARCH-055, QA-016
 async fn job_retry_of_a_confirm_tool_is_pending_and_runs_once() {
     let env = TestEnv::new();
-    let (d, confirm) = confirming(&env);
+    let (d, confirm, _states) = confirming(&env);
     let made = d
         .call(
             ui_session(),
@@ -1487,7 +1541,7 @@ async fn job_retry_of_a_confirm_tool_is_pending_and_runs_once() {
 #[tokio::test] // spec: CORE-128, CORE-146, ARCH-052
 async fn job_retry_of_an_interrupted_job_with_side_effects_needs_a_confirmation() {
     let env = TestEnv::new();
-    let (d, confirm) = confirming(&env);
+    let (d, confirm, _states) = confirming(&env);
     let mut ids = Vec::new();
     // A job is retried once (Appendix G): the third is yours to retry.
     for (n, external) in [false, true, true].into_iter().enumerate() {
@@ -1556,4 +1610,262 @@ fn app_method_errors_are_recent_errors() {
         .find(|e| e["code"] == "caller.not_allowed")
         .unwrap_or_else(|| panic!("the app/* error is not a recent error: {recent}"));
     assert_eq!(row["last_tool"], "app/caps.set", "{row}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spans (QA-107, PDF-R5; Appendix M "Spans").
+// ---------------------------------------------------------------------------------------------
+
+/// A client of `events` subscribed to the `diagnostics` topic: what it receives.
+async fn diagnostics_feed(
+    events: &lil_core::events::EventBus,
+) -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    events.attach(7, tx);
+    events
+        .subscribe(
+            7,
+            &["diagnostics".to_string()],
+            &std::collections::BTreeMap::new(),
+        )
+        .await;
+    rx
+}
+
+/// The next `diagnostics` event `rx` receives (failure deadline 30 s), as `(data, span)`.
+async fn next_diagnostic(rx: &mut tokio::sync::mpsc::Receiver<String>) -> (Value, Value) {
+    let line = tokio::time::timeout(DEADLINE, rx.recv())
+        .await
+        .expect("an event in time")
+        .expect("the bus is open");
+    let message: Value = serde_json::from_str(&line).unwrap();
+    let params = &message["params"];
+    (params["data"].clone(), params["span"].clone())
+}
+
+/// The `diagnostics` events before the `error` of a call of an unknown tool, made now: the
+/// bus delivers in order, so these are all that was published before it.
+async fn before_a_marker(
+    d: &lil_core::tools::Dispatcher,
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+) -> Vec<Value> {
+    let out = d
+        .call(
+            direct_session(None),
+            call_params("no.marker", json!({}), None),
+        )
+        .await;
+    assert_eq!(code_of(&out), "tool.unknown");
+    let mut before = Vec::new();
+    loop {
+        let (data, _) = next_diagnostic(rx).await;
+        if data["kind"] == "error" && data["tool"] == "no.marker" {
+            return before;
+        }
+        before.push(data);
+    }
+}
+
+/// `d`'s error sink: the core's diagnostics, over `env`. Its store closes when the returned
+/// guard drops (bound after the `TestEnv`, as [`ClosesStates`] is).
+fn wire_diagnostics(env: &TestEnv, d: &lil_core::tools::Dispatcher) -> ClosesStore {
+    use lil_core::diagnostics::{Diagnostics, DiagnosticsSources, STORE_FILE, Store};
+    let clock: Arc<dyn lil_platform::Clock> = FakeClock::new();
+    let diagnostics = Diagnostics::new(
+        env.env.clone(),
+        clock.clone(),
+        d.events().clone(),
+        DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock),
+    );
+    d.set_error_sink(diagnostics.clone());
+    ClosesStore(diagnostics)
+}
+
+/// Closes the diagnostics' store when it drops ([`wire_diagnostics`]).
+struct ClosesStore(Arc<lil_core::diagnostics::Diagnostics>);
+
+impl Drop for ClosesStore {
+    fn drop(&mut self) {
+        self.0.store().close();
+    }
+}
+
+/// A read that waits `secs` seconds and does not wait by design.
+fn sleeps() -> Arc<dyn lil_core::tools::Tool> {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct Secs {
+        secs: u64,
+    }
+    #[derive(serde::Serialize, schemars::JsonSchema)]
+    struct Nothing {}
+    lil_core::tools::typed_tool(
+        "rec.sleep",
+        "A read that sleeps.",
+        lil_protocol::EffectClass::Read,
+        "test",
+        |_ctx, args: Secs| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(args.secs)).await;
+                Ok((Nothing {}, "slept".to_string()))
+            })
+        },
+    )
+}
+
+/// Makes the call `params`, during which the fake clock moves on by `by`. A call opens its span
+/// at its start, before its first await, and runs its pipeline in a task of its own, which a
+/// current-thread test runtime doesn't run until the test awaits. So after one poll the span
+/// is open and nothing has run in it, and the advance falls inside the span alone, however
+/// slow the machine is.
+async fn call_lasting(
+    d: &lil_core::tools::Dispatcher,
+    params: lil_protocol::ToolCallParams,
+    clock: &FakeClock,
+    by: Duration,
+) -> lil_protocol::Outcome<lil_protocol::ToolOutput> {
+    use std::task::Poll;
+    let mut call = std::pin::pin!(d.call(direct_session(None), params));
+    let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    assert!(
+        first.is_pending(),
+        "the call ended before it was polled again"
+    );
+    clock.advance(by);
+    call.await
+}
+
+/// `job.wait` waits by design: past the 5 s budget of a tool call it publishes no
+/// `slow_operation`, where a call that doesn't wait by design does. Only the fake clock
+/// decides how long a call took ([`call_lasting`]).
+#[tokio::test] // spec: QA-107
+async fn a_job_wait_past_the_budget_publishes_no_slow_operation() {
+    use lil_core::tools::{TestGates, TestJobHandler};
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _states, _hub) = direct_with(
+        &env,
+        vec![sleeps()],
+        lil_core::tools::PipelineHooks::plan2(),
+        clock.clone(),
+    );
+    d.jobs()
+        .register(Arc::new(TestJobHandler::new(Arc::new(TestGates::new()))));
+    let _diagnostics = wire_diagnostics(&env, &d);
+    let mut feed = diagnostics_feed(d.events()).await;
+    let watchdog = tokio::spawn(lil_core::events::span::watch_span_budgets(
+        d.events().clone(),
+    ));
+    // Each long call below takes 40 s on the fake clock, well past the 5 s budget; every
+    // other call takes none.
+    let long = Duration::from_secs(40);
+    let made = d
+        .call(
+            direct_session(None),
+            call_params(
+                "test.job",
+                json!({"lane": "cpu", "gated": true}),
+                Some("job"),
+            ),
+        )
+        .await;
+    let id = ok_of(&made)["job"]["job_id"].as_str().unwrap().to_string();
+    let waited = call_lasting(
+        &d,
+        call_params("job.wait", json!({"job_id": id, "timeout_s": 1}), None),
+        &clock,
+        long,
+    )
+    .await;
+    assert_eq!(ok_of(&waited)["done"], false, "the gated job still runs");
+    let before = before_a_marker(&d, &mut feed).await;
+    assert!(before.is_empty(), "job.wait has no budget: {before:?}");
+
+    // The control: a call that doesn't wait by design, as long, reports once.
+    let slept = call_lasting(
+        &d,
+        call_params("rec.sleep", json!({"secs": 0}), None),
+        &clock,
+        long,
+    )
+    .await;
+    ok_of(&slept);
+    let (data, span) = next_diagnostic(&mut feed).await;
+    assert_eq!(data["kind"], "slow_operation", "{data}");
+    assert_eq!(data["span_kind"], "server", "{data}");
+    assert_eq!(
+        data["span"], span["id"],
+        "published in its own span: {span}"
+    );
+    let before = before_a_marker(&d, &mut feed).await;
+    assert!(before.is_empty(), "once: {before:?}");
+    watchdog.abort();
+    let cancelled = d
+        .call(
+            direct_session(None),
+            call_params("job.cancel", json!({"job_id": id}), Some("cancel")),
+        )
+        .await;
+    ok_of(&cancelled);
+    assert_eq!(job_done(&d, &id).await["status"], "cancelled");
+}
+
+/// Estimates every call by panicking: the pipeline itself panics, outside the tool.
+struct PanickingEstimate;
+
+impl lil_core::tools::EstimateStage for PanickingEstimate {
+    fn estimate(
+        &self,
+        _d: &lil_protocol::ToolDescriptor,
+        _args: &Value,
+        _s: &lil_core::tools::Settings,
+    ) -> lil_core::tools::Estimate {
+        panic!("the estimate stage panicked")
+    }
+}
+
+/// A call's final status reaches its error event: a failed call's `error` and a panicked
+/// tool's or pipeline's `core.bug` are published in the call's span, ended `error`.
+#[tokio::test] // spec: QA-107, QA-012
+async fn a_failed_or_panicked_calls_error_event_carries_its_span_ended_error() {
+    let env = TestEnv::new();
+    let (d, _states, _hub) = direct(&env, Vec::new());
+    let _diagnostics = wire_diagnostics(&env, &d);
+    let mut feed = diagnostics_feed(d.events()).await;
+    for (tool, code) in [("no.such_tool", "tool.unknown"), ("test.panic", "core.bug")] {
+        let out = d
+            .call(direct_session(None), call_params(tool, json!({}), None))
+            .await;
+        assert_eq!(code_of(&out), code);
+        let (data, span) = next_diagnostic(&mut feed).await;
+        assert_eq!(
+            (&data["kind"], &data["code"]),
+            (&json!("error"), &json!(code))
+        );
+        assert_eq!(span["kind"], "server", "{span}");
+        assert_eq!(span["status"], "error", "{span}");
+    }
+    drop(d);
+
+    // The pipeline itself panics (its estimate stage): the same, from the dispatcher's own
+    // catch.
+    let hooks = lil_core::tools::PipelineHooks {
+        estimate: Arc::new(PanickingEstimate),
+        ..lil_core::tools::PipelineHooks::plan2()
+    };
+    let (d, _states, _hub) = direct_with(&env, Vec::new(), hooks, FakeClock::new());
+    let _diagnostics = wire_diagnostics(&env, &d);
+    let mut feed = diagnostics_feed(d.events()).await;
+    let out = d
+        .call(
+            direct_session(None),
+            call_params("test.echo", json!({"text": "x"}), None),
+        )
+        .await;
+    assert_eq!(code_of(&out), "core.bug");
+    let (data, span) = next_diagnostic(&mut feed).await;
+    assert_eq!(data["code"], "core.bug", "{data}");
+    assert_eq!(span["kind"], "server", "{span}");
+    assert_eq!(span["status"], "error", "{span}");
 }

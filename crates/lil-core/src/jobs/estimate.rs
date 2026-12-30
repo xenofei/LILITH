@@ -104,7 +104,7 @@ impl Estimator {
         let rows = match self.telemetry.history(kind, key, HISTORY_NEWEST).await {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::warn!(kind, key, error = %e.message, "the estimator's history can't be read");
+                tracing::info!(kind, key, error = %e.message, "the estimator's history can't be read");
                 Vec::new()
             }
         };

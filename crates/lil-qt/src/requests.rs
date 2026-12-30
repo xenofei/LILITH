@@ -17,6 +17,9 @@
 //! bodies carry `data: {sent, reason}` (`not_connected`, `closed`, `workspace_changed`), which the
 //! panels' words choose by, never by the message.
 //!
+//! The core never writes the name of a project, an asset, a collection or a file into an error's
+//! message (`ErrorBody::about`): [`named`] puts it before the message, from the error's data.
+//!
 //! [`ShownWorkspace`] is the workspace each `Core.call` and `Core.appCall` is bound to.
 //!
 //! Qt-free: the bridge's `Core` owns one, on the GUI thread.
@@ -129,6 +132,65 @@ impl ShownWorkspace {
     }
 }
 
+/// The core's `error` as the panels show it: its message after the name its data holds, such as
+/// "Asset sketchbook/crane: There is no such asset …", unless the message says it already.
+pub fn named(mut error: ErrorBody) -> ErrorBody {
+    let name = |key: &str| {
+        let name = error.data.as_ref()?.get(key)?.as_str()?;
+        (!name.is_empty() && !says(&error.message, name)).then(|| name.to_string())
+    };
+    // The ref the error is about: an input or a pin of the asset, or the one the call gave.
+    let given = name("ref");
+    let link = given
+        .as_ref()
+        .map_or_else(String::new, |r| format!(" ({r})"));
+    let what = match (name("project"), name("asset_id")) {
+        (Some(project), Some(asset)) => format!("Asset {project}/{asset}{link}"),
+        (None, Some(asset)) => format!("Asset {asset}{link}"),
+        (Some(project), None) => format!("Project {project}"),
+        (None, None) => match (name("collection"), name("file")) {
+            (Some(collection), _) => format!("\u{201c}{collection}\u{201d}"),
+            (None, Some(file)) => file,
+            (None, None) => match given {
+                Some(given) => format!("Ref {given}"),
+                None => return error,
+            },
+        },
+    };
+    error.message = format!("{what}: {}", error.message);
+    error
+}
+
+/// Whether `text` holds `name` as a word of its own: a project "art" isn't named by "part" or
+/// "art-old".
+fn says(text: &str, name: &str) -> bool {
+    let inside = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].ends_with(inside) && !text[at + name.len()..].starts_with(inside)
+    })
+}
+
+/// What a log line says of a call's error or of its pending confirmation, from the JSON the
+/// panels get: ids only. The whole JSON names projects, assets and collections, and in one
+/// string the shareable bundle can't number them (Appendix M "Bundles and the redaction
+/// preview").
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct Logged {
+    /// The error's code; empty for a pending call.
+    pub code: String,
+    /// The call's trace id; empty for a pending call.
+    pub trace_id: String,
+    /// The pending confirmation's id; empty for an error.
+    pub confirmation_id: String,
+}
+
+impl Logged {
+    pub fn of(json: &str) -> Logged {
+        serde_json::from_str(json).unwrap_or_default()
+    }
+}
+
 /// The error result for a call the core couldn't take or finish (module docs). `trace_id` is
 /// the call's.
 pub fn client_error(e: &ClientError, trace_id: &str) -> ErrorBody {
@@ -189,6 +251,81 @@ mod tests {
         assert!(r.cancel(&id).is_none(), "cancelled already");
         // Its outcome, arriving late, is dropped.
         assert!(r.finish(&id).is_none());
+    }
+
+    /// The core keeps names out of its messages (QA-084), so the panels' words name what the
+    /// call was about from the error's data, once, whatever else the data holds.
+    #[test] // spec: APP-028, QA-084
+    fn an_error_is_shown_with_the_name_its_data_holds() {
+        let shown = |message: &str, data| {
+            named(ErrorBody::new(&CORE_UNREACHABLE, message, "tr_1").about(data)).message
+        };
+        let both = json!({"project": "sketchbook", "asset_id": "crane"});
+        assert_eq!(
+            shown("No such asset.", both.clone()),
+            "Asset sketchbook/crane: No such asset."
+        );
+        assert_eq!(
+            shown("Not collected: sketchbook/crane", both),
+            "Not collected: sketchbook/crane",
+            "said already"
+        );
+        assert_eq!(
+            shown(
+                "It was needed for an input of an asset.",
+                json!({"project": "sketchbook", "asset_id": "crane", "ref": "kite@1.0.0"})
+            ),
+            "Asset sketchbook/crane (kite@1.0.0): It was needed for an input of an asset."
+        );
+        assert_eq!(
+            shown("This is not a valid ref.", json!({"ref": "crane@1.0.0"})),
+            "Ref crane@1.0.0: This is not a valid ref."
+        );
+        assert_eq!(
+            shown("Taken.", json!({"project": "harbor"})),
+            "Project harbor: Taken."
+        );
+        assert_eq!(
+            shown("Taken.", json!({"collection": "Mood", "id": "x"})),
+            "\u{201c}Mood\u{201d}: Taken."
+        );
+        assert_eq!(shown("Busy.", json!({"project": 7, "why": "x"})), "Busy.");
+        // Only a word of its own is the name.
+        for message in [
+            "It can't start: part of it is gone.",
+            "Not in art-old or art_2.",
+        ] {
+            assert_eq!(
+                shown(message, json!({"project": "art"})),
+                format!("Project art: {message}")
+            );
+        }
+        assert_eq!(
+            shown("Not in `art`.", json!({"project": "art"})),
+            "Not in `art`."
+        );
+    }
+
+    /// A log line says which error or confirmation it was, and nothing of what the call named.
+    #[test] // spec: QA-084
+    fn a_logged_call_holds_its_ids_alone() {
+        let error = named(
+            ErrorBody::new(&CORE_UNREACHABLE, "Taken.", "tr_1").about(json!({"project": "art"})),
+        );
+        let logged = Logged::of(&serde_json::to_string(&error).unwrap());
+        assert_eq!(
+            (&*logged.code, &*logged.trace_id, &*logged.confirmation_id),
+            (CORE_UNREACHABLE.code, "tr_1", "")
+        );
+        let pending = json!({"confirmation_id": "c_1", "retry_token": "rt", "covers": ["cap"]});
+        assert_eq!(
+            Logged::of(&pending.to_string()),
+            Logged {
+                confirmation_id: "c_1".to_string(),
+                ..Logged::default()
+            }
+        );
+        assert_eq!(Logged::of("no JSON"), Logged::default());
     }
 
     #[test] // spec: APP-028

@@ -16,16 +16,21 @@ use std::sync::Arc;
 use lil_platform::fs::Probe;
 use lil_platform::{Clock, IdSource};
 
+use lil_protocol::codes;
+use serde_json::json;
+
 use super::failpoints::FailPoints;
 use super::fsops;
 use super::order::list_with;
 use super::paths::{WsPath, path_key};
 use super::trash::{
-    DAY, PAYLOAD, RECORD, RestoreRewrite, TRASH_DIR, TRASH_KEEP_DAYS, TrashRecord, claimed_payload,
-    drop_empty_entry, drop_rewritten_entry, entries, is_entry_id, parse_rfc3339, purge_entry,
-    refuse_link_at, refuse_linked_trash, remove_if_empty, restore_name,
+    DAY, PAYLOAD, PURGE, RECORD, RestoreRewrite, TRASH_DIR, TRASH_KEEP_DAYS, TrashRecord,
+    claimed_payload, clear_husks, drop_empty_entry, drop_rewritten_entry, entries, is_entry_id,
+    parse_rfc3339, purge_entry, refuse_link_at, refuse_linked_trash, remove_if_empty, report_husks,
+    restore_name,
 };
 use super::write::{Seen, StoreError, blocking, link_refused, read_all, see};
+use crate::events::{Op, PlacedSink};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -49,6 +54,8 @@ pub struct Personal {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdSource>,
     probe: Arc<dyn Probe>,
+    /// Where a background failure is reported ([`Personal::with_diagnostics`]).
+    diagnostics: PlacedSink,
 }
 
 impl Personal {
@@ -64,11 +71,25 @@ impl Personal {
             clock,
             ids,
             probe,
+            diagnostics: PlacedSink::default(),
         }
+    }
+
+    /// This folder reporting its background failures to `diagnostics` (the core's route, at
+    /// `process:lil-core`).
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: PlacedSink) -> Personal {
+        self.diagnostics = diagnostics;
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Where a background failure is reported ([`Personal::with_diagnostics`]).
+    pub fn diagnostics(&self) -> &PlacedSink {
+        &self.diagnostics
     }
 
     pub fn probe(&self) -> &Arc<dyn Probe> {
@@ -290,17 +311,24 @@ impl Personal {
     }
 
     /// The personal trash entries, oldest first (entries whose record can't be read aren't
-    /// listed, and are never purged).
+    /// listed, and are never purged; nor are entries being purged, which can't be restored).
     ///
     /// # Errors
     /// `store.io` when the trash can't be listed.
     pub async fn trash_list(&self) -> Result<Vec<TrashRecord>, StoreError> {
-        Ok(self.found().await?.into_iter().map(|e| e.record).collect())
+        Ok(self
+            .found()
+            .await?
+            .into_iter()
+            .filter(|e| !e.purging)
+            .map(|e| e.record)
+            .collect())
     }
 
     async fn found(&self) -> Result<Vec<super::trash::Entry>, StoreError> {
         let (root, probe) = (self.root.clone(), self.probe.clone());
-        blocking(move || entries(&root, probe.as_ref()))
+        let sink = self.diagnostics.clone();
+        blocking(move || entries(&root, probe.as_ref(), &sink))
             .await
             .map_err(|e| StoreError::io(&Personal::trash_rel(), &e))
     }
@@ -330,6 +358,7 @@ impl Personal {
         self.found()
             .await?
             .into_iter()
+            .filter(|e| !e.purging)
             .find(|e| {
                 e.dir
                     .file_name()
@@ -470,8 +499,21 @@ impl Personal {
             None => drop_empty_entry(&dir, &day),
         })
         .await;
+        if cleaned.is_ok() {
+            self.diagnostics.passed(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("trash.restore.drop_record"),
+            );
+        }
         if let Err(e) = cleaned {
             tracing::warn!(entry = %entry_id, error = %e, "a restored trash entry's record stays");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("trash.restore.drop_record"),
+                &format!("A personal resource came back from the trash, but its trash entry's record couldn't be removed: {e}"),
+                json!({"entry": entry_id}),
+            );
         }
         tracing::info!(path = %rel, entry = %entry_id, "a personal resource restored from the trash");
         Ok(rel)
@@ -486,11 +528,22 @@ impl Personal {
     pub async fn maintenance(&self, now_utc: i64) -> Result<Vec<String>, StoreError> {
         let mut purged = Vec::new();
         for entry in self.found().await? {
+            let record = self
+                .diagnostics
+                .file(&entry.dir.join(super::trash::RECORD).to_string_lossy());
             let Some(due) = parse_rfc3339(&entry.record.purge_after) else {
                 tracing::warn!(entry = %entry.dir.display(), "a trash entry whose purge_after can't be read is kept");
+                let diagnostics = record;
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("trash.read_purge_date"),
+                    "A personal trash entry's record has a purge date that can't be read, so the entry is kept.",
+                    json!({"entry": entry.record.entry_id}),
+                );
                 continue;
             };
-            if now_utc < due {
+            record.passed(&codes::STORE_FILE_UNUSABLE, Op::of("trash.read_purge_date"));
+            if now_utc < due && !entry.purging {
                 continue;
             }
             let (dir, day) = (entry.dir.clone(), entry.day.clone());
@@ -501,14 +554,34 @@ impl Personal {
             .await;
             match purge {
                 Ok(()) => {
+                    self.diagnostics.settled(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(PURGE, &entry.record.entry_id),
+                    );
                     tracing::info!(entry = %entry.record.entry_id, "personal trash entry purged");
                     purged.push(entry.record.entry_id.clone());
                 }
                 Err(e) => {
                     tracing::warn!(entry = %entry.dir.display(), error = %e, "a personal trash entry couldn't be purged; the next run tries again");
+                    let diagnostics = &self.diagnostics;
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(PURGE, &entry.record.entry_id),
+                        &format!("A personal trash entry past its date couldn't be removed; the next upkeep tries again: {e}"),
+                        json!({"entry": entry.record.entry_id}),
+                    );
                 }
             }
         }
+        // Entry folders an earlier purge left with neither record nor payload.
+        let husks = {
+            let (root, probe) = (self.root.clone(), self.probe.clone());
+            crate::write_gate::writing(blocking(move || {
+                clear_husks(&root, probe.as_ref(), now_utc)
+            }))
+            .await
+        };
+        report_husks(&self.diagnostics, husks);
         Ok(purged)
     }
 

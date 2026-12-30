@@ -8,7 +8,9 @@
 //! engine-process layer (`hw`, `job_object`, `engine_spawn`), the desktop (`desktop`: toasts,
 //! the AUMID shortcut, the handlers, fullscreen, the foreground and the power request; and its
 //! fake, `desktop_fake`), Windows Hello for the reviewer key (`hello`), the shared log setup
-//! (`logs`) and the ComfyUI inbox's output-folder scan and watch (`output_watch`).
+//! (`logs`), the timing lines a failed test prints (`timing`), the ComfyUI inbox's output-folder
+//! scan and watch (`output_watch`), and the one rule that takes the profile folder and every
+//! local path out of a line (`path_text`).
 
 mod classes;
 pub mod clock;
@@ -33,6 +35,7 @@ pub mod logs;
 pub mod named_mutex;
 pub mod names;
 pub mod output_watch;
+pub mod path_text;
 pub mod paths;
 pub mod pipe;
 mod power;
@@ -43,6 +46,7 @@ mod shortcut;
 pub mod sid;
 pub mod sockets;
 pub mod sqlite_files;
+pub mod timing;
 mod toast;
 pub mod volume;
 pub mod watcher;
@@ -58,7 +62,7 @@ pub use fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
 pub use guard::{RealLocations, arm_test_guard, check_workspace, parse_registered_workspaces};
 pub use ids::{IdSource, RandomIds};
 pub use process_env::{
-    BUILD_CHANNEL, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, ENV_TEST_IDLE_SECS, ENV_TEST_PARENT_PID,
-    ENV_TEST_ROOT, TEST_PIPE_SID, TestOverrides,
+    BUILD_CHANNEL, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, ENV_TEST_GIT_VERSIONS, ENV_TEST_IDLE_SECS,
+    ENV_TEST_PARENT_PID, ENV_TEST_ROOT, TEST_PIPE_SID, TestOverrides,
 };
 pub use volume::{SystemVolumeResolver, VolumeResolver, volume_root};
