@@ -1202,8 +1202,8 @@ pub(crate) fn escape_controls(s: &str) -> String {
 }
 
 /// Plain-language lines for reports: one line per blocker, then one per warning, then one that
-/// counts what only moved and one for each file that tests went to. Control characters in paths and lines are escaped
-/// ([`escape_controls`]).
+/// counts what only moved and one for each file that tests went to. Control characters in paths
+/// and lines are escaped ([`escape_controls`]).
 pub fn render_plain(v: &Verdict) -> String {
     let mut lines = Vec::new();
     if v.is_clean() {

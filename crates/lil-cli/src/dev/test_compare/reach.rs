@@ -190,7 +190,7 @@ fn joined(from: &str, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{CLEAN, STAYS, said};
+    use super::super::tests::{CLEAN, STAYS, report, said};
 
     const WORKS: &str = "#[test]\nfn works() {\n    assert!(two());\n}\n";
 
@@ -422,6 +422,135 @@ mod tests {
             ),
             CLEAN
         );
+    }
+
+    /// What the report says when these files change and `path`, with two tests, doesn't.
+    fn beside(path: &str, old: &[(&str, &str)], new: &[(&str, &str)]) -> String {
+        let text = format!("{STAYS}\n{WORKS}");
+        said(&[&[(path, text.as_str())], old].concat(), new)
+    }
+
+    #[test] // spec: QA-021
+    fn an_untouched_file_that_nothing_leads_to_any_more_is_a_warning() {
+        let manifest = |more: &str| format!("[package]\nname = \"x\"\n{more}");
+        let off = manifest("[[test]]\nname = \"b\"\ntest = false\n");
+        let no_harness = manifest("[[test]]\nname = \"b\"\nharness = false\n");
+        for (path, old, new) in [
+            // Its `mod` line went, or the one of the file that leads there.
+            (
+                "src/part.rs",
+                &[("src/lib.rs", "mod part;\n")][..],
+                &[("src/lib.rs", "\n")][..],
+            ),
+            (
+                "src/a/part.rs",
+                &[("src/lib.rs", "mod a;\n"), ("src/a.rs", "mod part;\n")],
+                &[("src/lib.rs", "// mod a;\n")],
+            ),
+            // The manifest leaves its program out.
+            ("tests/b.rs", &[], &[("Cargo.toml", &off)]),
+            ("tests/b.rs", &[], &[("Cargo.toml", &no_harness)]),
+        ] {
+            assert_eq!(
+                beside(path, old, new),
+                format!(
+                    "Warning: no `mod` line leads from a crate or test root to `{path}`, so its 2 tests may never run"
+                )
+            );
+        }
+        // A file without a test loses nothing.
+        let old = [
+            ("src/lib.rs", "mod part;\n"),
+            ("src/part.rs", "pub fn a() {}\n"),
+        ];
+        assert_eq!(said(&old, &[("src/lib.rs", "\n")]), CLEAN);
+    }
+
+    #[test] // spec: QA-021
+    fn an_untouched_file_whose_mod_line_gets_a_cfg_is_a_warning() {
+        let path = "src/a/part.rs";
+        let now_under = |cfg: &str| {
+            format!(
+                "Warning: tests in `{path}` now stand under `{cfg}`, which they didn't before: stays, works"
+            )
+        };
+        let leads = ("src/a.rs", "mod part;\n");
+        for new in [
+            ("src/a.rs", "#[cfg(any())]\nmod part;\n"),
+            ("src/lib.rs", "#[cfg(any())]\nmod a;\n"),
+        ] {
+            assert_eq!(
+                beside(path, &[("src/lib.rs", "mod a;\n"), leads], &[new]),
+                now_under("cfg(any())")
+            );
+        }
+        // Two programs take it up, one of them under a condition: only that one is left.
+        let main = ("src/main.rs", "#[cfg(windows)]\nmod a;\n");
+        assert_eq!(
+            beside(
+                path,
+                &[("src/lib.rs", "mod a;\n"), main, leads],
+                &[("src/lib.rs", "\n")]
+            ),
+            now_under("cfg(windows)")
+        );
+        // A `cfg(test)`, or one that goes, is no loss.
+        for (old, new) in [
+            ("mod a;\n", "#[cfg(test)]\nmod a;\n"),
+            ("#[cfg(any())]\nmod a;\n", "mod a;\n"),
+        ] {
+            assert_eq!(
+                beside(path, &[("src/lib.rs", old), leads], &[("src/lib.rs", new)]),
+                CLEAN
+            );
+        }
+    }
+
+    #[test] // spec: QA-021
+    fn an_untouched_file_that_another_file_takes_up_is_no_warning() {
+        let elsewhere = "#[path = \"part.rs\"]\nmod renamed;\n";
+        assert_eq!(
+            beside(
+                "src/part.rs",
+                &[
+                    ("src/lib.rs", "mod part;\nmod other;\n"),
+                    ("src/other.rs", "\n")
+                ],
+                &[("src/lib.rs", "mod other;\n"), ("src/other.rs", elsewhere)],
+            ),
+            CLEAN
+        );
+    }
+
+    /// No changed file holds a test here.
+    #[test] // spec: QA-021
+    fn a_change_of_one_mod_line_is_judged_in_a_repository() {
+        assert_eq!(
+            report(
+                &[("src/lib.rs", "mod part;\n"), ("src/part.rs", STAYS)],
+                &[("src/lib.rs", "// mod part;\n")],
+            ),
+            "Warning: no `mod` line leads from a crate or test root to `src/part.rs`, so its 1 tests may never run"
+        );
+    }
+
+    #[test] // spec: QA-021
+    fn an_untouched_qml_file_that_no_cmake_list_takes_up_any_more_is_a_warning() {
+        let path = "ui/tst_a.qml";
+        let test = "TestCase {\n    function test_a() {\n        verify(true)\n    }\n}\n";
+        let list = (
+            "ui/CMakeLists.txt",
+            "lil_qml_test(a tst_a.qml)\nlil_qml_test(b tst_b.qml)\n",
+        );
+        assert_eq!(
+            said(
+                &[(path, test), list],
+                &[(list.0, "lil_qml_test(b tst_b.qml)\n")]
+            ),
+            format!("Warning: no CMake list takes up `{path}`, so its 1 tests may never run")
+        );
+        let glob = "file(GLOB all ${CMAKE_CURRENT_SOURCE_DIR}/tst_*.qml)\n";
+        assert_eq!(said(&[(path, test), list], &[(list.0, glob)]), CLEAN);
     }
 
     #[test] // spec: QA-021

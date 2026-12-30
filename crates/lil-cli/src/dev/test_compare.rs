@@ -18,16 +18,17 @@
 //! **Whether a test still runs** is told from the text: the conditions it stands under
 //! ([`conditions`]: on itself, the modules around it, its file and the `mod` lines that lead
 //! there), whether anything leads to its file ([`reach`]), and whether it stands in a macro call
-//! or a block. `proptest!` is the one macro known to run its tests.
+//! or a block. `proptest!` is the one macro known to run its tests. The first two are looked at
+//! for the files that the change doesn't touch as well: a `mod` line, a manifest or a CMake list
+//! elsewhere decides them ([`add_untouched`]).
 //!
 //! **What this doesn't show:** whether a condition holds; whether a helper, a constant or a
-//! setting around the test means something else at its new place; that one of several programs
-//! that share a file no longer takes it up; and a test in a file that the change doesn't touch,
-//! whose `mod` line went or got a condition. See [`reach`] for what it doesn't follow.
+//! setting around the test means something else at its new place; and that one of several programs
+//! that share a file no longer takes it up. See [`reach`] for what it doesn't follow.
 
 mod reach;
 
-use super::fix_check::{Lexed, git, lex, texts_at};
+use super::fix_check::{Lexed, Texts, git, lex, texts_at};
 use anyhow::{Context, Result, bail};
 use reach::Ways;
 use std::collections::{BTreeSet, HashMap};
@@ -58,6 +59,8 @@ pub(super) struct Tests {
     pub found: Vec<TestFn>,
     /// The files with a test that couldn't be read for certain.
     pub unread: Vec<String>,
+    /// The files read, repo-relative.
+    pub files: BTreeSet<String>,
     /// How each file that runs is reached at that commit; `None` when nobody looked.
     pub ways: Option<Ways>,
 }
@@ -96,6 +99,7 @@ pub(super) fn tests_in(path: &str, text: &str) -> Tests {
     Tests {
         found,
         unread: if all_read { vec![] } else { vec![path.into()] },
+        files: BTreeSet::from([path.into()]),
         ways: None,
     }
 }
@@ -145,9 +149,10 @@ pub(super) fn changed_tests(repo: &Path, base: &str, head: &str) -> Result<(Test
         let mut all = Tests::default();
         for (path, blob) in files {
             let text = texts.get(blob).and_then(Option::as_deref);
-            let tests = tests_in(path, text.with_context(|| format!("no text for {blob}"))?);
-            all.found.extend(tests.found);
-            all.unread.extend(tests.unread);
+            all.add(tests_in(
+                path,
+                text.with_context(|| format!("no text for {blob}"))?,
+            ));
         }
         Ok(all)
     };
@@ -157,12 +162,41 @@ pub(super) fn changed_tests(repo: &Path, base: &str, head: &str) -> Result<(Test
 /// What became of the tests between the merge base of `base` and `head`, and `head`.
 pub(super) fn compared(repo: &Path, base: &str, head: &str) -> Result<Compared> {
     let (mut old, mut new) = changed_tests(repo, base, head)?;
-    if !old.found.is_empty() {
-        let merge_base = git(repo, &["merge-base", base, head])?;
-        old.ways = Some(ways_at(repo, String::from_utf8_lossy(&merge_base).trim())?);
-        new.ways = Some(ways_at(repo, head)?);
-    }
+    let merge_base = git(repo, &["merge-base", base, head])?;
+    old.ways = Some(ways_at(repo, String::from_utf8_lossy(&merge_base).trim())?);
+    new.ways = Some(ways_at(repo, head)?);
+    add_untouched(&mut old, &mut new, &|paths| texts_of(repo, head, paths))?;
     Ok(compare(&old, &new))
+}
+
+/// Adds, on both sides, the tests of the files that the change doesn't touch but that it leaves
+/// without a way, or with new conditions on it; `read` gives texts at the head.
+fn add_untouched(
+    old: &mut Tests,
+    new: &mut Tests,
+    read: &dyn Fn(&[&str]) -> Result<Texts>,
+) -> Result<()> {
+    let (Some(before), Some(after)) = (&old.ways, &new.ways) else {
+        return Ok(());
+    };
+    let lost = |(path, was): &(&String, &Vec<_>)| {
+        let is = after.get(*path);
+        is.is_none_or(|is| !new_conditions(was, is).is_empty())
+            && !old.files.contains(*path)
+            && !new.files.contains(*path)
+            && (path.ends_with(".rs") || is_qml_test(path))
+    };
+    let lost: BTreeSet<&str> = before
+        .iter()
+        .filter(lost)
+        .map(|(p, _)| p.as_str())
+        .collect();
+    for (path, text) in read(&Vec::from_iter(lost))? {
+        let text = text.unwrap_or_default();
+        old.add(tests_in(&path, &text));
+        new.add(tests_in(&path, &text));
+    }
+    Ok(())
 }
 
 /// The ways to the files that run at the commit `rev` ([`reach`]).
@@ -171,12 +205,15 @@ fn ways_at(repo: &Path, rev: &str) -> Result<Ways> {
     let listed = String::from_utf8_lossy(&listed);
     // A name with a line break can't be asked for below.
     let files = listed.split('\0').filter(|f| !f.contains('\n')).collect();
-    reach::ways(&files, &|paths| {
-        let object = |path: &str| format!("{rev}:{path}");
-        let mut texts = texts_at(repo, &Vec::from_iter(paths.iter().map(|p| object(p))))?;
-        let text = |path: &&str| Some((path.to_string(), texts.remove(&object(path))?));
-        Ok(paths.iter().filter_map(text).collect())
-    })
+    reach::ways(&files, &|paths| texts_of(repo, rev, paths))
+}
+
+/// The texts of some files at the commit `rev`, by path.
+fn texts_of(repo: &Path, rev: &str, paths: &[&str]) -> Result<Texts> {
+    let object = |path: &str| format!("{rev}:{path}");
+    let mut texts = texts_at(repo, &Vec::from_iter(paths.iter().map(|p| object(p))))?;
+    let text = |path: &&str| Some((path.to_string(), texts.remove(&object(path))?));
+    Ok(paths.iter().filter_map(text).collect())
 }
 
 /// Pairs the tests one to one by name: in the same file, else in another one; in the same file
@@ -252,6 +289,13 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
 }
 
 impl Tests {
+    /// Adds the tests of other files.
+    fn add(&mut self, more: Tests) {
+        self.found.extend(more.found);
+        self.unread.extend(more.unread);
+        self.files.extend(more.files);
+    }
+
     fn reaches(&self, path: &str) -> bool {
         self.ways.as_ref().is_none_or(|w| w.contains_key(path))
     }
@@ -265,9 +309,12 @@ impl Tests {
     }
 }
 
-/// The conditions that are new on the way with the fewest new ones, from one of `old`.
+/// The conditions that are new on the way with the fewest new ones, from one of `old`. An old way
+/// with all the conditions of another one and more says nothing: the freer one led there too.
 fn new_conditions(old: &[BTreeSet<String>], new: &[BTreeSet<String>]) -> BTreeSet<String> {
-    let added = new.iter().flat_map(|n| old.iter().map(move |o| n - o));
+    let freest = |way: &&BTreeSet<String>| !old.iter().any(|o| o != *way && o.is_subset(way));
+    let old = Vec::from_iter(old.iter().filter(freest));
+    let added = new.iter().flat_map(|n| old.iter().map(move |o| n - *o));
     added.min_by_key(BTreeSet::len).unwrap_or_default()
 }
 
@@ -783,25 +830,27 @@ mod tests {
     /// The same without a repository, so without what it takes from the lines of the diff: `old`
     /// is a whole tree, but for its manifest, and `new` the files that differ afterwards.
     pub(super) fn said(old: &[(&str, &str)], new: &[(&str, &str)]) -> String {
+        fn texts(files: &HashMap<&str, &str>, paths: &[&str]) -> Result<Texts> {
+            let text = |p: &&str| Some((p.to_string(), Some(files.get(*p)?.to_string())));
+            Ok(paths.iter().filter_map(text).collect())
+        }
+        let changed = |path: &str| new.iter().any(|(p, _)| *p == path);
         let side = |files: &HashMap<&str, &str>| {
             let mut all = Tests::default();
-            for (path, text) in files {
-                let tests = tests_in(path, text);
-                all.found.extend(tests.found);
-                all.unread.extend(tests.unread);
+            for (path, text) in files.iter().filter(|(path, _)| changed(path)) {
+                all.add(tests_in(path, text));
             }
-            let read = |paths: &[&str]| {
-                let text = |p: &&str| Some((p.to_string(), Some(files.get(*p)?.to_string())));
-                Ok(paths.iter().filter_map(text).collect())
-            };
-            all.ways = Some(reach::ways(&files.keys().copied().collect(), &read).unwrap());
+            let paths = files.keys().copied().collect();
+            all.ways = Some(reach::ways(&paths, &|paths| texts(files, paths)).unwrap());
             all
         };
         let mut files = HashMap::from([MANIFEST]);
         files.extend(old.iter().copied());
-        let before = side(&files);
+        let mut before = side(&files);
         files.extend(new.iter().copied());
-        let tests = compare(&before, &side(&files));
+        let mut after = side(&files);
+        add_untouched(&mut before, &mut after, &|paths| texts(&files, paths)).unwrap();
+        let tests = compare(&before, &after);
         let protected = Protected::parse("never-touched.txt").unwrap();
         render_plain(&evaluate(&protected, &[], &[], &tests, &[], &[]))
     }
