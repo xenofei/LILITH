@@ -47,6 +47,13 @@ count = 1
 plan = "none"
 reason = "not an event: the kind of the alert object inside a telemetry alert event"
 
+[[allow]]
+check = "event-kind"
+file = "crates/lil-core/src/tools/integrity_tools.rs"
+count = 1
+plan = "none"
+reason = "not an event: the kind of a mismatch in a finding's data"
+
 # error-catalogue (build check 2, QA-122; crates/lil-protocol/tests/error_catalogue.rs): a code of
 # `codes::ALL` without an explanation page, or that no test makes. A site is one code, counted in
 # the file where what it lacks belongs, so one page or one test written (or removed) moves one
