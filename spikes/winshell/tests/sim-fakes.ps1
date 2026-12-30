@@ -1,6 +1,6 @@
 #requires -Version 7
 <#
-Fix round 4 (coordinator's ruling): the fakes behind -Simulate, used only by tests/simulate.ps1.
+The fakes behind -Simulate, used only by tests/simulate.ps1.
 
 run-all.ps1, run-spike.ps1 and run-sandbox.ps1 dot-source this file when they get -Simulate,
 after their own functions are defined and before their main part runs. Their real flow then runs
@@ -21,8 +21,8 @@ reads it.
 
 Two kinds of real process are started, both by these fakes, both ping.exe without a window:
 - the stand-in for WindowsSandbox.exe, a real Start-Process -PassThru object, so that
-  Start-Sandbox's record holds what it holds on the owner's PC (review N3-C2). It lives about 7 s,
-  or until the Sandbox stop path ends it through its pinned object;
+  Start-Sandbox's record holds what it holds on the owner's PC. It lives about 7 s, or until the
+  Sandbox stop path ends it through its pinned object;
 - each pop-up's stand-in (about 1 s), so that pop-ups are pinned and filtered as the real ones.
 Every path goes to $env:WINSHELL_SIM_DIR, a folder tests/simulate.ps1 made (it holds sim.marker).
 #>
@@ -672,15 +672,15 @@ function Get-SandboxPids {
     if ($null -eq $s) { return @() }
     if ($s.ContainsKey('Killed') -and $s.Killed) { return @() }
     # Pids[1] is the viewer client (WindowsSandboxRemoteSession): as on the owner's PC, it stays
-    # open after the Sandbox has shut down, until it is closed (final review I1).
+    # open after the Sandbox has shut down, until it is closed.
     $client = $(if ($s.ContainsKey('ClientClosed') -and $s.ClientClosed) { @() } else { @($s.Pids[1]) })
     $done = [IO.File]::Exists((Join-Path $s.Res 'done.json'))
     if ($done -and (-not $s.Sticky -or $s.Launcher.HasExited)) { return $client }
     @($s.Pids[0]) + $client
 }
-# The fake Sandbox's own processes, pinned as the real ones are (scope-cut review M11: "running"
-# is judged from the pinned WindowsSandbox* processes). Killing one ends the fake Sandbox. Any
-# other pid goes to the real Get-PinnedProcess.
+# The fake Sandbox's own processes, pinned as the real ones are ("running" is judged from the
+# pinned WindowsSandbox* processes). Killing one ends the fake Sandbox. Any other pid goes to the
+# real Get-PinnedProcess.
 $script:RealGetPinnedProcess = ${function:Get-PinnedProcess}
 function Get-ProcNameById([int]$ProcessId) {
     $s = $script:SimSandbox

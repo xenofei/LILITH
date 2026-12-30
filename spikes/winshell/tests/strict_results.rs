@@ -1,5 +1,5 @@
-//! Rerun review I1 and M1: run-spike.ps1's S1.3, S1.4 and S1.7 verdict logic under its own
-//! strict mode (tests/strict-results.ps1). Needs PowerShell 7 (`pwsh`). Touches nothing.
+//! run-spike.ps1's S1.3, S1.4 and S1.7 verdict logic under its own strict mode
+//! (tests/strict-results.ps1). Needs PowerShell 7 (`pwsh`). Touches nothing.
 
 use std::path::Path;
 use std::process::Command;

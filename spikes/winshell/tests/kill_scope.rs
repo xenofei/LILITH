@@ -1,13 +1,13 @@
-//! Fix round 3, N2-C1: a `Process` from `Get-Process -Id` holds no handle, so a later
-//! `HasExited` or `Kill()` on it opens whatever process has that pid by then. The scripts may
-//! turn a pid into a Process only through `Get-PinnedProcess` (uia.ps1), right after they start
-//! it, and may end processes only through `Stop-PinnedProcess` or a line that says why it is
-//! safe (`# kill-scope:`). This test fails when a script looks a pid up later to kill or check
-//! it. The behaviour of a pinned process is tested in tests/strict-results.ps1.
+//! A `Process` from `Get-Process -Id` holds no handle, so a later `HasExited` or `Kill()` on it
+//! opens whatever process has that pid by then. The scripts may turn a pid into a Process only
+//! through `Get-PinnedProcess` (uia.ps1), right after they start it, and may end processes only
+//! through `Stop-PinnedProcess` or a line that says why it is safe (`# kill-scope:`). This test
+//! fails when a script looks a pid up later to kill or check it. The behaviour of a pinned
+//! process is tested in tests/strict-results.ps1.
 //!
-//! Fix round 4, m5: the matches ignore case and cover every form (`Get-Process -ID`,
-//! `[Diagnostics.Process]::GetProcessById`, `.Kill($true)`, `taskkill`, `TerminateProcess`),
-//! in the six scripts and in the tests' own PowerShell (tests/*.ps1).
+//! The matches ignore case and cover every form (`Get-Process -ID`,
+//! `[Diagnostics.Process]::GetProcessById`, `.Kill($true)`, `taskkill`, `TerminateProcess`), in
+//! the six scripts and in the tests' own PowerShell (tests/*.ps1).
 
 use std::path::{Path, PathBuf};
 

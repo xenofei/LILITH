@@ -119,9 +119,9 @@ function Read-GpuSamples([string]$File) {
 # none if $Job is $null), so it is in the job from its start. Not pwsh: a pwsh child of the Store
 # pwsh stays in the package, so it is born inside the package's job, and a process already in a
 # job can't be assigned to our job once that holds processes from outside the package
-# (AssignProcessToJobObject: access denied; fix round 5 hit exactly this). powershell.exe is
-# outside the package like python and nvidia-smi. It also stops by itself once the pwsh that
-# started it is gone (run-spike.ps1 has no job).
+# (AssignProcessToJobObject: access denied). powershell.exe is outside the package like python
+# and nvidia-smi. It also stops by itself once the pwsh that started it is gone (run-spike.ps1
+# has no job).
 function Start-VramSampler([int]$ProcessId, [string]$Out, $Job = $null) {
     $body = {
         param($procId, $out, $parentPid)
@@ -187,9 +187,9 @@ function Get-OsPrimaryRefreshHz {
 }
 
 # Which refresh rate S0.6 judges with, and where it came from: the app's report
-# (`primary_refresh_hz`; builds before fix round 2 logged `screens[].refresh_hz`), else Windows'.
-# Values under 24 Hz count as unknown. `mismatch` is set when the app and Windows both gave a
-# plausible value more than 2 Hz apart (S0.6 then calls the run INVALID).
+# (`primary_refresh_hz`; older builds logged `screens[].refresh_hz`), else Windows'. Values under
+# 24 Hz count as unknown. `mismatch` is set when the app and Windows both gave a plausible value
+# more than 2 Hz apart (S0.6 then calls the run INVALID).
 function Resolve-RefreshHz($StallReport, [double]$OsHz) {
     $app = 0.0; $source = $null
     if ($StallReport -and (Test-PlausibleRefresh ([double]$StallReport.primary_refresh_hz))) {
@@ -205,8 +205,8 @@ function Resolve-RefreshHz($StallReport, [double]$OsHz) {
     [ordered]@{ hz = 0.0; source = 'none'; os_hz = $OsHz; mismatch = $false }
 }
 # Is the deploy folder built from the current build? Our binaries in it must match the build
-# tree's byte for byte; the owner's first S0.6 run used a deploy from before fix round 2. Returns
-# the stale or missing files (empty when current).
+# tree's byte for byte; the owner's first S0.6 run used an outdated deploy. Returns the stale or
+# missing files (empty when current).
 function Test-DeployCurrent([string]$Deploy, [string]$BinDir) {
     $ours = 'app_shell_spike.exe', 'spike_shell_shim.dll', 'kddockwidgets-qt62.dll', 'SpikeWeb\spike_web.dll'
     @($ours | Where-Object {
@@ -491,11 +491,11 @@ function Get-S07Verdict($Items, [string[]]$Problems = @()) {
 # Children do NOT reliably join their parent's job by themselves here. The Store pwsh is an
 # MSIX-packaged app, and Windows creates a packaged app's out-of-package children (cmd, python,
 # nvidia-smi, the spike app) outside the package's environment and outside every job its parent
-# is in. Measured on the owner's PC (fix round 4): from a packaged pwsh in a kill-on-close job,
-# `cmd /c timeout` was in no job at all, while `pwsh -c Start-Sleep` (in the package) was in ours;
-# from Windows PowerShell 5.1 (not packaged), cmd was in the job. So every process the script
-# starts is created suspended, put in the job, and only then resumed (Start-ProcessInJob). A
-# process that is in the job before it runs passes membership on to its own children (they are
+# is in. Measured on the owner's PC: from a packaged pwsh in a kill-on-close job,
+# `cmd /c timeout` was in no job at all, while `pwsh -c Start-Sleep` (in the package) was in
+# ours; from Windows PowerShell 5.1 (not packaged), cmd was in the job. So every process the
+# script starts is created suspended, put in the job, and only then resumed (Start-ProcessInJob).
+# A process that is in the job before it runs passes membership on to its own children (they are
 # not packaged), so no later sweep is needed and nothing the script didn't start is ever put in.
 $script:JobSource = @'
 using System;

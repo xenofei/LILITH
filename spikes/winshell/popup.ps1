@@ -92,7 +92,7 @@ $timer.Interval = 250
 $timer.Add_Tick({
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     if (($null -ne $parent -and $parent.HasExited) -or $nowMs -gt $capMs) {
-        # Closed by the parent watch or the cap: the state files go too (fix round 4, m8).
+        # Closed by the parent watch or the cap: the state files go too.
         if ($StateFile) { foreach ($f in $StateFile, "$StateFile.shown", "$StateFile.start") { try { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue } catch { } } }
         $form.Close(); return
     }

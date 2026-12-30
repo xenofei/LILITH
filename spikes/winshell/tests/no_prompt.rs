@@ -1,7 +1,7 @@
-//! Scope cut (coordinator's ruling, 2026-10-23; review C1): nothing the default `run-all.ps1`
-//! reaches may wait for a person. tests/no-prompt.ps1 takes the default stages from `-DryRun`,
-//! adds the scripts they load, and fails on any prompting call in their syntax trees. Needs
-//! PowerShell 7 (`pwsh`). Touches nothing.
+//! Scope cut (coordinator's ruling, 2026-10-23): nothing the default `run-all.ps1` reaches may
+//! wait for a person. tests/no-prompt.ps1 takes the default stages from `-DryRun`, adds the
+//! scripts they load, and fails on any prompting call in their syntax trees. Needs PowerShell 7
+//! (`pwsh`). Touches nothing.
 
 use std::path::Path;
 use std::process::Command;

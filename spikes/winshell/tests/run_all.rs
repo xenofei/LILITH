@@ -58,7 +58,7 @@ fn part_b_runs_only_with_part_b() {
     assert_ne!(code, Some(0), "{out}{err}");
     assert!(err.contains("run only with -PartB"), "{err}");
     assert!(out.is_empty(), "printed: {out}");
-    // Final review I5: the Part B code is unmaintained, so -PartB alone refuses and says why.
+    // The Part B code is unmaintained, so -PartB alone refuses and says why.
     let (code, out, err) = dry_run(&["-PartB"]);
     assert_ne!(code, Some(0), "{out}{err}");
     assert!(err.contains("unmaintained"), "{err}");

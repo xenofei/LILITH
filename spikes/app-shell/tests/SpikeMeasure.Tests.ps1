@@ -746,7 +746,7 @@ Start-Sleep 60
     }
     It 'puts the VRAM sampler in a job that already holds an out-of-package process (as comfy-load does)' {
         # A pwsh sampler failed here under the Store pwsh: it is born in the package's job and
-        # can't then join ours (fix round 5).
+        # can't then join ours.
         $job = New-KillOnCloseJob
         $cmd = Start-ProcessInJob $job $env:ComSpec -ArgumentList '/c', 'timeout /t 60 /nobreak'
         $script:ours.Add($cmd)

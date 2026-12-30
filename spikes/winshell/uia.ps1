@@ -28,13 +28,13 @@ Every UIA action on a toast is scoped to that toast: the nearest ancestor of its
 holds no other spike toast's nonce. Nothing whose Name or AutomationId says "clear" or "all" is
 ever pressed (Test-DeniedButton).
 
-Fix round 2: the scope never goes past the toast's own notification list item, and every Name in
-it must be one of that toast's own (Test-ScopeNames, Select-ToastTarget); each click try re-reads
-the target's rectangle (stable over 100 ms, on screen), requires UIA's ElementFromPoint at the point
+The scope never goes past the toast's own notification list item, and every Name in it must be
+one of that toast's own (Test-ScopeNames, Select-ToastTarget); each click try re-reads the
+target's rectangle (stable over 100 ms, on screen), requires UIA's ElementFromPoint at the point
 to be the target or inside it, and checks that the per-monitor DPI context applied; Win is always
 released after a partial key injection; hands-off pop-ups (popup.ps1) warn 10 s ahead and count
-down. Known limit: owner input within 400 ms after one of the script's own injections is taken for
-the script's own (GetLastInputInfo keeps only the latest input time).
+down. Known limit: owner input within 400 ms after one of the script's own injections is taken
+for the script's own (GetLastInputInfo keeps only the latest input time).
 #>
 
 $script:SpikeUiSource = @'
@@ -175,7 +175,7 @@ namespace SpikeUi {
             uint n = SendInput(2, i, Marshal.SizeOf(typeof(INPUT)));
             MarkInjected();
             // Injected input is processed asynchronously: the landing point is read after the wait,
-            // before the cursor is put back (review m4 of fix round 2).
+            // before the cursor is put back.
             Thread.Sleep(150);
             POINT landed; GetPhysicalCursorPos(out landed); LandedX = landed.X; LandedY = landed.Y;
             SetPhysicalCursorPos(old.X, old.Y);
@@ -259,7 +259,7 @@ namespace SpikeUi {
         }
 
         // One reset of the system idle timer: ES_SYSTEM_REQUIRED without ES_CONTINUOUS, so no state
-        // is held afterwards (fix round 4, N3-I2). Returns the previous execution state (0 = failed).
+        // is held afterwards. Returns the previous execution state (0 = failed).
         public static uint ResetIdleOnce() { return SetThreadExecutionState(0x00000001); }
 
         // SystemPowerInformation (12): {status, MaxIdlenessAllowed, Idleness, TimeRemaining}.
@@ -283,20 +283,18 @@ $script:UiaSearchFailed = $false
 # its state file.
 $script:Popups = @()
 # Every pop-up's record (whether it started, showed, when, and took the foreground), for the
-# results (review m1 of fix round 2). It is kept for the whole run: the stage records read it
-# (fix round 4, N3-I1).
+# results. It is kept for the whole run: the stage records read it.
 $script:HandsOffLog = @()
 
 # ---------------------------------------------------------------- the processes the scripts start
 
 # The process this script has just started, as a Process object that holds an open handle from
-# now on (review N2-C1): a Process from Get-Process -Id holds none, so a later HasExited or
-# Kill() would open whatever process has that pid by then. This is the only place a pid is turned
-# into a Process the scripts may later check or end (tests/kill_scope.rs checks that).
+# now on: a Process from Get-Process -Id holds none, so a later HasExited or Kill() would open
+# whatever process has that pid by then. This is the only place a pid is turned into a Process the
+# scripts may later check or end (tests/kill_scope.rs checks that).
 # - With $CreatedFileTime (what winshell-tool spawn prints: the child's creation time, read from
 #   the handle CreateProcessW returned), the process must have exactly that creation time: the
-#   pid and the creation time name one process, with no time window and no path check (fix
-#   round 4, m1).
+#   pid and the creation time name one process, with no time window and no path check.
 # - Without it (a process the script didn't spawn itself, such as the Sandbox's own), it must
 #   have started no earlier than $NotBefore (2 s slack) and, when given, run $ExpectedPath.
 # Otherwise $null.
@@ -341,13 +339,13 @@ function Get-PopupPids {
 # and foreground check while it runs. Without winshell-tool (inside the Sandbox) there is no
 # pop-up.
 #
-# The handshake (fix round 3; fix round 4, m2): the pop-up touches <state>.shown once it is on
-# screen. This waits for that, up to 8 s, then writes <state>.start with the hands-off start (epoch
-# ms) and waits until that moment. The start is 10 s from the moment the wait ended, whether the
-# pop-up showed or the wait gave up: a slow pop-up never gets less than 10 s of warning (and the
-# terminal line has been up all along). With -NoWarnWait (a restarted stay-awake wait) it doesn't
-# wait, and "shown" is recorded as not checked ($null). Recorded per pop-up: whether it started,
-# whether it showed and how long after the spawn, and whether it took the foreground.
+# The handshake: the pop-up touches <state>.shown once it is on screen. This waits for that, up to
+# 8 s, then writes <state>.start with the hands-off start (epoch ms) and waits until that moment.
+# The start is 10 s from the moment the wait ended, whether the pop-up showed or the wait gave up:
+# a slow pop-up never gets less than 10 s of warning (and the terminal line has been up all
+# along). With -NoWarnWait (a restarted stay-awake wait) it doesn't wait, and "shown" is recorded
+# as not checked ($null). Recorded per pop-up: whether it started, whether it showed and how long
+# after the spawn, and whether it took the foreground.
 function Start-HandsOff([string]$What, [int]$Seconds, [switch]$NoWarnWait) {
     Show-HandsOff $What
     $spawnMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -412,9 +410,8 @@ function Stop-HandsOff($Handle) {
 
 # At the end: every pop-up this script started that was never told it was done is told now (its
 # state file: it says "done" and closes itself, and it closes anyway once this script has exited).
-# No pop-up is ever killed (fix round 4, m1). The state files of pop-ups that have gone are
-# removed (m8); a pop-up still running removes its own when it closes. The pop-up log is kept for
-# the stage records (N3-I1).
+# No pop-up is ever killed. The state files of pop-ups that have gone are removed; a pop-up still
+# running removes its own when it closes. The pop-up log is kept for the stage records.
 function Stop-AllPopups {
     foreach ($h in @($script:Popups)) {
         if ($null -ne $h.Process -and $h.Process.HasExited) {
@@ -497,7 +494,7 @@ function Test-KnownHost($Info) {
     $false
 }
 
-# An element whose Name can't be read makes the search unknown, not "absent" (review m13).
+# An element whose Name can't be read makes the search unknown, not "absent".
 function Find-NeedleUnder($Top, [string]$Needle) {
     if ("$($Top.Current.Name)".Contains($Needle)) { return $Top }
     foreach ($e in @($Top.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition))) {
@@ -612,11 +609,11 @@ function Test-OnlyThisToast([string[]]$Names, [string]$Needle, [int]$OpenButtons
     [bool]($ours -and $others -eq 0 -and $OpenButtons -le 1)
 }
 
-# Whether every non-empty Name in a scope is one of this spike toast's own (review N-I3): one
-# that holds its nonce, one of $Allowed (its title, the app name, "Open", ...), or one matching
-# $Patterns (its dismiss or close button, its progress strings). Anything else, such as another
-# app's notification, makes the scope foreign. Returns {ok, unknown} (unknown is a count only, so
-# no other app's text is recorded). Pure; tested.
+# Whether every non-empty Name in a scope is one of this spike toast's own: one that holds its
+# nonce, one of $Allowed (its title, the app name, "Open", ...), or one matching $Patterns (its
+# dismiss or close button, its progress strings). Anything else, such as another app's
+# notification, makes the scope foreign. Returns {ok, unknown} (unknown is a count only, so no
+# other app's text is recorded). Pure; tested.
 function Test-ScopeNames([string[]]$Names, [string]$Needle, [string[]]$Allowed, [string[]]$Patterns) {
     $unknown = @()
     $all = @($Names)
@@ -628,8 +625,8 @@ function Test-ScopeNames([string[]]$Names, [string]$Needle, [string[]]$Allowed, 
         if (@($Patterns | Where-Object { $_ -and $n -match $_ }).Count -gt 0) { continue }
         $unknown += $i
     }
-    # Only the count and the positions come back, never the Names (fix round 3 ruling 5): the
-    # caller records the unknown elements' AutomationIds and control types instead.
+    # Only the count and the positions come back, never the Names: the caller records the unknown
+    # elements' AutomationIds and control types instead.
     [ordered]@{ ok = ($unknown.Count -eq 0); unknown = $unknown.Count; unknown_index = $unknown }
 }
 
@@ -650,7 +647,7 @@ function Test-RectInside($Inner, $Outer) {
         ($Inner.X + $Inner.Width) -le ($Outer.X + $Outer.Width + 1) -and ($Inner.Y + $Inner.Height) -le ($Outer.Y + $Outer.Height + 1))
 }
 
-# The level to act on, from the hit upward (review N-I3, m11). $Levels are records
+# The level to act on, from the hit upward. $Levels are records
 # {depth, list_item, names, rect, candidates = [{name, automation_id, rect, ...}]}, nearest first.
 # The first level with a candidate that $Accept takes (and that isn't denied) is used, but only
 # when its subtree is this toast's alone (Test-OnlyThisToast and Test-ScopeNames) and the
@@ -788,12 +785,12 @@ function Get-RectNow($Element) {
 }
 
 # A synthesized click on $Target, which lies on the window $Top ({hwnd, pid, class}). On every
-# try (review N-I4): the per-monitor DPI context must apply; the target's rectangle is read
-# twice 100 ms apart and must be unchanged, non-empty and on screen; the point (the centre, or
-# the first of $Fractions that UIA puts on the target) must be the target or one of its
-# descendants by UIA's ElementFromPoint; then ClickAt re-checks the window under the point and
-# holds back while the owner is using the PC (5 tries, 2 s apart, then the owner's turn). The
-# point where the cursor landed is recorded (review m7).
+# try: the per-monitor DPI context must apply; the target's rectangle is read twice 100 ms apart
+# and must be unchanged, non-empty and on screen; the point (the centre, or the first of
+# $Fractions that UIA puts on the target) must be the target or one of its descendants by UIA's
+# ElementFromPoint; then ClickAt re-checks the window under the point and holds back while the
+# owner is using the PC (5 tries, 2 s apart, then the owner's turn). The point where the cursor
+# landed is recorded.
 function Invoke-SafeClick($Target, $Top, $Fractions = @(, @(0.5, 0.5))) {
     $why = 'no try made'
     for ($try = 1; $try -le 5; $try++) {
@@ -846,7 +843,7 @@ function Click-WindowVisible([int64]$Hwnd) {
 }
 
 # Key presses, held back while the owner is using the PC (5 tries, 2 s apart). $true only when
-# every key went down and up; a partial injection is released by Keys itself (review m6).
+# every key went down and up; a partial injection is released by Keys itself.
 function Send-Keys([int[]]$Vk) {
     for ($try = 1; $try -le 5; $try++) {
         $n = [SpikeUi.Win]::Keys([uint16[]]$Vk)
@@ -904,7 +901,7 @@ function Get-CentreHwnd($Watch, $Before) {
     [int64]0
 }
 
-# Shown: visible and not cloaked (review m5), not merely listed by UIA.
+# Shown: visible and not cloaked, not merely listed by UIA.
 function Test-TopPresent([int64]$Hwnd) { [SpikeUi.Win]::Shown($Hwnd) }
 
 # Closes the centre the script opened: Esc only while that window is the foreground, else Win+N
@@ -981,8 +978,8 @@ function Dismiss-InNotificationCentre([string]$Needle, [string[]]$Allowed, [stri
     $rec
 }
 
-# What to tell the owner when something already holds ES_SYSTEM_REQUIRED (review N-I2): run-all's
-# unattended block shows it before Enter, Power-StayAwake again if it is still set.
+# What to tell the owner when something already holds ES_SYSTEM_REQUIRED: run-all's unattended
+# block shows it before Enter, Power-StayAwake again if it is still set.
 function Get-KeepAwakeAdvice([string]$State) {
     ("Something on this PC is keeping it awake right now (execution state $State), so the stay-awake check can't prove anything. " +
      "The likely cause: the Claude app's 'Keep computer awake while Claude works' setting holds the PC awake while any Claude session is working. " +
@@ -1040,16 +1037,15 @@ function Invoke-QtItem([string]$Deploy, [string]$QtExe, [scriptblock]$Launch) {
 # sleep, 107 resume), each {t_ms, ...}. Returns {slept, events, kernel}. Pure; tested.
 function Get-SleepInWindow($Events, $Kernel, [long]$FromMs, [long]$ToMs) {
     $in = { param($e) $null -ne $e -and [long](P2o $e 't_ms') -ge $FromMs -and [long](P2o $e 't_ms') -le $ToMs }
-    # 42 sleep, 107 resume, 506 and 507 Modern Standby enter and exit (fix round 3 m8).
+    # 42 sleep, 107 resume, 506 and 507 Modern Standby enter and exit.
     $ev = @(@($Events) | Where-Object { (& $in $_) -and ((P2o $_ 'kind') -eq 'clock_jump' -or ((P2o $_ 'kind') -eq 'power_broadcast' -and (P2o $_ 'pbt') -in 'PBT_APMSUSPEND', 'PBT_APMRESUMEAUTOMATIC', 'PBT_APMRESUMESUSPEND')) })
     $kn = @(@($Kernel) | Where-Object { (& $in $_) -and (P2o $_ 'id') -in 42, 107, 506, 507 })
     [ordered]@{ slept = ($ev.Count + $kn.Count) -gt 0; events = $ev; kernel = $kn }
 }
 
-# S1.9's verdict from its runs (review N-I1; scope-cut review I1, I2): a judged run that failed is
-# FAIL; fewer finished runs than requested is INCOMPLETE; runs interrupted by sleep, or not judged
-# because the host was locked while a desktop item failed, make it INCOMPLETE; otherwise PASS.
-# Pure; tested.
+# S1.9's verdict from its runs: a judged run that failed is FAIL; fewer finished runs than
+# requested is INCOMPLETE; runs interrupted by sleep, or not judged because the host was locked
+# while a desktop item failed, make it INCOMPLETE; otherwise PASS. Pure; tested.
 function Get-SandboxVerdict($Runs, [int]$Requested = 0) {
     $all = @(@($Runs) | Where-Object { $null -ne $_ })
     $slept = @($all | Where-Object { (P2o $_ 'interrupted_by_sleep') -eq $true })
@@ -1064,10 +1060,10 @@ function Get-SandboxVerdict($Runs, [int]$Requested = 0) {
     'PASS'
 }
 
-# One Sandbox run's pass from its judged items (scope-cut review I2). A failed desktop item (toast,
-# foreground, Qt) while the host was locked at any sample is not counted as a Sandbox result: it is
-# listed in host_locked_not_judged, and the run's pass is $null when nothing else failed. Any other
-# failed item still fails the run. Pure; tested.
+# One Sandbox run's pass from its judged items. A failed desktop item (toast, foreground, Qt)
+# while the host was locked at any sample is not counted as a Sandbox result: it is listed in
+# host_locked_not_judged, and the run's pass is $null when nothing else failed. Any other failed
+# item still fails the run. Pure; tested.
 function Get-SandboxRunPass($Items, $LockedAny) {
     $failed = @(@($Items.Keys) | Where-Object { $v = $Items[$_]; $v.Contains('pass') -and -not $v.pass })
     $excused = @(); if ($LockedAny -eq $true) { $excused = @($failed | Where-Object { $_ -in 'toast', 'foreground', 'qt' }) }

@@ -10,11 +10,11 @@
     its linker directives nor its symbols;
   - lil-image.exe imports SetDefaultDllDirectories and SetDllDirectoryW (the DLL search
     lockdown; deploy_runs_off_path checks that it works);
-  - OPS-094 (Ruling Q8): every *140*.dll that `dumpbin /dependents` reports for any exe or DLL
-    in the deploy folder is present in the deploy folder itself (System32 has them all, so the
-    off-PATH run can't see a missing one), vcruntime140.dll, vcruntime140_1.dll and
-    msvcp140.dll among them, and every VC++ runtime DLL in it has one and the same version, at
-    least 14.44, the toolset that built the binaries (one redist folder, cmake/deploy.cmake);
+  - OPS-094: every *140*.dll that `dumpbin /dependents` reports for any exe or DLL in the deploy
+    folder is present in the deploy folder itself (System32 has them all, so the off-PATH run
+    can't see a missing one), vcruntime140.dll, vcruntime140_1.dll and msvcp140.dll among them,
+    and every VC++ runtime DLL in it has one and the same version, at least 14.44, the toolset
+    that built the binaries (one redist folder, cmake/deploy.cmake);
   - the dynamic Lilith.Web module is deployed as Lilith\Web\ (its qmldir and plugin DLL);
   - APP-031: Qt's JPEG image-format plugin is deployed (imageformats\qjpeg.dll), which the
     live-preview provider needs for ComfyUI's JPEG frames.

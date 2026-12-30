@@ -1,7 +1,7 @@
-//! Automation review M1: `winshell-core power --parent-pid P` releases its request and exits
-//! once P has gone, so a closed console never leaves the PC held awake. The test uses
-//! `--api none`, which holds no power request at all, a parent it starts itself (`ping`), and a
-//! temp log folder (`WINSHELL_LOG_DIR`); it kills only the processes it started.
+//! `winshell-core power --parent-pid P` releases its request and exits once P has gone, so a
+//! closed console never leaves the PC held awake. The test uses `--api none`, which holds no
+//! power request at all, a parent it starts itself (`ping`), and a temp log folder
+//! (`WINSHELL_LOG_DIR`); it kills only the processes it started.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

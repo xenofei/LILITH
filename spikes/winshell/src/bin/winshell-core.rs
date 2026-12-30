@@ -9,7 +9,7 @@
 //! - `power [--api request|ste|none] [--max-secs 7200] [--parent-pid P]`: the keep-awake request
 //!   (S1.7); `none` holds nothing and only listens for power broadcasts (the sleep-and-wake check).
 //!   With `--parent-pid` it clears the request and exits once that process has gone, so a closed
-//!   console never leaves the PC held awake (automation review M1; `tests/core_parent.rs`)
+//!   console never leaves the PC held awake (`tests/core_parent.rs`)
 #![windows_subsystem = "windows"]
 
 use std::path::{Path, PathBuf};

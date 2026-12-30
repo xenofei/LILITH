@@ -163,12 +163,12 @@ fn verification_name(r: UserConsentVerificationResult) -> &'static str {
 const CREDENTIAL_WINDOW_CLASS: &str = "Credential Dialog Xaml Host";
 
 fn verify(args: &Args) -> Value {
-    // S1.8 (owner run 3, q3): the prompt must come to the front of any app, so a desktop app owns
-    // it through a window it foregrounds. The owner window is created and raised with the hand-off
+    // S1.8 (owner run 3): the prompt must come to the front of any app, so a desktop app owns it
+    // through a window it foregrounds. The owner window is created and raised with the hand-off
     // winshell-app proved (AllowSetForegroundWindow + SetForegroundWindow), then passed to
-    // IUserConsentVerifierInterop::RequestVerificationForWindowAsync as the owner HWND. -Owner-hwnd
-    // uses an existing window instead (the console); -Topmost / -Fullscreen shape the owner window
-    // for the placement scenarios.
+    // IUserConsentVerifierInterop::RequestVerificationForWindowAsync as the owner HWND.
+    // -Owner-hwnd uses an existing window instead (the console); -Topmost / -Fullscreen shape
+    // the owner window for the placement scenarios.
     let owner = match args.num("owner-hwnd", 0) as isize {
         0 => win::create_owner_window(
             "LILITH spike 11 (S1.8)",

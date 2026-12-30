@@ -105,9 +105,9 @@ function Run-Core([string]$Name, [string[]]$CoreArgs, [int]$TimeoutSec) {
     $outFile = Join-Path $Work "$Name.json"
     Remove-Item $outFile -ErrorAction SilentlyContinue
     $r = Tool spawn '--' $Core @CoreArgs --out $outFile
-    # Waited on through its Process, pinned by its pid and creation time (fix round 3, N2-C1;
-    # fix round 4, m1), else by its result file: only a complete one counts (one that parses and,
-    # for a power core, holds its "exit" event), and a read caught mid-write is retried (m9).
+    # Waited on through its Process, pinned by its pid and creation time, else by its result
+    # file: only a complete one counts (one that parses and, for a power core, holds its "exit"
+    # event), and a read caught mid-write is retried.
     $created = Get-SpawnCreated $r
     $p = $(if ($r.pid -and $created -ne 0) { Get-PinnedProcess ([int]$r.pid) '' ([datetime]::MinValue) $created } else { $null })
     if ($null -ne $p) {
@@ -251,12 +251,12 @@ function Item-Protocol {
 
 # One foreground attempt. It counts only when the second window really held the front before
 # the hand-off (its own check: is_foreground); otherwise it is invalid and is retried, never
-# passed (fix round 1, I4).
+# passed.
 function Foreground-Attempt([int]$Attempt) {
     Stop-Spike
     $n = @(Get-Events).Count
     $a = Start-Process -FilePath $App -ArgumentList '--recipe', 'basic', '--exit-after-secs', '120' -PassThru
-    [void]$a.Handle   # pinned at once (fix round 4, m3)
+    [void]$a.Handle   # pinned at once
     $aWin = Wait-SpikeEvent 'window' $n 20 { param($e) $e.pid -eq $a.Id }
     # The second window, brought to the front by this script; once in front it launches B
     # itself (ShellExecuteW of the URL), as the toast host does after a click.
@@ -332,7 +332,7 @@ function Run-Exe([string]$Exe, [string]$PathValue) {
         $p = Start-Process -FilePath $Exe -ArgumentList '--test-threads', '1' -PassThru `
             -RedirectStandardOutput (Join-Path $Work 'rust-stdout.txt') -RedirectStandardError (Join-Path $Work 'rust-stderr.txt')
         # Pinned at once: in Windows PowerShell 5.1 a redirected Start-Process object holds no
-        # handle until .Handle is read (fix round 4, m3).
+        # handle until .Handle is read.
         [void]$p.Handle
         if (-not $p.WaitForExit(60000)) { Stop-PinnedProcess $p; return 'timeout' }
         return $p.ExitCode
@@ -390,12 +390,12 @@ function Start-QtOnScreen([string]$Exe, [string]$Name) {
     $env:QT_FORCE_STDERR_LOGGING = '1'
     $p = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $err -RedirectStandardOutput (Join-Path $Work "$Name-stdout.txt")
     # Pinned at once: in Windows PowerShell 5.1 a redirected Start-Process object holds no handle
-    # until .Handle is read (fix round 4, m3).
+    # until .Handle is read.
     [void]$p.Handle
     $rec = [ordered]@{ hwnd = 0; class = $null; nonflat = $false; exit = $null; stderr = ''; png = $null; window_wait_s = $null }
     try {
         # At least 10 s to draw, then up to 30 s in all for a main window that is not an error
-        # box (scope-cut review M13: a WebEngine app on WARP may show its window late).
+        # box (a WebEngine app on WARP may show its window late).
         $t0 = Get-Date
         Start-Sleep -Seconds 10
         $hwnd = [IntPtr]::Zero

@@ -317,13 +317,13 @@ pub fn read_shortcut(lnk: &Path) -> Result<(String, String, Option<String>)> {
 ///
 /// The pid and the creation time together name one process: the scripts pin the child by both
 /// (`Get-PinnedProcess` compares `StartTime.ToFileTimeUtc()` exactly), so a pid reused after the
-/// child exits can't be taken for it (fix round 4, m1). The creation time is 0 when
-/// `GetProcessTimes` fails; the scripts then don't pin the child.
+/// child exits can't be taken for it. The creation time is 0 when `GetProcessTimes` fails; the
+/// scripts then don't pin the child.
 ///
 /// `CreateProcessW` is called directly with `bInheritHandles = FALSE`. `std::process::Command`
 /// passes TRUE, and then the child inherits every inheritable handle of this process,
 /// including a stdout pipe its caller reads to EOF: the caller would wait for the child to
-/// exit (fix round 1, C1; `tests/spawn_detached.rs`).
+/// exit (`tests/spawn_detached.rs`).
 pub fn spawn_detached(exe: &str, args: &[String]) -> std::io::Result<(u32, u64)> {
     let mut line: Vec<u16> = crate::text::command_line(exe, args)
         .encode_utf16()

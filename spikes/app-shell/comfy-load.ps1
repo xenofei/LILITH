@@ -112,10 +112,10 @@ New-Item -ItemType Directory -Force $Runs, $Results | Out-Null
 # explicit stops. This pwsh itself is not in the job.
 # Children don't join a job by themselves here: the Store pwsh is an MSIX-packaged app, and
 # Windows creates its out-of-package children (python, nvidia-smi, the app) outside every job it
-# is in (fix round 4 measured this: cmd escaped, an in-package pwsh didn't). So each process is
-# started with Start-ProcessInJob: created suspended, assigned, then resumed. Its own children,
-# which aren't packaged, then inherit the job from their first instruction. Nothing started
-# before or elsewhere is ever put in the job.
+# is in (measured: cmd escaped, an in-package pwsh didn't). So each process is started with
+# Start-ProcessInJob: created suspended, assigned, then resumed. Its own children, which aren't
+# packaged, then inherit the job from their first instruction. Nothing started before or
+# elsewhere is ever put in the job.
 $job = New-KillOnCloseJob
 
 Add-Type -Namespace AppShellComfy -Name Win -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'

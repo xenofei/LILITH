@@ -1,7 +1,7 @@
-//! C1 (fix round 1): `winshell-tool spawn` must return at once even when its own stdout is a
-//! pipe its caller reads to EOF, as PowerShell's `$out = & winshell-tool ...` does. A child that
-//! inherited that pipe would hold it open until it exits. Touches no desktop state: the child
-//! is `ping -n 31 127.0.0.1` (about 30 s of loopback pings), killed at the end.
+//! `winshell-tool spawn` must return at once even when its own stdout is a pipe its caller reads
+//! to EOF, as PowerShell's `$out = & winshell-tool ...` does. A child that inherited that pipe
+//! would hold it open until it exits. Touches no desktop state: the child is
+//! `ping -n 31 127.0.0.1` (about 30 s of loopback pings), killed at the end.
 //!
 //! Two checks:
 //! - decisive and independent of machine load: the child is still running when the spawn's
@@ -37,7 +37,7 @@ fn spawn_returns_before_a_30_s_child_exits_with_stdout_piped() {
     let created = reply["created"].as_u64().unwrap_or(0);
     let image = pid.and_then(winshell::win::process_image);
     let alive = image.is_some();
-    // Ended only while it still runs PING.EXE, the child this test started (fix round 4, m5).
+    // Ended only while it still runs PING.EXE, the child this test started.
     let is_ping = image
         .as_ref()
         .and_then(|p| p.file_name())

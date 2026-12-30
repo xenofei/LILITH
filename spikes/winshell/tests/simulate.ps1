@@ -13,7 +13,7 @@ What it checks:
   like Task 0's trimmed deploy, has platforms\qwindows.dll only: the on-screen grab is judged, and
   the missing offscreen plugin is recorded as "not tested";
 - nothing is ever copied into the deploy copy (no qoffscreen.dll from elsewhere);
-- no Process object or environment block in any record (fix round 4, N3-C2).
+- no Process object or environment block in any record.
 
 Nothing on this PC is touched: no Sandbox starts, no input is injected, no power request is held,
 no pop-up is shown. The only real processes are the fakes' windowless pings. Everything goes to a
@@ -98,8 +98,8 @@ try {
             $stop2 = "$(P (P (P (P (P $rr[1] 'items') 'lifecycle') 'file') 'stop') 'method')"
             Expect 'Sandbox run 2 ended through its pinned object' ($stop2.StartsWith('Kill')) "stop: '$stop2'"
             $stop1 = "$(P (P (P (P (P $rr[0] 'items') 'lifecycle') 'file') 'stop') 'method')"
-            # Final review I1: the viewer client stays open after the Sandbox's own shutdown; the run
-            # records it and closes it (CloseMainWindow), so nothing is left for the next run.
+            # The viewer client stays open after the Sandbox's own shutdown; the run records it
+            # and closes it (CloseMainWindow), so nothing is left for the next run.
             $lf1 = P (P (P $rr[0] 'items') 'lifecycle') 'file'
             $closed1 = @(P $lf1 'client_close')
             $closed1 = @($closed1 | Where-Object { $_ })
@@ -107,7 +107,7 @@ try {
             Expect 'nothing left after any run (I1)' (@($rr | Where-Object { @(P (P (P (P $_ 'items') 'lifecycle') 'file') 'lingering_after_close' | Where-Object { $_ }).Count -gt 0 }).Count -eq 0) 'lingering_after_close empty in every run'
             Expect 'Sandbox run 1 closed by itself, judged from its pinned processes (M11)' ($stop1 -eq 'shutdown /s /t 0 inside') "stop: '$stop1'"
             # The fakes report the host locked for the first two samples: run 1 records it, and
-            # with every item passing the run still passes (scope-cut I2).
+            # with every item passing the run still passes.
             $l1 = P (P (P $rr[0] 'items') 'lifecycle') 'file'
             $l3 = P (P (P $rr[2] 'items') 'lifecycle') 'file'
             Expect 'host lock sampled (I2)' (@(P $l1 'host_locked_samples').Count -ge 3 -and (P $l1 'host_locked_at_start') -eq $true -and (P $l1 'host_locked_any') -eq $true -and (P $l3 'host_locked_any') -eq $false) "run 1: $(@(P $l1 'host_locked_samples').Count) samples, any $(P $l1 'host_locked_any'); run 3 any $(P $l3 'host_locked_any')"

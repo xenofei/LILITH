@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Runs a command in the MSVC 14.44 x64 developer environment with the Qt pair first on PATH,
-  on the PC and in CI (Ruling Q6):
+  on the PC and in CI:
     pwsh -NoProfile -File tools/dev-shell.ps1 cmake --preset dev
     pwsh -NoProfile -File tools/dev-shell.ps1 cmake --build --preset dev
     pwsh -NoProfile -File tools/dev-shell.ps1 ctest --preset qml

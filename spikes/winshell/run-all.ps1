@@ -11,10 +11,10 @@ up on every exit path. It touches nothing on the host desktop beyond starting th
 (and holding a parent-watched keep-awake for the runs).
 
 -PartB adds the old host Part B stage (run-spike.ps1). That code is UNMAINTAINED: it is the
-full-automation code that never ran on a real desktop, with the full-auto review's C2 (a hang with
-a Hello prompt on screen), C3 (S1.8's KEK route judged from the consent prompt, not the KEK one)
-and I1 (S1.5 judged from toast events) still open. It refuses unless -PartBUnmaintained is also
-passed. Part B's verdicts come from the owner's recorded runs, not from this code.
+full-automation code that never ran on a real desktop, with three faults still open: a hang with
+a Hello prompt on screen, S1.8's KEK route judged from the consent prompt (not the KEK one), and
+S1.5 judged from toast events. It refuses unless -PartBUnmaintained is also passed. Part B's
+verdicts come from the owner's recorded runs, not from this code.
 
 .PARAMETER Only
 The checks to run: S1.9 by default. Part B names (S1.1 to S1.8) are accepted only with -PartB.
@@ -66,7 +66,7 @@ $b = @($PartBChecks | Where-Object { $_ -in $Only })
 if ($b.Count -gt 0 -and -not $PartB) {
     throw "Part B checks ($($b -join ', ')) run only with -PartB: they are answered by the owner's recorded runs, and their code asks the owner. Nothing was done."
 }
-# The Part B code is unmaintained (final review I5): it refuses unless that is acknowledged.
+# The Part B code is unmaintained: it refuses unless that is acknowledged.
 if ($PartB -and -not $PartBUnmaintained) {
     throw ("-PartB runs unmaintained code: the full-automation Part B never ran on a real desktop, and its review's " +
         "C2 (a hang with a Hello prompt on screen), C3 (S1.8's KEK route judged from the wrong prompt) and I1 " +
@@ -93,7 +93,7 @@ if ($DryRun) {
 
 function Say([string]$Text, [string]$Color = 'Cyan') { Write-Host $Text -ForegroundColor $Color }
 function Fmt([double]$Min) { $m = [int][math]::Ceiling($Min); if ($m -ge 60) { '{0} h {1:00} min' -f [math]::Floor($m / 60), ($m % 60) } else { "$m min" } }
-# -Simulate (fix round 4): the fakes replace every Windows call and redirect the paths.
+# -Simulate: the fakes replace every Windows call and redirect the paths.
 $simArg = @()
 if ($Simulate) { . (Join-Path $Spike 'tests\sim-fakes.ps1') -SimFor 'run-all'; $simArg = @('-Simulate') }
 
@@ -111,7 +111,7 @@ if ($withSandbox) {
         foreach ($w in @($pf.why)) { Say "  - $w" 'Yellow' }
         foreach ($t in @($pf.task0_worktrees_with_a_deploy)) { Say "  To include it, add:  -Task0Repo `"$t`"" 'Yellow' }
         $stages = @($stages | Where-Object { $_.script -ne 'run-sandbox.ps1' })
-        # A run that would run nothing is not a success (scope-cut review M10).
+        # A run that would run nothing is not a success.
         if ($stages.Count -eq 0) {
             Say 'Nothing to run: S1.9 cannot start (above), and no other check was asked for.' 'Red'
             exit 2
@@ -133,7 +133,7 @@ $outcomes = @()
 foreach ($s in $stages) {
     Write-Host ''
     Say ("######## {0} ({1:HH:mm})" -f $s.name, (Get-Date)) 'Yellow'
-    # Non-interactive (scope-cut review M7), so a prompt nobody foresaw is an error, not a wait.
+    # Non-interactive, so a prompt nobody foresaw is an error, not a wait.
     # Part B's run-spike.ps1 asks the owner by design, so it alone is left interactive (-PartB).
     $ni = @(if ($s.script -ne 'run-spike.ps1') { '-NonInteractive' })
     & pwsh -NoProfile @ni -File (Join-Path $Spike $s.script) @($s.args) @simArg
