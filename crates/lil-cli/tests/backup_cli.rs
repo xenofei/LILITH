@@ -623,7 +623,7 @@ fn run_never_skips_a_drive_at_fault() {
             (
                 "BLUE: The backup drive BLUE is connected, but LILITH's backups aren't on it. \
                  Nothing was written to it.",
-                "BLUE: No backups yet; Connected, but its backups weren't found",
+                "BLUE: No backups yet; connected, but its backups weren't found",
             )
         };
         let out = d.env.lil(&["backup", "status"]);

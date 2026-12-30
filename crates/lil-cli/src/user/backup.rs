@@ -661,7 +661,7 @@ fn status_lines(answer: &Value, times: &Times<'_>) -> Vec<String> {
         let seen = if d["seen"].as_bool() == Some(true) {
             "connected"
         } else if d["backups_missing"] == true {
-            "Connected, but its backups weren't found"
+            "connected, but its backups weren't found"
         } else {
             "not connected"
         };
