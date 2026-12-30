@@ -241,9 +241,30 @@ reason = "not an event: answered 3 (by closing the connection 3)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/server/mod.rs"
-count = 7
+count = 1
 plan = "none"
-reason = "not an event: answered 7 (by the process's exit code 7)"
+reason = "not an event: answered 1 (by the process's exit code 1)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/server/open.rs"
+count = 4
+plan = "none"
+reason = "not an event: answered 4 (by the process's exit code 4)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/server/shutdown.rs"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (by the process's exit code 1)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/server/watch.rs"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (by the process's exit code 1)"
 
 [[allow]]
 check = "background-warning"

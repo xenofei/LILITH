@@ -57,7 +57,7 @@ const PLAIN: &[(&str, &[&str])] = &[
         &["what", "when", PROVIDER],
     ),
     ("crates/lil-core/src/projects/staleness.rs", &["version"]),
-    ("crates/lil-core/src/server/mod.rs", &["section"]),
+    ("crates/lil-core/src/server/suite_settings.rs", &["section"]),
     ("crates/lil-core/src/tools/dispatcher.rs", &["d.name"]),
     ("crates/lil-core/src/tools/record_stage.rs", &["d.name"]),
 ];
@@ -129,10 +129,8 @@ const DEBUGGED: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/meter/caps.rs", &["outside", "spent"]),
     ("crates/lil-core/src/resources/mod.rs", &["purged"]),
     ("crates/lil-core/src/rpc.rs", &["timeout"]),
-    (
-        "crates/lil-core/src/server/mod.rs",
-        &["outcome", "report.steps"],
-    ),
+    ("crates/lil-core/src/server/mod.rs", &["outcome"]),
+    ("crates/lil-core/src/server/shutdown.rs", &["report.steps"]),
     ("crates/lil-core/src/store/order.rs", &["unlisted"]),
     ("crates/lil-core/src/store/suite_toml.rs", &["moved_from"]),
     ("crates/lil-core/src/store/versions.rs", &["stays"]),
