@@ -548,7 +548,7 @@ impl Diagnostics {
                     let folder = to.parent().unwrap_or(&to);
                     let name = to.file_name().unwrap_or_default().to_string_lossy();
                     fsops::sweep_dead_temps(folder);
-                    let temp = free_temp_name(folder, &name).map_err(Failed::Write)?;
+                    let (_running, temp) = free_temp_name(folder, &name).map_err(Failed::Write)?;
                     fsops::write_new_file(&to, &temp, &bytes, &fp).map_err(Failed::To)?;
                     to
                 }

@@ -136,9 +136,9 @@ async fn two_saves_to_one_name_at_once_dont_share_a_temporary_file() {
 
 /// A save removes what a dead process left in the folder more than a day ago under exactly the
 /// name of a save's temporary file, and nothing else: not a fresh one or one from the future,
-/// not a running process's, not another file's than a zip's, no other form of name, no folder and
-/// no link. One that can't be
-/// removed doesn't fail the save.
+/// not another file's than a zip's, no other form of name, no folder and no link. One that can't
+/// be removed doesn't fail the save. An id that now belongs to a process that started later, here
+/// this one, is a dead process's too (a running writer's file is kept: `store::writer`'s tests).
 #[tokio::test] // spec: QA-121
 #[allow(clippy::disallowed_methods)] // the test's own folder, link and open file
 async fn a_save_sweeps_only_its_own_old_leftovers() {
@@ -158,6 +158,7 @@ async fn a_save_sweeps_only_its_own_old_leftovers() {
     let gone = [
         put(format!(".my bundle.zip{TMP_MARKER}{dead}-1"), old),
         put(format!(".another.zip{TMP_MARKER}{dead}-2"), old),
+        put(format!(".given again.zip{TMP_MARKER}{live}-5"), old),
     ];
     let mut kept = BTreeSet::from([
         put(
@@ -165,7 +166,6 @@ async fn a_save_sweeps_only_its_own_old_leftovers() {
             now - TWO_DAYS / 4,
         ),
         put(format!(".future.zip{TMP_MARKER}{dead}-4"), now + TWO_DAYS),
-        put(format!(".live.zip{TMP_MARKER}{live}-5"), old),
         put(format!(".x.zip{LEGACY_TMP_MARKER}{dead}-6"), old),
         put(format!(".x.zip{BAK_MARKER}{dead}-7"), old),
         put(format!(".x.zip{}{dead}-8", TMP_MARKER.to_uppercase()), old),

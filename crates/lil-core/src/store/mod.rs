@@ -40,6 +40,7 @@ pub mod trash;
 pub mod trust_names;
 pub mod versions;
 pub mod write;
+mod writer;
 
 pub use failpoints::{ENV_FAILPOINTS, FailAction, FailPoints, armed};
 pub use fsops::ensure_dir;

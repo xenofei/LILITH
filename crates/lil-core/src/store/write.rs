@@ -21,7 +21,7 @@
 //! middle of a put-back), the call stops there and keeps its pending row, as a crash would, and
 //! the next `recover()` resolves the files.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read as _};
@@ -54,6 +54,7 @@ use super::failpoints::FailPoints;
 use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
 use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
+use super::writer::{Running, write_runs, writer_runs};
 use crate::events::{Op, PlacedSink};
 use crate::write_gate;
 
@@ -817,27 +818,6 @@ const REMOVE_TEMP: &str = "write.remove_temp";
 /// recovery's resolution of the row (`recover.resolve_row`) settles it.
 const CLEAR_PENDING: &str = "write.clear_pending";
 
-/// The `n` of every write of this process that runs now: a temp or backup file with this pid and
-/// another `n` is what a write that has ended left behind.
-static RUNNING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
-
-/// One write's place in [`RUNNING`], which it leaves when it ends, however it ends.
-#[derive(Debug)]
-struct Running(u64);
-
-impl Running {
-    fn start(n: u64) -> Running {
-        lock(&RUNNING).insert(n);
-        Running(n)
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        lock(&RUNNING).remove(&self.0);
-    }
-}
-
 /// The names beside one target for one write, kept for as long as the write runs.
 #[derive(Debug)]
 struct Names {
@@ -885,21 +865,22 @@ impl Names {
 
 /// A temp name (`.<name>.lil-tmp-<pid>-<n>`) that nothing in `dir` has, for a file that is written
 /// new outside the store's own writes: a diagnostics bundle saved where you picked. A dead
-/// process's leftover under a pid Windows gave this one again is skipped.
-pub(crate) fn free_temp_name(dir: &Path, name: &str) -> io::Result<String> {
+/// process's leftover under a pid Windows gave this one again is skipped. The write counts as
+/// running for as long as the [`Running`] is kept.
+pub(crate) fn free_temp_name(dir: &Path, name: &str) -> io::Result<(Running, String)> {
     let pid = std::process::id();
     (0..100)
         .map(|_| {
             let n = NEXT_N.fetch_add(2, Ordering::Relaxed);
-            format!(".{name}{TMP_MARKER}{pid}-{n}")
+            (Running::start(n), format!(".{name}{TMP_MARKER}{pid}-{n}"))
         })
-        .find(|temp| !exists(&dir.join(temp)))
+        .find(|(_, temp)| !exists(&dir.join(temp)))
         .ok_or_else(|| io::Error::other("no free temporary name beside the target"))
 }
 
 /// Which leftover a dot-file beside a target is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeftoverKind {
+pub(super) enum LeftoverKind {
     Temp,
     Backup,
 }
@@ -1063,26 +1044,17 @@ fn backups_of(dir: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
     Ok(found.into_iter().map(|(_, _, p)| p).collect())
 }
 
-/// Whether process `pid` still runs. A process that can't be opened for another reason than
-/// "not found" counts as running, so its temp files are kept.
-fn pid_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    match lil_platform::process::open(pid) {
-        Ok(process) => !matches!(process.exit_code(), Ok(Some(_))),
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
-    }
-}
-
-/// Whether `name` is exactly a zip's temp name as this version writes it
-/// (`.<name>.zip.lil-tmp-<pid>-<n>`: no legacy marker, no leading zero) of a process that no
-/// longer runs.
-pub(super) fn is_dead_zip_temp(name: &str) -> bool {
-    parse_leftover(name).is_some_and(|(_, target, pid, n)| {
+/// Whether the name of `path` is exactly a zip's temp name as this version writes it
+/// (`.<name>.zip.lil-tmp-<pid>-<n>`: no legacy marker, no leading zero), and its writer has ended
+/// ([`writer_runs`]).
+pub(super) fn is_dead_zip_temp(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    parse_leftover(name).is_some_and(|(kind, target, pid, n)| {
         target.to_ascii_lowercase().ends_with(".zip")
             && name == format!(".{target}{TMP_MARKER}{pid}-{n}")
-            && !pid_alive(pid)
+            && !writer_runs(path, kind, pid, n)
     })
 }
 
@@ -1094,27 +1066,19 @@ pub(super) fn is_dead_zip_temp(name: &str) -> bool {
 /// resolves it, or for good when recovery can't, and the file may have been deleted since. A
 /// dead process's leftovers don't count either. Another running process may be the core that
 /// serves the workspace while this one only reads it, and whether its write still runs can't be
-/// told, so its files count: the caller must not wait for them without end.
+/// told, so its files count, unless it started after they were written ([`write_runs`]): the caller
+/// must not wait for them without end.
 pub(crate) fn swap_in_progress(dir: &Path, name: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(lil_platform::fs::long_path(dir)) else {
         return false;
     };
     let wanted = super::paths::path_key(name);
     entries.flatten().any(|entry| {
-        parse_leftover(&entry.file_name().to_string_lossy()).is_some_and(|(_, target, pid, n)| {
-            super::paths::path_key(&target) == wanted && write_runs(pid, n)
+        let name = entry.file_name();
+        parse_leftover(&name.to_string_lossy()).is_some_and(|(kind, target, pid, n)| {
+            super::paths::path_key(&target) == wanted && write_runs(&dir.join(&name), kind, pid, n)
         })
     })
-}
-
-/// Whether the write behind the working name `<pid>-<n>` still runs, as far as can be told.
-fn write_runs(pid: u32, n: u64) -> bool {
-    if pid != std::process::id() {
-        return pid_alive(pid);
-    }
-    // A write's second backup has the number after its own ([`NEXT_N`]).
-    let running = lock(&RUNNING);
-    running.contains(&n) || n.checked_sub(1).is_some_and(|n| running.contains(&n))
 }
 
 pub(super) type PathLock = tokio::sync::Mutex<()>;
@@ -3027,8 +2991,8 @@ impl Store {
     // -----------------------------------------------------------------------------------------
 
     /// Run by a read-write core at workspace open (Appendix E recovery rules):
-    /// - temp files of processes that no longer run are removed, except one that holds the only
-    ///   copy of a finished write ([`Store::rescue_temp`]);
+    /// - temp files whose writer no longer runs ([`writer_runs`]) are removed, except one that
+    ///   holds the only copy of a finished write ([`Store::rescue_temp`]);
     /// - each pending row is resolved (its backups by the five rules), then the row cleared;
     /// - a backup left without a row is restored when its target is missing; otherwise it is
     ///   removed when it equals the target or the generated hash, and else moved aside to a
@@ -3087,8 +3051,9 @@ impl Store {
         }
 
         for temp in leftovers.iter().filter(|l| l.kind == LeftoverKind::Temp) {
-            let pid = temp.pid;
-            if blocking(move || Ok(pid_alive(pid))).await.unwrap_or(true) {
+            let (path, kind, pid, n) = (temp.path.clone(), temp.kind, temp.pid, temp.n);
+            let runs = blocking(move || Ok(writer_runs(&path, kind, pid, n))).await;
+            if runs.unwrap_or(true) {
                 continue;
             }
             let rel = self.rel_of(&temp.path);
