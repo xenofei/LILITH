@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use lil_platform::fs::{FileIdentity, Probe as _, SystemProbe};
 
@@ -121,22 +120,37 @@ fn look(root: &Path, args: &[String], kinds: &HashSet<String>) -> Shelf {
     out
 }
 
+/// Why [`hash_file`] has no hash.
+#[derive(Debug)]
+pub enum HashError {
+    Cancelled,
+    /// The file can't be read.
+    Unreadable,
+    /// The hash can't be kept.
+    State(StateError),
+}
+
 /// The SHA-256 of `file`, read now and kept in `db` with its family, so the inventory doesn't
 /// read the file again. `cancelled` is asked before each chunk.
 ///
 /// # Errors
-/// The file can't be read; [`std::io::ErrorKind::Interrupted`] when it was cancelled.
+/// [`HashError`].
 pub async fn hash_file(
     file: &ShelfFile,
-    db: &Arc<StateDb>,
+    db: &StateDb,
     cancelled: Cancelled,
-) -> std::io::Result<String> {
+) -> Result<String, HashError> {
     let path = file.path.clone();
     let read = tokio::task::spawn_blocking(move || {
         read_model(&SystemProbe, &path, true, cancelled.as_ref())
     });
-    let (family, sha256) = read.await.map_err(std::io::Error::other)??;
-    let sha256 = sha256.ok_or_else(|| std::io::Error::other("the file has no hash"))?;
+    let (family, sha256) = match read.await {
+        Ok(Ok((family, Some(sha256)))) => (family, sha256),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+            return Err(HashError::Cancelled);
+        }
+        _ => return Err(HashError::Unreadable),
+    };
     let row = (
         file.id.size,
         file.id.last_write,
@@ -146,9 +160,8 @@ pub async fn hash_file(
         family.is_some(),
     );
     let path = file.path.display().to_string();
-    if let Err(e) = write_rows(db, vec![(path, row)], Vec::new()).await {
-        // The hash is right all the same; the next look reads the file again.
-        tracing::warn!(error = %e, "the hash of a model file could not be kept");
-    }
+    write_rows(db, vec![(path, row)], Vec::new())
+        .await
+        .map_err(HashError::State)?;
     Ok(sha256)
 }

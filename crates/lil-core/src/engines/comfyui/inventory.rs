@@ -573,6 +573,9 @@ impl InventoryHandler {
                 "",
             )))
         })?;
+        for warning in registry.iter().flat_map(|model| &model.warnings) {
+            tracing::info!(at = %warning.pointer, "a value in registry/models.yaml isn't one its field can have, and is left out");
+        }
         // Kept for `engines.environment` and `lil doctor` when the environment changed; one that
         // can't be kept is logged, and the inventory goes on.
         let kept = serde_json::to_value(&environment).unwrap_or(Value::Null);
