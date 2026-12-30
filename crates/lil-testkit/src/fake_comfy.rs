@@ -19,22 +19,38 @@
 //! **Execution.** One prompt runs at a time, in the order accepted. Which prompt runs is decided
 //! when a prompt is accepted or one ends, so `/queue` is exact as soon as a call returns. A run
 //! sends `execution_start` and `execution_cached` (naming the prompt's nodes that
-//! [`FakeComfy::cached_nodes`] marks cached; those send nothing else and save nothing), then for
-//! each other node that saves nothing a
+//! [`FakeComfy::cached_nodes`] marks cached; those run nothing and write nothing), then runs
+//! the graph's branches one after another, one per `Save*` node with a `filename_prefix` input
+//! (`fake_comfy/graph.rs`), so each picture is saved before the next branch starts. ComfyUI
+//! promises no order of the branches; here it is the graph's, or the test's
+//! ([`FakeComfy::run_branches_in`]). In a branch,
+//! each node that saves nothing sends a
 //! `progress_state` (`running`), `executing`, and for a node that reports steps (a class type
 //! starting `KSampler`, or a numeric `steps` input) one `progress` and one `progress_state` per
 //! step, then a `progress_state` (`finished`). Then (unless it is held,
-//! [`FakeComfy::hold_prompts`]) it writes one PNG per `Save*` node with a `filename_prefix`
-//! input into [`FakeComfy::output_dir`] as ComfyUI names them (`<prefix>_00001_.png`), with
-//! `progress_state`, `executing` and `executed` for each, then `execution_success` and
+//! [`FakeComfy::hold_prompts`]) the branch's save writes one PNG into
+//! [`FakeComfy::output_dir`] as ComfyUI names them (`<prefix>_00001_.png`), with
+//! `progress_state`, `executing` and `executed`. The prompt ends with `execution_success` and
 //! `executing` with `node: null`. As ComfyUI 0.42.1 does, `/history` keeps only the
 //! `execution_*` messages and a `meta` entry per output node, output images carry media
 //! `metadata`, and job items carry `previewable_outputs_count` and `preview_output`. Events go to the websocket clients whose `clientId` is the
 //! prompt's `client_id` (every client when it has none); `status` goes to every client.
 //!
+//! **Pictures.** A picture's bytes follow from what leads to it in the graph;
+//! [`FakeComfy::picture`] gives the same bytes to a test.
+//!
+//! **Stopping.** A prompt that is cancelled or fails keeps the outputs it had saved, in its
+//! `/history` entry too. [`FakeComfy::hold_next_after`] keeps a prompt waiting after an output,
+//! for a cancel at a known point; [`FakeComfy::fail_next_after`] lets it fail there.
+//!
 //! Prompts are never real work: no time passes in the fake except what the scheduling of its
 //! own task takes.
 
+mod graph;
+pub mod node_classes;
+mod picture;
+
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -59,6 +75,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
+use graph::{Branch, branches, node_ids, node_steps, save_nodes, with_class};
+
 /// How the fake goes quiet after a delete ([`FakeComfy::stall_after_delete`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stall {
@@ -68,7 +86,8 @@ pub enum Stall {
     Hang,
 }
 
-/// A failure [`FakeComfy::fail_next`] injects into the next prompt.
+/// A failure [`FakeComfy::fail_next`] or [`FakeComfy::fail_next_after`] injects into the next
+/// prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeFailure {
     /// The prompt runs and ends with an `execution_error` whose `exception_type` is
@@ -213,9 +232,11 @@ impl FakeComfy {
     /// From now on, the nodes of each prompt whose ids are in `nodes` are served from the
     /// cache, as ComfyUI does for a node whose inputs didn't change: the run's
     /// `execution_cached` names them, and they send no `executing`, `progress` or
-    /// `progress_state` and write no output. A Save node left out runs again and writes its
-    /// output, as ComfyUI's does with the suite's own `filename_prefix`, part of its cache key.
-    /// An empty list ends it.
+    /// `progress_state` and write no output. A cached Save node that has saved the same picture
+    /// under the same `filename_prefix` since the fake started names that file again (`executed`,
+    /// `/history`), as a second attempt of one job gets it. A Save node left out runs again and
+    /// writes its output, as ComfyUI's does with the suite's own `filename_prefix`, part of its
+    /// cache key. An empty list ends it.
     pub fn cached_nodes(&self, nodes: &[&str]) {
         self.shared.lock().cached = nodes.iter().map(|n| (*n).to_string()).collect();
     }
@@ -235,9 +256,9 @@ impl FakeComfy {
         self.shared.lock().only_progress_state = on;
     }
 
-    /// While on, every prompt the suite submits stays running (after the events of its nodes
-    /// that save nothing, before any output) until [`FakeComfy::release`]. Turning it off
-    /// releases them all.
+    /// While on, every prompt the suite submits stays running (after the events of its first
+    /// branch's nodes that save nothing, before any output) until [`FakeComfy::release`]. Turning
+    /// it off releases them all.
     pub fn hold_prompts(&self, on: bool) {
         let mut st = self.shared.lock();
         st.hold = on;
@@ -250,6 +271,21 @@ impl FakeComfy {
         }
         drop(st);
         self.shared.wake.notify_one();
+    }
+
+    /// From now on, each prompt runs the branches of the save nodes `saves` first, in this order,
+    /// and then its other branches as they stand in the graph. Ids that a prompt doesn't have are
+    /// ignored; an empty list ends it.
+    pub fn run_branches_in(&self, saves: &[&str]) {
+        self.shared.lock().branch_order = saves.iter().map(|n| (*n).to_string()).collect();
+    }
+
+    /// The next prompt the suite submits stays running once it has saved `outputs` outputs, until
+    /// [`FakeComfy::release`] or a cancel: a cancel then finds exactly those outputs made. With 0
+    /// it waits where [`FakeComfy::hold_prompts`] holds. Outputs count in the order the branches
+    /// run. Calls queue up: each prompt accepted takes the oldest one.
+    pub fn hold_next_after(&self, outputs: u32) {
+        self.shared.lock().hold_next.push_back(outputs);
     }
 
     /// Lets a held prompt (or an outside one) finish. Unknown ids are ignored.
@@ -305,7 +341,21 @@ impl FakeComfy {
     /// The next prompt the suite submits fails as `kind` says ([`FakeFailure`]). Calls queue
     /// up: each `POST /prompt` takes the oldest one.
     pub fn fail_next(&self, kind: FakeFailure) {
-        self.shared.lock().fail_next.push_back(kind);
+        self.fail_next_after(0, kind);
+    }
+
+    /// [`FakeComfy::fail_next`], once the prompt has saved `outputs` outputs: the next node to run
+    /// starts and fails, and `/history` keeps the outputs made. A prompt with no node left to run
+    /// after that many outputs succeeds.
+    ///
+    /// # Panics
+    /// If `outputs` isn't 0 for a `kind` that answers the `POST /prompt` itself.
+    pub fn fail_next_after(&self, outputs: u32, kind: FakeFailure) {
+        assert!(
+            outputs == 0 || !kind.at_post(),
+            "{kind:?} comes before any output"
+        );
+        self.shared.lock().fail_next.push_back((outputs, kind));
     }
 
     /// The next `n` prompts the suite submits run out of GPU memory ([`FakeFailure::Oom`]).
@@ -377,6 +427,28 @@ impl FakeComfy {
         self.shared.lock().drop_after_accept = on;
     }
 
+    /// The bytes of the picture that the node `save` of `graph` (a posted one, from
+    /// [`FakeComfy::requests`]) saves: a valid PNG of 8 × 8 pixels. It depends on every input that
+    /// leads to the save (seed, texts, size, denoise, an input picture's bytes), not on node ids
+    /// or on the `filename_prefix`: branches with equal inputs give equal pictures.
+    pub fn picture(&self, graph: &Value, save: &str) -> Vec<u8> {
+        picture::picture(graph, save, &self.shared.root.join("input"))
+    }
+
+    /// From now on `GET /api/jobs/{id}` of a finished prompt has the key `key` too, with `value`:
+    /// what a newer ComfyUI adds there.
+    pub fn add_to_job_details(&self, key: &str, value: Value) {
+        self.shared.lock().job_extra.insert(key.into(), value);
+    }
+
+    /// Sends the text message `message` (`{"type", "data"}`) to every websocket client as it is,
+    /// after everything sent so far: what a newer ComfyUI says and the fake doesn't.
+    pub fn send_message(&self, message: &Value) {
+        for client in &self.shared.lock().clients {
+            let _ = client.tx.send(Message::text(message.to_string()));
+        }
+    }
+
     /// Sends one binary frame of `payload_len` bytes of image data to every websocket client:
     /// event type 1 (4 bytes, big-endian), the image type (4 bytes: 1 JPEG, 2 PNG), then the
     /// payload, to a client that hasn't announced `supports_preview_metadata`; event type 4
@@ -427,7 +499,8 @@ impl FakeComfy {
         self.shared.lock().requests.clone()
     }
 
-    /// What `GET /object_info` answers (default: `EmptyImage` and `SaveImage`).
+    /// What `GET /object_info` answers (default: `EmptyImage` and `SaveImage`;
+    /// [`node_classes::for_pictures`] has those that make and enlarge pictures).
     pub fn set_object_info(&self, v: Value) {
         self.shared.lock().object_info = v;
     }
@@ -502,7 +575,10 @@ struct Prompt {
     held: bool,
     outside: bool,
     cancel: bool,
-    fail: Option<FakeFailure>,
+    /// Held once it has saved that many outputs ([`FakeComfy::hold_next_after`]).
+    hold_after: Option<u32>,
+    /// Fails once it has saved that many outputs ([`FakeComfy::fail_next_after`]).
+    fail: Option<(u32, FakeFailure)>,
     /// Node id → `{images: [{filename, subfolder, type}]}`.
     outputs: Map<String, Value>,
     /// `[event, data]` pairs, as `/history` reports them: the `execution_*` events only.
@@ -543,6 +619,7 @@ impl Prompt {
             held: false,
             outside: false,
             cancel: false,
+            hold_after: None,
             fail: None,
             outputs: Map::new(),
             messages: Vec::new(),
@@ -676,9 +753,15 @@ struct State {
     only_progress_state: bool,
     /// The node ids served from the cache ([`FakeComfy::cached_nodes`]).
     cached: Vec<String>,
+    /// [`FakeComfy::run_branches_in`].
+    branch_order: Vec<String>,
+    /// What each save node has reported, by its `filename_prefix` and picture.
+    saved: HashMap<(String, Vec<u8>), Value>,
     /// The prompt [`FakeComfy::start_after_queue_read`] starts after the next `GET /queue`.
     start_after_read: Option<String>,
-    fail_next: std::collections::VecDeque<FakeFailure>,
+    /// With the number of outputs each lets the prompt save first.
+    fail_next: VecDeque<(u32, FakeFailure)>,
+    hold_next: VecDeque<u32>,
     on_prompt: Option<PromptHook>,
     extra_outputs: Vec<(String, bool)>,
     refuse_http: bool,
@@ -696,6 +779,8 @@ struct State {
     argv: Option<Vec<String>>,
     /// `GET /api/features`'s status and body (`None`: the default, [`FakeComfy::set_features`]).
     features: Option<(u16, String)>,
+    /// [`FakeComfy::add_to_job_details`].
+    job_extra: Map<String, Value>,
     clients: Vec<Client>,
     next_number: u64,
     next_id: u64,
@@ -706,9 +791,21 @@ struct State {
 struct Job {
     id: String,
     graph: Value,
+    branches: Vec<Branch>,
     generation: u64,
     /// The prompt's nodes served from the cache: they save nothing.
     cached: Vec<String>,
+}
+
+impl Job {
+    /// The first node to run after the first `done` branches, with its class type.
+    fn node_after(&self, done: usize) -> Option<(String, String)> {
+        self.branches[done..]
+            .iter()
+            .flat_map(|b| b.nodes.iter().chain(b.save.iter().map(|(node, _)| node)))
+            .find(|n| !self.cached.contains(n))
+            .map(|n| with_class(&self.graph, n))
+    }
 }
 
 impl State {
@@ -776,7 +873,44 @@ impl State {
         self.event(id, "progress_state", data);
     }
 
-    /// The running prompt, if the executor has not started it yet: starts it.
+    /// Node `node` starts: `progress_state` and `executing`.
+    fn node_starts(&mut self, id: &str, node: &str, steps: u64) {
+        self.node_state(id, node, "running", 0, steps);
+        self.event(
+            id,
+            "executing",
+            json!({"node": node, "display_node": node, "prompt_id": id}),
+        );
+    }
+
+    /// Runs the nodes of `job`'s branch `n` that save nothing.
+    fn run_nodes(&mut self, job: &Job, n: usize) {
+        let id = &job.id;
+        for node in &job.branches[n].nodes {
+            if job.cached.contains(node) {
+                continue;
+            }
+            // ComfyUI sends `progress` only from nodes that report steps (samplers), each step
+            // with a `progress_state`; every node reports its state.
+            let steps = node_steps(&job.graph[node]);
+            self.node_starts(id, node, steps.unwrap_or(1));
+            if let Some(steps) = steps {
+                for value in 1..=steps {
+                    if !self.only_progress_state {
+                        let data = json!({"value": value, "max": steps, "prompt_id": id,
+                                          "node": node});
+                        self.event(id, "progress", data);
+                    }
+                    self.node_state(id, node, "running", value, steps);
+                }
+            }
+            let max = steps.unwrap_or(1);
+            self.node_state(id, node, "finished", max, max);
+        }
+    }
+
+    /// The running prompt, if the executor has not started it yet: starts it and runs the nodes
+    /// of its first branch.
     fn next_job(&mut self) -> Option<Job> {
         let id = self.running.clone()?;
         let generation = self.generation;
@@ -794,6 +928,7 @@ impl State {
             .collect();
         let job = Job {
             id: id.clone(),
+            branches: branches(&graph, &self.branch_order),
             graph,
             generation,
             cached,
@@ -809,33 +944,7 @@ impl State {
             "execution_cached",
             json!({"nodes": job.cached, "prompt_id": id, "timestamp": ts}),
         );
-        let saving: Vec<String> = save_nodes(&job.graph).into_iter().map(|(n, _)| n).collect();
-        for node in node_ids(&job.graph) {
-            if saving.contains(&node) || job.cached.contains(&node) {
-                continue;
-            }
-            // ComfyUI sends `progress` only from nodes that report steps (samplers), each step
-            // with a `progress_state`; every node reports its state.
-            let steps = node_steps(&job.graph[&node]);
-            self.node_state(&id, &node, "running", 0, steps.unwrap_or(1));
-            self.event(
-                &id,
-                "executing",
-                json!({"node": node, "display_node": node, "prompt_id": id}),
-            );
-            if let Some(steps) = steps {
-                for value in 1..=steps {
-                    if !self.only_progress_state {
-                        let data = json!({"value": value, "max": steps, "prompt_id": id,
-                                          "node": node});
-                        self.event(&id, "progress", data);
-                    }
-                    self.node_state(&id, &node, "running", value, steps);
-                }
-            }
-            let max = steps.unwrap_or(1);
-            self.node_state(&id, &node, "finished", max, max);
-        }
+        self.run_nodes(&job, 0);
         Some(job)
     }
 
@@ -905,6 +1014,7 @@ impl State {
         self.prompts.clear();
         self.queue.clear();
         self.running = None;
+        self.saved.clear();
         // Dropping the senders ends every websocket connection.
         self.clients.clear();
         self.restart_after = None;
@@ -923,84 +1033,126 @@ async fn executor(shared: Arc<Shared>) {
     }
 }
 
-/// The node a failure or an interruption is reported on: the first one.
+/// The node a failure or an interruption before the first output is reported on: the first one.
 fn first_node(graph: &Value) -> (String, String) {
-    let id = node_ids(graph).into_iter().next().unwrap_or_default();
-    let class = graph[&id]["class_type"].as_str().unwrap_or("").to_string();
-    (id, class)
+    with_class(
+        graph,
+        &node_ids(graph).into_iter().next().unwrap_or_default(),
+    )
 }
 
 /// Whether the run of `job` may go on: `false` when the fake restarted or the prompt was
-/// cancelled (then ended here).
-fn still_running(st: &mut State, job: &Job) -> bool {
+/// cancelled (then ended here, on the node `at`).
+fn still_running(st: &mut State, job: &Job, at: &(String, String)) -> bool {
     if st.generation != job.generation {
         return false;
     }
     match st.prompt(&job.id) {
         None => false,
         Some(p) if p.cancel => {
-            st.interrupt(&job.id, first_node(&job.graph));
+            st.interrupt(&job.id, at.clone());
             false
         }
         Some(_) => true,
     }
 }
 
-async fn run(shared: &Shared, job: Job) {
+/// The point after `saved` outputs of `job`, where `next` is the node to run next (`None`: no node
+/// is left). The prompt waits here while it is held, and fails here if it is meant to. Returns
+/// whether the run goes on.
+async fn pass(shared: &Shared, job: &Job, saved: u32, next: Option<(String, String)>) -> bool {
+    let at = next.clone().unwrap_or_else(|| first_node(&job.graph));
     // Held prompts wait here until released (or cancelled, or forgotten).
     loop {
         {
             let mut st = shared.lock();
-            if !still_running(&mut st, &job) {
-                return;
+            if !still_running(&mut st, job, &at) {
+                return false;
             }
-            if st.prompt(&job.id).is_some_and(|p| !p.held) {
+            let Some(p) = st.prompt_mut(&job.id) else {
+                return false;
+            };
+            if p.hold_after.take_if(|after| *after == saved).is_some() {
+                p.held = true;
+            }
+            if !p.held {
                 break;
             }
         }
         shared.wake.notified().await;
     }
-    {
-        let mut st = shared.lock();
-        let failure = st.prompt_mut(&job.id).and_then(|p| p.fail.take());
-        if let Some(failure) = failure {
-            st.fail(&job.id, &failure, first_node(&job.graph));
-            return;
-        }
+    if next.is_none() {
+        return true;
     }
-    for (node, prefix) in save_nodes(&job.graph) {
-        if job.cached.contains(&node) {
-            continue;
-        }
-        if !still_running(&mut shared.lock(), &job) {
-            return;
-        }
-        {
+    let mut st = shared.lock();
+    let failure = st
+        .prompt_mut(&job.id)
+        .and_then(|p| p.fail.take_if(|(after, _)| *after == saved));
+    let Some((_, failure)) = failure else {
+        return true;
+    };
+    if saved > 0 {
+        let steps = node_steps(&job.graph[&at.0]).unwrap_or(1);
+        st.node_starts(&job.id, &at.0, steps);
+    }
+    st.fail(&job.id, &failure, at);
+    false
+}
+
+async fn run(shared: &Shared, job: Job) {
+    let first = first_node(&job.graph);
+    if !pass(shared, &job, 0, Some(first.clone())).await {
+        return;
+    }
+    let mut saved = 0;
+    for (n, branch) in job.branches.iter().enumerate() {
+        // `next_job` ran the nodes of the first one.
+        if n > 0 {
             let mut st = shared.lock();
-            st.node_state(&job.id, &node, "running", 0, 1);
-            let data = json!({"node": node, "display_node": node, "prompt_id": job.id});
-            st.event(&job.id, "executing", data);
+            let at = job.node_after(n).unwrap_or_else(|| first.clone());
+            if !still_running(&mut st, &job, &at) {
+                return;
+            }
+            st.run_nodes(&job, n);
         }
-        let (subfolder, file) = write_output(&shared.root.join("output"), &prefix);
+        let Some((node, prefix)) = &branch.save else {
+            continue;
+        };
+        let bytes = picture::picture(&job.graph, node, &shared.root.join("input"));
+        let output = (prefix.clone(), bytes);
+        let cached = job.cached.contains(node);
+        let image = if cached {
+            match shared.lock().saved.get(&output) {
+                Some(image) => image.clone(),
+                None => continue,
+            }
+        } else {
+            shared.lock().node_starts(&job.id, node, 1);
+            let (subfolder, file) = write_output(&shared.root.join("output"), prefix, &output.1);
+            // ComfyUI 0.42.1 adds the file's media metadata.
+            json!({"filename": file, "subfolder": subfolder, "type": "output",
+                   "metadata": {"kind": "image", "width": picture::SIDE,
+                                "height": picture::SIDE}})
+        };
         // In a block, so the guard is gone before the await.
         let go_on = {
             let mut st = shared.lock();
             if st.generation != job.generation {
                 return;
             }
-            // The fake's PNG is 1x1; ComfyUI 0.42.1 adds the file's media metadata.
-            let image = json!({"filename": file, "subfolder": subfolder, "type": "output",
-                               "metadata": {"kind": "image", "width": 1, "height": 1}});
             if let Some(p) = st.prompt_mut(&job.id) {
                 p.outputs
                     .insert(node.clone(), json!({"images": [image.clone()]}));
             }
             let data = json!({"node": node, "display_node": node,
-                              "output": {"images": [image]}, "prompt_id": job.id});
+                              "output": {"images": [image.clone()]}, "prompt_id": job.id});
             st.event(&job.id, "executed", data);
-            st.node_state(&job.id, &node, "finished", 1, 1);
+            if !cached {
+                st.node_state(&job.id, node, "finished", 1, 1);
+                st.saved.insert(output, image);
+            }
             match st.restart_after {
-                Some(after) => {
+                Some(after) if !cached => {
                     st.outputs_since_armed += 1;
                     let restart = st.outputs_since_armed >= after;
                     if restart {
@@ -1008,16 +1160,20 @@ async fn run(shared: &Shared, job: Job) {
                     }
                     !restart
                 }
-                None => true,
+                _ => true,
             }
         };
         if !go_on {
             return;
         }
         tokio::task::yield_now().await;
+        saved += 1;
+        if !pass(shared, &job, saved, job.node_after(n + 1)).await {
+            return;
+        }
     }
     let mut st = shared.lock();
-    if !still_running(&mut st, &job) {
+    if !still_running(&mut st, &job, &first) {
         return;
     }
     let extra = std::mem::take(&mut st.extra_outputs);
@@ -1038,7 +1194,7 @@ async fn run(shared: &Shared, job: Job) {
     st.finish(&job.id, Phase::Completed);
 }
 
-/// A 1×1 PNG.
+/// A 1×1 PNG: what [`FakeComfy::report_extra_output`] writes.
 const PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
@@ -1047,9 +1203,9 @@ const PNG: &[u8] = &[
     0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-/// Writes the next `<prefix>_<n:05>_.png` under `output` (a `/` in the prefix names a
+/// Writes `bytes` as the next `<prefix>_<n:05>_.png` under `output` (a `/` in the prefix names a
 /// subfolder); returns `(subfolder, file name)`.
-fn write_output(output: &Path, prefix: &str) -> (String, String) {
+fn write_output(output: &Path, prefix: &str, bytes: &[u8]) -> (String, String) {
     let (subfolder, base) = prefix.rsplit_once('/').unwrap_or(("", prefix));
     let dir = output.join(subfolder);
     std::fs::create_dir_all(&dir)
@@ -1071,44 +1227,9 @@ fn write_output(output: &Path, prefix: &str) -> (String, String) {
         })
         .unwrap_or(0);
     let file = format!("{base}_{:05}_.png", taken + 1);
-    std::fs::write(dir.join(&file), PNG)
+    std::fs::write(dir.join(&file), bytes)
         .unwrap_or_else(|e| panic!("cannot write {}: {e}", dir.join(&file).display()));
     (subfolder.to_string(), file)
-}
-
-/// The graph's node ids, numeric ones in numeric order.
-/// The steps a node reports (`progress`): a class type starting `KSampler` (20 steps unless its
-/// `steps` input says otherwise), or any node with a numeric `steps` input; at most 1,000.
-fn node_steps(node: &Value) -> Option<u64> {
-    let steps = node["inputs"]["steps"].as_u64();
-    let sampler = node["class_type"]
-        .as_str()
-        .is_some_and(|c| c.starts_with("KSampler"));
-    steps.or(sampler.then_some(20)).map(|s| s.clamp(1, 1000))
-}
-
-fn node_ids(graph: &Value) -> Vec<String> {
-    let mut ids: Vec<String> = graph
-        .as_object()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-    ids.sort_by_key(|id| (id.parse::<u64>().unwrap_or(u64::MAX), id.clone()));
-    ids
-}
-
-/// `(node id, filename_prefix)` of each `Save*` node with a string `filename_prefix`.
-fn save_nodes(graph: &Value) -> Vec<(String, String)> {
-    node_ids(graph)
-        .into_iter()
-        .filter_map(|id| {
-            let node = &graph[&id];
-            let class = node["class_type"].as_str()?;
-            let prefix = node["inputs"]["filename_prefix"].as_str()?;
-            class
-                .starts_with("Save")
-                .then(|| (id.clone(), prefix.to_string()))
-        })
-        .collect()
 }
 
 fn now_ms() -> u64 {
@@ -1255,10 +1376,19 @@ async fn handle(
             Err(why) => json_response(StatusCode::BAD_REQUEST, &json!({"error": why})),
         },
         (&Method::POST, ["api", "jobs", "cancel"]) => cancel_batch(&shared, &bytes),
-        (&Method::GET, ["api", "jobs", id]) => match shared.lock().prompt(id) {
-            Some(p) => json_response(StatusCode::OK, &p.job(true)),
-            None => json_response(StatusCode::NOT_FOUND, &json!({"error": "Job not found"})),
-        },
+        (&Method::GET, ["api", "jobs", id]) => {
+            let st = shared.lock();
+            match st.prompt(id) {
+                Some(p) => {
+                    let mut job = p.job(true);
+                    if let (true, Some(fields)) = (p.finished(), job.as_object_mut()) {
+                        fields.extend(st.job_extra.clone());
+                    }
+                    json_response(StatusCode::OK, &job)
+                }
+                None => json_response(StatusCode::NOT_FOUND, &json!({"error": "Job not found"})),
+            }
+        }
         (&Method::POST, ["api", "jobs", id, "cancel"]) => {
             let cancelled = cancel(&shared, id);
             json_response(StatusCode::OK, &json!({"cancelled": cancelled}))
@@ -1356,14 +1486,14 @@ fn post_prompt(shared: &Arc<Shared>, body: Option<Value>) -> Result<Response<Ful
     }
     let mut st = shared.lock();
     match st.fail_next.front() {
-        Some(FakeFailure::Refuse503) => {
+        Some((_, FakeFailure::Refuse503)) => {
             st.fail_next.pop_front();
             return Ok(json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({"error": "the fake ComfyUI refused the prompt"}),
             ));
         }
-        Some(FakeFailure::Reject400 { node_errors }) => {
+        Some((_, FakeFailure::Reject400 { node_errors })) => {
             let mut answer = json!({"error": {"type": "prompt_outputs_failed_validation"}});
             if !node_errors.is_null() {
                 answer["node_errors"] = node_errors.clone();
@@ -1371,7 +1501,7 @@ fn post_prompt(shared: &Arc<Shared>, body: Option<Value>) -> Result<Response<Ful
             st.fail_next.pop_front();
             return Ok(json_response(StatusCode::BAD_REQUEST, &answer));
         }
-        Some(FakeFailure::AcceptLate) => {
+        Some((_, FakeFailure::AcceptLate)) => {
             st.fail_next.pop_front();
             drop(st);
             let late = Arc::clone(shared);
@@ -1427,9 +1557,10 @@ fn accept(shared: &Shared, body: &Value) -> Result<(String, u64), Box<Response<F
     let mut prompt = Prompt::new(&mut st, id.clone(), graph, client_id, extra);
     prompt.held = st.hold;
     prompt.fail = match st.fail_next.front() {
-        Some(f) if !f.at_post() => st.fail_next.pop_front(),
+        Some((_, f)) if !f.at_post() => st.fail_next.pop_front(),
         _ => None,
     };
+    prompt.hold_after = st.hold_next.pop_front();
     let number = prompt.number;
     st.prompts.push(prompt);
     if st.running.is_none() {
