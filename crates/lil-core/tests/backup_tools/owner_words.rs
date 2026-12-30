@@ -868,9 +868,14 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
                         let Some(body) = fn_body(&six_c, f) else {
                             continue;
                         };
-                        // More than one: a listed builder, checked on its own (above).
-                        if let [one] = literals(&body).as_slice() {
-                            messages.push(one.clone());
+                        // More than one: a listed builder, checked on its own (above); one of this
+                        // code alone gives this site's messages.
+                        let (own, code) = (literals(&body), code_of(name));
+                        let of_this_code = MESSAGE_BUILDERS.iter().any(|b| {
+                            b.name == f.as_str() && matches!(b.messages, [(c, _)] if *c == code)
+                        });
+                        if own.len() == 1 || of_this_code {
+                            messages.extend(own);
                         }
                     }
                     assert!(!messages.is_empty(), "{file}: no message read at {failure}");

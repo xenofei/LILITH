@@ -64,7 +64,7 @@ use lil_protocol::codes::{self, CodeSpec};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::drive::{self, Found, Location, Protected, SnapshotFiles};
+use super::drive::{self, Found, Location, Missing, Protected};
 use super::exclude;
 use super::readme;
 use super::records::{self, ITEMS_LISTED, LastRun, Record, RunOutcome, Step};
@@ -311,13 +311,23 @@ pub struct RunResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
 
-/// "The backup drive <label> isn't connected. Connect it, then back up again."
-pub fn missing_message(label: &str) -> String {
-    format!("The backup drive {label} isn't connected. Connect it, then back up again.")
+/// `backup.destination_missing`'s message for the drive `label`, whose backups are `missing` so.
+pub fn missing_message(label: &str, missing: Missing) -> String {
+    match missing {
+        Missing::Away | Missing::Copied => {
+            format!("The backup drive {label} isn't connected. Connect it, then back up again.")
+        }
+        Missing::NoBackups => {
+            format!("The backup drive {label} is connected, but LILITH's backups aren't on it.")
+        }
+        Missing::Unopened => format!(
+            "The backup drive {label} is connected, but LILITH can't open its backups: a file they \
+             need is missing."
+        ),
+    }
 }
 
-/// `backup.destination_missing`'s message for a run that wrote nothing to a drive that is connected
-/// without its backups ([`Look::backups_missing`]).
+/// [`missing_message`] of a run that wrote nothing to a drive with [`Missing::NoBackups`].
 pub fn backups_missing_message(label: &str) -> String {
     format!(
         "The backup drive {label} is connected, but LILITH's backups aren't on it. Nothing was \
@@ -648,19 +658,18 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
             spec,
             message,
             detail,
+            missing,
         } => {
             // Nothing was written: no backup was saved.
-            let look = (spec.code == codes::BACKUP_DESTINATION_MISSING.code)
-                .then(|| Look::now(ctx, &record));
-            let message = match look {
-                Some(look) if look.backups_missing => backups_missing_message(&record.label),
+            let message = match missing {
+                Some(Missing::NoBackups) => backups_missing_message(&record.label),
                 _ => message,
             };
             let result = RunResult {
                 detail,
                 ..refused(destination, spec, &message)
             };
-            record_run(ctx, &record, &suite_db, &result, now, None, look).await;
+            record_run(ctx, &record, &suite_db, &result, now, None, missing).await;
             result
         }
         Attempt::Saved(saved) => finish(ctx, &record, &suite_db, saved, now).await,
@@ -686,6 +695,7 @@ enum SecondPassEnd {
         spec: &'static CodeSpec,
         message: String,
         detail: Option<String>,
+        missing: Option<Missing>,
     },
     Cancelled,
 }
@@ -700,6 +710,8 @@ enum Attempt {
         message: String,
         /// restic's text ([`RunResult::detail`]).
         detail: Option<String>,
+        /// Why the backups weren't there, for `backup.destination_missing`.
+        missing: Option<Missing>,
     },
     Saved(Saved),
 }
@@ -709,7 +721,25 @@ fn failed(spec: &'static CodeSpec, message: String) -> Attempt {
         spec,
         message,
         detail: None,
+        missing: None,
     }
+}
+
+/// `backup.destination_missing`'s attempt to `record`, whose backups are `missing` so.
+fn not_there(record: &Record, missing: Missing) -> Attempt {
+    Attempt::Failed {
+        spec: &codes::BACKUP_DESTINATION_MISSING,
+        message: missing_message(&record.label, missing),
+        detail: None,
+        missing: Some(missing),
+    }
+}
+
+/// Why `record`'s backups aren't there, by a new look at the volumes: restic's exit code 10 is a
+/// drive pulled out in the middle, or a broken repository on one that is connected.
+pub fn look(facts: &Facts, record: &Record) -> Missing {
+    let (volumes, drive) = ((facts.volumes)(), record.drive());
+    drive::missing(&drive, &drive::find(&drive, &volumes), &volumes)
 }
 
 /// `backup.tool`'s attempt for `failure` on the drive `label` ([`tool_message`]).
@@ -718,6 +748,7 @@ fn tool_failed(failure: &Failure, label: &str) -> Attempt {
         spec: &codes::BACKUP_TOOL,
         message: tool_message(failure, label),
         detail: tool_detail(failure),
+        missing: None,
     }
 }
 
@@ -740,10 +771,8 @@ async fn attempt(
                 imposter = matches!(found, Found::Imposter),
                 "the backup drive wasn't found"
             );
-            return Ok(failed(
-                &codes::BACKUP_DESTINATION_MISSING,
-                missing_message(&record.label),
-            ));
+            let missing = drive::missing(&record.drive(), &found, &volumes);
+            return Ok(not_there(record, missing));
         }
     };
     if let Err(e) = records::set_seen(suite_db, id, unix_now(ctx.clock.as_ref())).await {
@@ -894,7 +923,7 @@ async fn attempt(
     let cleanup = make(None);
 
     (ctx.on_progress)(Phase::Backup, None);
-    let first = pass(ctx, &restic, Phase::Backup, &paths, None, &record.label).await;
+    let first = pass(ctx, &restic, Phase::Backup, &paths, None, record).await;
     let first = match first {
         Pass::Saved(saved) => saved,
         Pass::Cancelled => return Err(Cancelled),
@@ -907,7 +936,7 @@ async fn attempt(
         Phase::SecondPass,
         &paths,
         Some(&first.id),
-        &record.label,
+        record,
     )
     .await;
     // The first is forgotten only once the second is saved (OPS-074); else the first's backup
@@ -921,10 +950,12 @@ async fn attempt(
                     spec,
                     message,
                     detail,
+                    missing,
                 }) => SecondPassEnd::Failed {
                     spec,
                     message,
                     detail,
+                    missing,
                 },
                 _ => SecondPassEnd::Cancelled,
             };
@@ -1002,6 +1033,7 @@ async fn finish(
     };
     let mut detail = None;
     let mut failed_step = None;
+    let mut missing = None;
     let mut cancelled = false;
     match saved.second_pass {
         None => {}
@@ -1009,11 +1041,13 @@ async fn finish(
             spec,
             message: m,
             detail: d,
+            missing: gone,
         }) => {
             failed_step = Some(Step::SecondPass);
             code = Some(spec.code.to_string());
             message = Some(m);
             detail = d;
+            missing = gone;
         }
         Some(SecondPassEnd::Cancelled) => {
             failed_step = Some(Step::SecondPass);
@@ -1035,7 +1069,7 @@ async fn finish(
         partial_count,
         ms: 0,
     };
-    record_run(ctx, record, suite_db, &result, now, Some(now), None).await;
+    record_run(ctx, record, suite_db, &result, now, Some(now), missing).await;
     write_readme(id, &saved.repo, &ctx.diagnostics).await;
     if cancelled {
         // The run was cancelled: the backup is kept and recorded, and no restic runs any more.
@@ -1069,6 +1103,7 @@ async fn finish(
             restic: &restic,
             db: suite_db,
             label: &record.label,
+            look: &|| look(&ctx.facts, record),
             now,
             on_phase: &on_phase,
             diagnostics: &ctx.diagnostics,
@@ -1085,7 +1120,7 @@ async fn finish(
             result.code = Some(step.code.to_string());
             result.message = Some(step.message);
             result.detail = step.detail;
-            record_run(ctx, record, suite_db, &result, now, None, None).await;
+            record_run(ctx, record, suite_db, &result, now, None, step.missing).await;
         }
     }
     size(suite_db, id, saved.repo, &ctx.diagnostics).await;
@@ -1144,47 +1179,10 @@ async fn size(suite_db: &StateDb, id: &str, repo: PathBuf, diagnostics: &PlacedS
     }
 }
 
-/// Where the drive is of a run that ended with `backup.destination_missing`, by one more look at the
-/// volumes: a broken repository on a connected drive has the same code. The run's words and
-/// [`LastRun::away`] go by the same look.
-#[derive(Debug, Clone, Copy)]
-struct Look {
-    away: bool,
-    /// It is connected, and none of its backups is on it.
-    backups_missing: bool,
-}
-
-impl Look {
-    fn now(ctx: &RunCtx, record: &Record) -> Look {
-        let volumes = (ctx.facts.volumes)();
-        let drive = record.drive();
-        let found = drive::find(&drive, &volumes);
-        Look {
-            away: drive::away(&drive, &found, &volumes),
-            backups_missing: match &found {
-                Found::Here(repo) => matches!(
-                    drive::snapshot_files(repo),
-                    SnapshotFiles::NoRepository | SnapshotFiles::None
-                ),
-                _ => drive::backups_missing(&drive, &found, &volumes),
-            },
-        }
-    }
-}
-
-/// [`LastRun::away`] of `result`, a run to `record`, by `look` when the run took it already. What
-/// the run before it left stands ([`left_a_fault`]), as does a record that can't be read.
-async fn was_away(
-    ctx: &RunCtx,
-    record: &Record,
-    db: &StateDb,
-    result: &RunResult,
-    look: Option<Look>,
-) -> bool {
-    if result.code.as_deref() != Some(codes::BACKUP_DESTINATION_MISSING.code) {
-        return false;
-    }
-    if !look.unwrap_or_else(|| Look::now(ctx, record)).away {
+/// [`LastRun::away`] of a run to `record` whose backups were `missing` so, by the look its words go
+/// by. What the run before it left stands ([`left_a_fault`]), as does a record that can't be read.
+async fn was_away(record: &Record, db: &StateDb, missing: Option<Missing>) -> bool {
+    if missing != Some(Missing::Away) {
         return false;
     }
     // A database that fails is reported when the run is recorded in it, next.
@@ -1207,7 +1205,7 @@ fn left_a_fault(run: &LastRun) -> bool {
 }
 
 /// Records `result`, a run to `record`, as the destination's `last_run` (and `last_ok`, and the
-/// run's workspace's newest backup to it, with `saved_at`). `look`: [`was_away`]'s.
+/// run's workspace's newest backup to it, with `saved_at`). `missing`: [`was_away`]'s.
 async fn record_run(
     ctx: &RunCtx,
     record: &Record,
@@ -1215,7 +1213,7 @@ async fn record_run(
     result: &RunResult,
     now: i64,
     saved_at: Option<i64>,
-    look: Option<Look>,
+    missing: Option<Missing>,
 ) {
     let run = LastRun {
         at: lil_schema::time::rfc3339(now),
@@ -1231,7 +1229,7 @@ async fn record_run(
             .take(ITEMS_LISTED)
             .map(|p| p.display().to_string())
             .collect(),
-        away: was_away(ctx, record, db, result, look).await,
+        away: was_away(record, db, missing).await,
     };
     let saved = records::set_run(db, &record.id, &ctx.workspace.id, &run, saved_at).await;
     if let Err(e) = saved {
@@ -1345,8 +1343,9 @@ async fn pass(
     phase: Phase,
     shared_args: &[String],
     parent: Option<&str>,
-    label: &str,
+    record: &Record,
 ) -> Pass {
+    let label = record.label.as_str();
     let mut args = vec!["backup".to_string()];
     if let Some(parent) = parent {
         args.push("--parent".to_string());
@@ -1398,10 +1397,7 @@ async fn pass(
         }
         Outcome::Cancelled => return Pass::Cancelled,
         Outcome::NoRepo => {
-            return Pass::Failed(failed(
-                &codes::BACKUP_DESTINATION_MISSING,
-                missing_message(label),
-            ));
+            return Pass::Failed(not_there(record, look(&ctx.facts, record)));
         }
         Outcome::WrongPassword => {
             return Pass::Failed(failed(

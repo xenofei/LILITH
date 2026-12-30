@@ -121,7 +121,7 @@
 //! [`WorkspaceHub::open`]: crate::workspace::WorkspaceHub::open
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
@@ -136,7 +136,7 @@ use serde_json::json;
 
 use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, ConfirmPolicy, Registry, ToolMeta, facts_fn, typed_tool};
-use crate::backup::drive::{self, Found, Marker, Protected, WhyNot};
+use crate::backup::drive::{self, Found, Marker, Missing, Protected, WhyNot};
 use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, LastBackup, Record, RunOutcome};
 use crate::backup::restic::{self, Message, RepoAddr, Restic};
 use crate::backup::run::{self as backup_run, Phase, RunResult, Setup};
@@ -1322,13 +1322,7 @@ impl Backups {
             return Err(self.busy(trace_id));
         }
         let volumes = self.volumes().await;
-        let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
-            return Err(ErrorBody::new(
-                &codes::BACKUP_DESTINATION_MISSING,
-                backup_run::missing_message(&record.label),
-                trace_id,
-            ));
-        };
+        let repo = repo_here(&record, &volumes, trace_id)?;
         if !matches!(self.shared.secrets.get(&entry(&record.id)), Ok(Some(_))) {
             return Err(ErrorBody::new(
                 &codes::BACKUP_WRONG_PASSWORD,
@@ -1338,18 +1332,19 @@ impl Backups {
         }
         let operation = self.shared.operations.open(&record.id, None);
         let restic = self.restic(RepoAddr::Folder(repo), &record.id, &operation);
-        let (outcome, found) = blocking(move || {
+        let looked = self.looked(&record, trace_id);
+        let (failed, found) = blocking(move || {
             let mut found = Vec::new();
             let outcome = restic.run_unlocking(&["snapshots"], |m| {
                 if let Message::Snapshots(s) = m {
                     found = s;
                 }
             });
-            (outcome, found)
+            (looked.error(outcome), found)
         })
         .await;
         drop(operation);
-        if let Some(e) = restic_error(outcome, &record.label, trace_id) {
+        if let Some(e) = failed {
             return Err(e);
         }
         let mut rows: Vec<(i64, BackupRow)> = found
@@ -1395,6 +1390,15 @@ impl Backups {
             operation,
         )
         .within(self.setup.restic_within)
+    }
+
+    /// [`Looked`] for a call to `record`'s repository.
+    fn looked(&self, record: &Record, trace_id: &str) -> Looked {
+        Looked {
+            facts: self.setup.facts.clone(),
+            record: record.clone(),
+            trace_id: trace_id.to_string(),
+        }
     }
 
     /// [`Backups::restic`] for a `snapshots` probe: each of its restic calls runs within
@@ -1511,14 +1515,55 @@ fn no_repo_id(label: &str) -> String {
     format!("The backup tool didn't say which backups it set up on {label}, so it wasn't added.")
 }
 
-/// The error a restic call's `outcome` is, if it is one (Appendix L "restic's exit codes").
+/// The repository folder of `record` on the mounted `volumes`.
+///
+/// # Errors
+/// `backup.destination_missing`: the drive isn't here with its backups.
+fn repo_here(record: &Record, volumes: &[Volume], trace_id: &str) -> Result<PathBuf, ErrorBody> {
+    match drive::find(&record.drive(), volumes) {
+        Found::Here(repo) => Ok(repo),
+        found => {
+            let missing = drive::missing(&record.drive(), &found, volumes);
+            Err(missing_error(&record.label, missing, trace_id))
+        }
+    }
+}
+
+/// `backup.destination_missing` for the drive `label`, whose backups are `missing` so.
+fn missing_error(label: &str, missing: Missing, trace_id: &str) -> ErrorBody {
+    ErrorBody::new(
+        &codes::BACKUP_DESTINATION_MISSING,
+        backup_run::missing_message(label, missing),
+        trace_id,
+    )
+}
+
+/// What the words of a failed restic call to a destination's repository need: [`Looked::error`].
+struct Looked {
+    facts: backup_run::Facts,
+    record: Record,
+    trace_id: String,
+}
+
+impl Looked {
+    /// [`restic_error`], save that where restic finds no repository a new look at the volumes says
+    /// why. It reads the drive: off the async threads.
+    fn error(&self, outcome: restic::Outcome) -> Option<ErrorBody> {
+        let label = &self.record.label;
+        if outcome != restic::Outcome::NoRepo {
+            return restic_error(outcome, label, &self.trace_id);
+        }
+        let missing = backup_run::look(&self.facts, &self.record);
+        Some(missing_error(label, missing, &self.trace_id))
+    }
+}
+
+/// The error a restic call's `outcome` is, if it is one (Appendix L "restic's exit codes"). A
+/// call to a destination's own repository goes by [`Looked::error`].
 fn restic_error(outcome: restic::Outcome, label: &str, trace_id: &str) -> Option<ErrorBody> {
     let (spec, message) = match outcome {
         restic::Outcome::Ok => return None,
-        restic::Outcome::NoRepo => (
-            &codes::BACKUP_DESTINATION_MISSING,
-            backup_run::missing_message(label),
-        ),
+        restic::Outcome::NoRepo => return Some(missing_error(label, Missing::Away, trace_id)),
         restic::Outcome::WrongPassword => (
             &codes::BACKUP_WRONG_PASSWORD,
             backup_run::wrong_password_message(label),

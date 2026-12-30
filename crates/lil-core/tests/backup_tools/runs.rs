@@ -244,6 +244,10 @@ fn the_list_is_newest_first() {
         missing["error"]["code"], "backup.destination_missing",
         "{missing}"
     );
+    assert_eq!(
+        missing["error"]["message"],
+        "The backup drive BLUE isn't connected. Connect it, then back up again."
+    );
     drop(app);
     fx.stop();
 }

@@ -13,8 +13,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BACKUP_MODULE, Backups, RESTORE_KIND, RunSubmitted, blocking, invalid, new_token, owner_only,
-    restic_error, spec_of,
+    BACKUP_MODULE, Backups, Looked, RESTORE_KIND, RunSubmitted, blocking, invalid, new_token,
+    owner_only, repo_here, spec_of,
 };
 use crate::backup::drive::{self, Found};
 use crate::backup::restic::{self, End, Message, RepoAddr, Restic};
@@ -32,7 +32,6 @@ use crate::tools::registry::CallCtx;
 /// of the slot that holds it, so no path is in the job's row (Appendix L "Paths").
 struct Prepared {
     destination: String,
-    label: String,
     backup_id: String,
     backup_time: String,
     workspace_id: Option<String>,
@@ -184,13 +183,7 @@ impl Backups {
             .try_take_for_restore()
             .ok_or_else(|| self.restore_busy(trace))?;
         let volumes = self.volumes().await;
-        let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
-            return Err(ErrorBody::new(
-                &codes::BACKUP_DESTINATION_MISSING,
-                run::missing_message(&record.label),
-                trace,
-            ));
-        };
+        let repo = repo_here(&record, &volumes, trace)?;
         if !matches!(self.shared.secrets.get(&entry(&record.id)), Ok(Some(_))) {
             return Err(ErrorBody::new(
                 &codes::BACKUP_WRONG_PASSWORD,
@@ -204,10 +197,9 @@ impl Backups {
         }
         let operation = self.shared.operations.open(&record.id, None);
         let restic = self.restic(RepoAddr::Folder(repo), &record.id, &operation);
-        let (label, trace_owned) = (record.label.clone(), trace.to_string());
+        let looked = self.looked(&record, trace);
         let what_read = what.clone();
-        let read =
-            blocking(move || read_backup(&restic, &wanted, &what_read, &label, &trace_owned)).await;
+        let read = blocking(move || read_backup(&restic, &wanted, &what_read, &looked)).await;
         drop(operation);
         let read = read?;
         {
@@ -229,7 +221,6 @@ impl Backups {
                 guard,
                 prepared: Prepared {
                     destination: record.id.clone(),
-                    label: record.label.clone(),
                     backup_id: read.backup_id,
                     backup_time: read.backup_time,
                     workspace_id: read.workspace_id,
@@ -336,12 +327,16 @@ impl Backups {
             ));
         };
         let volumes = self.volumes().await;
-        let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
-            return Err(final_error(
-                &codes::BACKUP_DESTINATION_MISSING,
-                run::missing_message(&p.label),
-                trace,
-            ));
+        let repo = match drive::find(&record.drive(), &volumes) {
+            Found::Here(repo) => repo,
+            found => {
+                let missing = drive::missing(&record.drive(), &found, &volumes);
+                return Err(final_error(
+                    &codes::BACKUP_DESTINATION_MISSING,
+                    run::missing_message(&record.label, missing),
+                    trace,
+                ));
+            }
         };
         let operation = self.shared.operations.open(&record.id, None);
         let cancel = CancellationToken::new();
@@ -400,7 +395,8 @@ impl Backups {
         if outcome == restic::Outcome::Cancelled {
             return Err(JobFailure::Final(cancelled_error(trace)));
         }
-        if let Some(e) = restic_error(outcome, &p.label, trace) {
+        let looked = self.looked(&record, trace);
+        if let Some(e) = blocking(move || looked.error(outcome)).await {
             return Err(JobFailure::Final(e));
         }
 
@@ -528,16 +524,16 @@ fn read_backup(
     restic: &Restic,
     wanted: &str,
     what: &restore::What,
-    label: &str,
-    trace: &str,
+    looked: &Looked,
 ) -> Result<ReadBackup, ErrorBody> {
+    let (label, trace) = (looked.record.label.as_str(), looked.trace_id.as_str());
     let mut found = Vec::new();
     let outcome = restic.run_unlocking(&["snapshots"], |m| {
         if let Message::Snapshots(s) = m {
             found = s;
         }
     });
-    if let Some(e) = restic_error(outcome, label, trace) {
+    if let Some(e) = looked.error(outcome) {
         return Err(e);
     }
     let mut matching = found.into_iter().filter(|s| s.id.starts_with(wanted));
@@ -553,7 +549,7 @@ fn read_backup(
         snapshot.id.clone(),
         format!("{stage}/{}", stage::MAP_FILE),
     ]);
-    if let Some(e) = restic_error(outcome, label, trace) {
+    if let Some(e) = looked.error(outcome) {
         return Err(e);
     }
     let map: StageMap = serde_json::from_str(&text).map_err(|_| not_held())?;
@@ -583,7 +579,7 @@ fn read_backup(
                 each(&node.path);
             }
         });
-        match restic_error(outcome, label, trace) {
+        match looked.error(outcome) {
             Some(e) => Err(e),
             None => Ok((held, bytes)),
         }

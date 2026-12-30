@@ -19,6 +19,7 @@
 use lil_protocol::codes;
 use serde_json::json;
 
+use super::drive::Missing;
 use super::records::{self, Learned, Step};
 use super::restic::{End, Failure, Outcome, Restic};
 use super::run;
@@ -106,6 +107,8 @@ pub struct StepFailed {
     pub message: String,
     /// restic's text for a `backup.tool` failure ([`run::tool_detail`]).
     pub detail: Option<String>,
+    /// Why the backups weren't there, for `backup.destination_missing`.
+    pub missing: Option<Missing>,
 }
 
 /// How retention ended.
@@ -127,6 +130,8 @@ pub struct RetentionCtx<'a> {
     pub db: &'a StateDb,
     /// The destination's label, for the messages.
     pub label: &'a str,
+    /// Looks why the backups aren't there, when restic finds no repository.
+    pub look: &'a (dyn Fn() -> Missing + Send + Sync),
     /// Now, Unix seconds.
     pub now: i64,
     /// Hears each phase as it starts.
@@ -148,7 +153,7 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
         (Step::Prune, &["prune"][..]),
     ] {
         let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-        if let Err(stop) = ended(step, call(ctx.restic, args).await, ctx.label) {
+        if let Err(stop) = ended(ctx, step, call(ctx.restic, args).await) {
             return stop;
         }
     }
@@ -190,11 +195,7 @@ async fn check_when_due(ctx: &RetentionCtx<'_>, destination: &str) -> Result<(),
     }
     (ctx.on_phase)(RetentionPhase::Check);
     let round = check_round(&learned);
-    let result = ended(
-        Step::Check,
-        call(ctx.restic, check_args(round)).await,
-        ctx.label,
-    );
+    let result = ended(ctx, Step::Check, call(ctx.restic, check_args(round)).await);
     let recorded = match &result {
         Ok(()) => records::set_check_passed(ctx.db, destination, ctx.now, round).await,
         Err(Retained::Failed(failed)) => {
@@ -245,25 +246,32 @@ async fn call(restic: &Restic, args: Vec<String>) -> Outcome {
 }
 
 /// A step's outcome: on to the next step, or how retention stops.
-fn ended(step: Step, outcome: Outcome, label: &str) -> Result<(), Retained> {
-    let failed = |code: &'static str, message: String| {
+fn ended(ctx: &RetentionCtx<'_>, step: Step, outcome: Outcome) -> Result<(), Retained> {
+    let label = ctx.label;
+    let failed = |code: &'static str, message: String, missing: Option<Missing>| {
         Err(Retained::Failed(StepFailed {
             step,
             code,
             message,
             detail: None,
+            missing,
         }))
     };
     match outcome {
         Outcome::Ok => Ok(()),
         Outcome::Cancelled => Err(Retained::Cancelled),
-        Outcome::NoRepo => failed(
-            codes::BACKUP_DESTINATION_MISSING.code,
-            run::missing_message(label),
-        ),
+        Outcome::NoRepo => {
+            let missing = (ctx.look)();
+            failed(
+                codes::BACKUP_DESTINATION_MISSING.code,
+                run::missing_message(label, missing),
+                Some(missing),
+            )
+        }
         Outcome::WrongPassword => failed(
             codes::BACKUP_WRONG_PASSWORD.code,
             run::wrong_password_message(label),
+            None,
         ),
         // Exit codes 3 and 11 (after the retry) mean nothing here but a failure.
         other @ (Outcome::Failed(_) | Outcome::Partial(_) | Outcome::Locked) => {
@@ -273,6 +281,7 @@ fn ended(step: Step, outcome: Outcome, label: &str) -> Result<(), Retained> {
                 code: codes::BACKUP_TOOL.code,
                 message: run::tool_message(&failure, label),
                 detail: run::tool_detail(&failure),
+                missing: None,
             }))
         }
     }

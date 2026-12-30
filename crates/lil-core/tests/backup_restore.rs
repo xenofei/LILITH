@@ -1155,6 +1155,70 @@ fn a_restore_and_a_backup_exclude_each_other_in_their_own_words() {
     );
 }
 
+/// What a list, a restore's call and its job say of a connected drive whose backups can't be reached:
+/// that none is left on it, or that restic can't open them while files of theirs are still there.
+/// None says to connect it, and no folder is made by a refused call.
+#[test] // spec: OPS-051, OPS-075, OPS-078
+#[allow(clippy::disallowed_methods)] // a folder of the test's own drive
+fn a_list_and_a_restore_say_why_the_drives_backups_arent_there() {
+    let fx = Fx::stand_in();
+    let node = format!("{}/notes.md", in_backup(&fx.ws));
+    let backup = || backup_rows(&fx, &map_of(&fx, json!([])), std::slice::from_ref(&node));
+    fx.script(&backup());
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let what = json!({"kind": "file", "path": "notes.md"});
+    let folder = fx.knobs.drive.join("LILITH-Backups");
+    let missing = |message: &str| {
+        (
+            "backup.destination_missing".to_string(),
+            message.to_string(),
+        )
+    };
+    let none = missing("The backup drive BLUE is connected, but LILITH's backups aren't on it.");
+    let unopened = missing(
+        "The backup drive BLUE is connected, but LILITH can't open its backups: a file they need \
+         is missing.",
+    );
+    let refused = |cli: &mut RawPipe, says: &(String, String)| {
+        let list = cli.tool("backup.list", json!({"destination": dst}), None);
+        assert_eq!(&refusal(&list), says);
+        let to = fx.env.root().join("refused");
+        assert_eq!(
+            &refusal(&restore(cli, &dst, &SNAP[..8], what.clone(), &to)),
+            says
+        );
+        assert!(!to.exists());
+    };
+    let no_repository = |call: &str| {
+        let mut row = row(&[call], &[]);
+        row["exit"] = json!(10);
+        row
+    };
+    for (i, says) in [&none, &unopened].into_iter().enumerate() {
+        if says == &unopened {
+            let file = folder.join(REPO_ID).join("snapshots").join("1111aaaa");
+            write_file(&file, b"a backup");
+        }
+        fx.script(&[no_repository("snapshots")]);
+        refused(&mut cli, says);
+        let mut rows = backup();
+        rows.push(no_repository("restore"));
+        fx.script(&rows);
+        let to = fx.env.root().join(format!("restored-{i}"));
+        let job_id = start_restore(&mut cli, &dst, what.clone(), &to);
+        let job = wait_job(&mut cli, &job_id, 60);
+        assert_eq!(job["status"], "failed", "{job}");
+        let error = json!({"status": "error", "error": job["error"]});
+        assert_eq!(&refusal(&error), says);
+    }
+
+    fx.script(&backup());
+    std::fs::rename(&folder, fx.knobs.drive.join("aside")).unwrap();
+    refused(&mut cli, &none);
+}
+
 /// Every `params.invalid` refusal of the backup and restore tools, an unknown destination id and
 /// a drive that holds a destination already, each given back through the real tool calls, in
 /// words that name nothing internal (OPS-103; lil-cli's `tests/owner_words.rs` lists every path

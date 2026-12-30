@@ -714,8 +714,8 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
 
 /// restic's exit code 10 means a drive pulled out in the middle or a broken repository on one that
 /// is there: the run records which, at the first pass, the second and the removal of old backups.
-/// Its words go by the same look, and say that nothing was written only when nothing was, and that
-/// the backups aren't there only when no file of one is.
+/// Its words go by the same look: they say that nothing was written only when nothing was, that the
+/// backups aren't there only when no file of one is, and else that they can't be opened.
 /// A drive that is merely away after a failure of another kind isn't, until a run succeeds.
 #[tokio::test] // spec: OPS-051, APP-134
 async fn a_run_records_whether_its_drive_was_merely_away() {
@@ -724,14 +724,31 @@ async fn a_run_records_whether_its_drive_was_merely_away() {
     let here = || Some(vec![DRIVE_DISK]);
     let not_connected =
         "The backup drive Blue drive isn't connected. Connect it, then back up again.";
-    let without_backups = "The backup drive Blue drive is connected, but LILITH's backups aren't on \
-                           it. Nothing was written to it.";
-    for (phase, step) in [
-        (Phase::Backup, &["backup"][..]),
-        (Phase::SecondPass, &["backup", "--parent"][..]),
-        (Phase::Retention, &["forget", "--keep-daily"][..]),
-    ] {
-        for pulled in [true, false] {
+    let without_backups =
+        "The backup drive Blue drive is connected, but LILITH's backups aren't on it.";
+    let unopened = "The backup drive Blue drive is connected, but LILITH can't open its backups: a \
+                    file they need is missing.";
+
+    // The check, due until one passes; its words are kept till then.
+    f.script(&[row(&["check"], &[], 10)]);
+    let result = f.run().await;
+    assert_eq!(result.failed_step, Some(Step::Check), "{result:?}");
+    let learned = f.learned().await;
+    for said in [result.message, learned.check_message] {
+        assert_eq!(said.as_deref(), Some(without_backups));
+    }
+    f.script(&[]);
+    assert_eq!(f.run().await.code, None);
+
+    for (pulled, files_left) in [(true, false), (false, false), (false, true)] {
+        if files_left {
+            write_file(&f.repo.join("snapshots").join("1111aaaa"), b"a backup");
+        }
+        for (phase, step) in [
+            (Phase::Backup, &["backup"][..]),
+            (Phase::SecondPass, &["backup", "--parent"][..]),
+            (Phase::Retention, &["forget", "--keep-daily"][..]),
+        ] {
             f.script(&[row(step, &[], 10)]);
             let mut ctx = f.ctx();
             let volume = f.volume.clone();
@@ -748,12 +765,15 @@ async fn a_run_records_whether_its_drive_was_merely_away() {
             );
             let last = f.learned().await.last_run.unwrap();
             assert_eq!(last.away, pulled, "{step:?}: {last:?}");
-            let says = if phase == Phase::Backup && !pulled {
-                without_backups
-            } else {
-                not_connected
+            let says = match (pulled, files_left) {
+                (true, _) => not_connected.to_string(),
+                (_, true) => unopened.to_string(),
+                _ if phase == Phase::Backup => {
+                    format!("{without_backups} Nothing was written to it.")
+                }
+                _ => without_backups.to_string(),
             };
-            assert_eq!(result.message.as_deref(), Some(says), "{step:?}, {pulled}");
+            assert_eq!(result.message, Some(says), "{step:?}, {pulled}");
             assert_eq!(last.message, result.message);
             *f.volume.lock().unwrap() = here();
             f.script(&[]);
@@ -761,10 +781,9 @@ async fn a_run_records_whether_its_drive_was_merely_away() {
         }
     }
 
-    // A broken repository, a backup's file still in it, then the drive in the drawer.
+    // A broken repository, then the drive in the drawer.
     f.script(&[row(&["backup"], &[], 10)]);
-    write_file(&f.repo.join("snapshots").join("1111aaaa"), b"a backup");
-    assert_eq!(f.run().await.message.as_deref(), Some(not_connected));
+    f.run().await;
     *f.volume.lock().unwrap() = None;
     f.run().await;
     assert!(!f.learned().await.last_run.unwrap().away);

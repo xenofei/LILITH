@@ -139,6 +139,34 @@ pub fn backups_missing(record: &DriveRecord, found: &Found, volumes: &[Volume]) 
     !matches!(found, Found::Here(_)) && connected(record, volumes)
 }
 
+/// Why a drive's backups can't be reached (`backup.destination_missing`), as one look at the
+/// mounted volumes shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// The drive is merely away ([`away`]).
+    Away,
+    /// It isn't connected, but a copy of it is on another volume.
+    Copied,
+    /// It is connected, and no backup is on it: [`backups_missing`], or no file of one is left.
+    NoBackups,
+    /// Its folder and marker are there, and files of backups, or files that can't be read.
+    Unopened,
+}
+
+/// Why the backups of `record`, `found` so among the mounted `volumes`, can't be reached. One that
+/// is found is asked about only when restic finds no repository there (its exit code 10).
+pub fn missing(record: &DriveRecord, found: &Found, volumes: &[Volume]) -> Missing {
+    match found {
+        Found::Here(repo) => match snapshot_files(repo) {
+            SnapshotFiles::NoRepository | SnapshotFiles::None => Missing::NoBackups,
+            SnapshotFiles::Some | SnapshotFiles::Unreadable => Missing::Unopened,
+        },
+        _ if backups_missing(record, found, volumes) => Missing::NoBackups,
+        _ if away(record, found, volumes) => Missing::Away,
+        _ => Missing::Copied,
+    }
+}
+
 /// Whether a mounted volume has `record`'s GUID, whatever is on it.
 pub fn connected(record: &DriveRecord, volumes: &[Volume]) -> bool {
     volumes
