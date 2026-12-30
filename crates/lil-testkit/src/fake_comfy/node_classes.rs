@@ -26,7 +26,7 @@ pub struct ModelFiles<'a> {
 /// upscale graph. Each has its inputs, outputs, names, category and flags; tooltips, search words
 /// and the like are left out.
 pub fn for_pictures(files: &ModelFiles) -> Value {
-    let mut classes = super::default_object_info();
+    let mut classes = default_object_info();
     let mut add =
         |name: &str, display_name: &str, category: &str, output: &[&str], input: Value| {
             classes[name] = json!({
@@ -171,6 +171,25 @@ pub fn for_pictures(files: &ModelFiles) -> Value {
     classes["SaveImage"]["output"] = json!(["IMAGE"]);
     classes["SaveImage"]["output_name"] = json!(["images"]);
     classes
+}
+
+pub(super) fn default_object_info() -> Value {
+    json!({
+        "EmptyImage": {
+            "input": {"required": {
+                "width": ["INT", {"default": 512}], "height": ["INT", {"default": 512}],
+                "batch_size": ["INT", {"default": 1}], "color": ["INT", {"default": 0}]}},
+            "output": ["IMAGE"], "output_name": ["IMAGE"], "name": "EmptyImage",
+            "display_name": "EmptyImage", "category": "image", "output_node": false,
+            "api_node": false,
+        },
+        "SaveImage": {
+            "input": {"required": {
+                "images": ["IMAGE"], "filename_prefix": ["STRING", {"default": "ComfyUI"}]}},
+            "output": [], "output_name": [], "name": "SaveImage", "display_name": "Save Image",
+            "category": "image", "output_node": true, "api_node": false,
+        },
+    })
 }
 
 /// ComfyUI's `MAX_RESOLUTION`.

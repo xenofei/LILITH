@@ -84,7 +84,7 @@ impl Reader<'_> {
         if !class.starts_with("LoadImage") || name != "image" {
             return None;
         }
-        let path = super::safe_join(self.input, &[value.as_str()?])?;
+        let path = super::files::safe_join(self.input, &[value.as_str()?])?;
         std::fs::read(path).ok()
     }
 }
