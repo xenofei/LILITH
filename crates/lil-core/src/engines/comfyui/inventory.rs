@@ -2,7 +2,8 @@
 //! client"): a `cpu`-lane job of kind `comfy.inventory`, which the engines submit each time
 //! ComfyUI becomes ready (the lane runs one job at a time).
 //!
-//! - **Files.** Every file below `<root>\models\` with a model extension
+//! - **Files.** Every file below `<root>\models\` and below the extra folders ComfyUI looks in
+//!   ([`mod@super::model_folders`]; [`super::model_walk`] says which counts) with a model extension
 //!   ([`super::graph::MODEL_EXTENSIONS`]), linked folders followed (to
 //!   [`super::model_walk::MAX_DEPTH`] levels).
 //! - **Hashes.** Each file's SHA-256 is cached in the suite `state.db` (`model_hashes`) by its
@@ -26,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use lil_parse::{Family, HeaderError};
@@ -41,7 +42,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::environment;
 use super::graph::ModelRef;
-use super::model_walk::{identity_key, walk};
+use super::model_folders::{ModelFolders, model_folders};
+use super::model_walk::{identity_key, walk, walk_all};
 use crate::engines::{ENGINES_MODULE, Engines};
 use crate::jobs::{
     EngineKind, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, Lane, Priority,
@@ -57,8 +59,14 @@ const CHUNK: usize = 1024 * 1024;
 /// One model file of the inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFile {
-    /// Below `<root>\models`, with `\` (`checkpoints\sub\a.safetensors`).
+    /// Below `<root>\models`, with `\` (`checkpoints\sub\a.safetensors`). A file of an extra
+    /// folder is named as if it stood there: `<kind>\<path below the folder>`.
     pub path: String,
+    /// The extra model folder the file is really in, so `dir` and `path` without its kind are
+    /// where it is; `None` below `<root>\models`.
+    pub dir: Option<PathBuf>,
+    /// ComfyUI loads another file under this kind and name, from a folder that comes first.
+    pub hidden: bool,
     pub size: u64,
     /// `None` for a cloud placeholder (never read).
     pub sha256: Option<String>,
@@ -78,6 +86,8 @@ pub struct Inventory {
     pub refreshed: String,
     /// ComfyUI's command line (`system_stats.system.argv`): where it looks for models.
     pub argv: Vec<String>,
+    /// The extra paths files and folders that couldn't be read: models may be there.
+    pub unread: Vec<PathBuf>,
 }
 
 impl Inventory {
@@ -85,6 +95,17 @@ impl Inventory {
     pub fn paths(&self) -> Vec<String> {
         self.files.iter().map(|f| f.path.clone()).collect()
     }
+}
+
+/// ComfyUI's command line in its `/system_stats`.
+pub(super) fn argv_of(stats: &Value) -> Vec<String> {
+    stats["system"]["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
 }
 
 /// The `JobSpec` of an inventory for the engine's readiness `epoch`.
@@ -140,11 +161,11 @@ fn has_header(path: &Path) -> bool {
     })
 }
 
-/// The model files below `models_dir`, with their hashes and families (module docs): a file
-/// whose path, size, mtime and FileId match its cached row is not read, nor one whose volume and
-/// FileId, size and mtime match another row (the same file reached through another link),
-/// unless its family is still to be read; the others are opened once through `probe`, for
-/// their header and their hash, and the cache is updated. Rows of files gone from `models_dir`
+/// The model files below `models_dir` and in `folders`' extra ones, with their hashes and
+/// families (module docs): a file whose path, size, mtime and FileId match its cached row is not
+/// read, nor one whose volume and FileId, size and mtime match another row (the same file
+/// reached through another link), unless its family is still to be read; the others are opened
+/// once through `probe`, for their header and their hash, and the cache is updated. Rows of files gone from these folders
 /// are dropped, but not those below a folder that could not be read. `cancelled` is asked
 /// between files and every chunk of a hash. A missing `models_dir` has no files.
 ///
@@ -152,16 +173,16 @@ fn has_header(path: &Path) -> bool {
 /// [`ScanError`].
 pub async fn scan(
     models_dir: &Path,
+    folders: &ModelFolders,
     probe: Arc<dyn Probe>,
     db: Arc<StateDb>,
     cancelled: Cancelled,
 ) -> Result<Vec<ModelFile>, ScanError> {
-    let dir = models_dir.to_path_buf();
+    let (dir, listed) = (models_dir.to_path_buf(), folders.clone());
     let walk_probe = probe.clone();
-    let walked = tokio::task::spawn_blocking(move || walk(&dir, walk_probe.as_ref()))
+    let walked = tokio::task::spawn_blocking(move || walk_all(&dir, &listed, walk_probe.as_ref()))
         .await
         .unwrap_or_default();
-    let prefix = format!("{}\\", models_dir.display()).to_lowercase();
     let cached: HashMap<String, Row> = db
         .call(move |conn| {
             let run = || -> rusqlite::Result<HashMap<String, Row>> {
@@ -188,10 +209,11 @@ pub async fn scan(
         })
         .await
         .map_err(|e| ScanError::State(e.to_string()))?;
-    let by_identity: HashMap<(String, u64, i64), &Row> = cached
+    // Also what this scan reads: a file that two kinds list is read once.
+    let mut by_identity: HashMap<(String, u64, i64), Row> = cached
         .values()
         .filter(|row| !row.2.is_empty())
-        .map(|row| ((row.2.clone(), row.0, row.1), row))
+        .map(|row| ((row.2.clone(), row.0, row.1), row.clone()))
         .collect();
     let mut files = Vec::with_capacity(walked.files.len());
     let mut fresh: Vec<Fresh> = Vec::new();
@@ -205,21 +227,20 @@ pub async fn scan(
         let file_key = identity_key(&f.id);
         let file_id = file_key.clone().unwrap_or_default();
         let own = cached.get(&key);
-        let known: Option<&Row> = match own {
+        let same_file = file_key.clone().unwrap_or_else(|| key.clone());
+        let same_file = (same_file, f.id.size, f.id.last_write);
+        let known: Option<Row> = match own {
             Some(row) if row.0 == f.id.size && row.1 == f.id.last_write && row.2 == file_id => {
-                Some(row)
+                Some(row.clone())
             }
-            _ if !file_id.is_empty() => by_identity
-                .get(&(file_id.clone(), f.id.size, f.id.last_write))
-                .copied(),
-            _ => None,
+            _ => by_identity.get(&same_file).cloned(),
         };
         let (sha256, family) = if f.id.is_cloud_placeholder() {
             (None, None)
         } else {
             // A file whose hash isn't known, or whose family is still to be read, is opened
             // once for both; any other isn't opened.
-            let read = if known.is_none_or(|row| !row.5) {
+            let read = if known.as_ref().is_none_or(|row| !row.5) {
                 let need_hash = known.is_none();
                 let (abs, p, stop) = (f.abs.clone(), probe.clone(), cancelled.clone());
                 match tokio::task::spawn_blocking(move || {
@@ -241,11 +262,11 @@ pub async fn scan(
                 None
             };
             let (family_read, read_sha) = read.unwrap_or((None, None));
-            let sha = known.map(|row| row.3.clone()).or(read_sha);
+            let sha = known.as_ref().map(|row| row.3.clone()).or(read_sha);
             // The family just read, else the cached one when it was read.
             let (family, was_read) = match (family_read, known) {
                 (Some(family), _) => (family, true),
-                (None, Some(row)) if row.5 => (row.4.clone(), true),
+                (None, Some(row)) if row.5 => (row.4, true),
                 _ => (None, false),
             };
             if let Some(sha) = &sha {
@@ -258,6 +279,7 @@ pub async fn scan(
                     was_read,
                 );
                 if own != Some(&row) {
+                    by_identity.insert(same_file, row.clone());
                     fresh.push((key.clone(), row));
                 }
             }
@@ -265,20 +287,35 @@ pub async fn scan(
         };
         files.push(ModelFile {
             path: f.rel,
+            dir: f.dir,
+            hidden: f.hidden,
             size: f.id.size,
             sha256,
             family,
             file_key,
         });
     }
-    let kept: Vec<String> = walked.unreadable.iter().map(|d| d.to_lowercase()).collect();
+    // A drive's own folder ends in `\` already.
+    let below = |dir: &Path| {
+        let dir = dir.display().to_string().to_lowercase();
+        format!("{}\\", dir.trim_end_matches('\\'))
+    };
+    let looked_in: Vec<String> = std::iter::once(models_dir)
+        .chain(folders.folders.iter().map(|f| f.dir.as_path()))
+        .map(below)
+        .collect();
+    let kept: Vec<String> = walked
+        .unreadable
+        .iter()
+        .chain(&folders.unread)
+        .map(|d| below(d))
+        .collect();
     let gone: Vec<String> = cached
         .keys()
         .filter(|k| {
             let lower = k.to_lowercase();
-            lower.starts_with(&prefix)
-                && !seen.contains(*k)
-                && !kept.iter().any(|d| lower.starts_with(&format!("{d}\\")))
+            let is_in = |dirs: &[String]| dirs.iter().any(|d| lower.starts_with(d));
+            is_in(&looked_in) && !seen.contains(*k) && !is_in(&kept)
         })
         .cloned()
         .collect();
@@ -314,7 +351,7 @@ pub async fn scan(
         .await
         .map_err(|e| ScanError::State(e.to_string()))?;
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_by(|a, b| (&a.path, a.hidden).cmp(&(&b.path, b.hidden)));
     Ok(files)
 }
 
@@ -410,7 +447,7 @@ fn hash_open(
 }
 /// The models of a job's environment record (diagnostics, QA-110): for each of `refs` (a
 /// graph's model references) the file of `files` it names (as [`super::graph::in_inventory`]
-/// matches, the first by path when several do), as `(id, sha256)`, its id the file's name
+/// matches, the first by path when several do, one that is hidden last), as `(id, sha256)`, its id the file's name
 /// (its folders below `models\` left out, as an unnamed entry of [`model_entries`] is
 /// named); sorted, each once. The hash is the inventory's: no file is read again; a file with
 /// none (a cloud placeholder) or no file is left out.
@@ -426,7 +463,7 @@ pub fn models_used(files: &[ModelFile], refs: &[ModelRef]) -> Vec<(String, Strin
                     let p = f.path.to_lowercase();
                     p == want || p.ends_with(&tail)
                 })
-                .min_by(|a, b| a.path.cmp(&b.path))?;
+                .min_by(|a, b| (a.hidden, &a.path).cmp(&(b.hidden, &b.path)))?;
             let sha = file.sha256.as_deref()?;
             let name = file.path.rsplit(['\\', '/']).next().unwrap_or(&file.path);
             Some((name.to_string(), sha.to_string()))
@@ -454,6 +491,8 @@ pub(crate) async fn stored_files(db: &StateDb) -> Vec<ModelFile> {
     rows.into_iter()
         .map(|(path, sha256)| ModelFile {
             path,
+            dir: None,
+            hidden: false,
             size: 0,
             sha256,
             family: None,
@@ -581,13 +620,7 @@ impl InventoryHandler {
                 "",
             )))
         })?;
-        let argv: Vec<String> = stats["system"]["argv"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
+        let argv = argv_of(&stats);
         let root = comfy.config().and_then(|c| c.root.clone());
         let driver = comfy.driver();
         let captured = comfy.now_rfc3339();
@@ -625,11 +658,26 @@ impl InventoryHandler {
                 tracing::warn!(error = %e, "the engine environment capture could not be kept");
             }
         }
+        let folders = match root.clone() {
+            Some(root) => {
+                let args = argv.clone();
+                let whole = root.clone();
+                // Somebody else's file never stops the inventory, not even by a panic.
+                tokio::task::spawn_blocking(move || model_folders(&root, &args))
+                    .await
+                    .unwrap_or_else(|_| ModelFolders {
+                        folders: Vec::new(),
+                        unread: vec![whole],
+                    })
+            }
+            None => ModelFolders::default(),
+        };
         let files = match &root {
             Some(root) => {
                 let cancel = job.cancel.clone();
                 scan(
                     &root.join("models"),
+                    &folders,
                     self.probe.clone(),
                     comfy.suite_state(),
                     Arc::new(move || *cancel.borrow()),
@@ -654,6 +702,7 @@ impl InventoryHandler {
                     files,
                     refreshed: captured,
                     argv,
+                    unread: folders.unread,
                 },
             );
         }
@@ -697,7 +746,7 @@ pub struct ModelsReport {
 /// One model file of the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ModelReportEntry {
-    /// Below `<root>\models`, with `\` (untrusted).
+    /// As [`ModelFile::path`] (untrusted).
     pub path: String,
     pub size: u64,
     /// `null` for a file never read (a cloud placeholder).

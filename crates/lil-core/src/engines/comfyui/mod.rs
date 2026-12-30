@@ -3,7 +3,7 @@
 //! ([`handler`]) with their graph checks ([`graph`]), uploads ([`uploads`]) and staged outputs
 //! ([`salvage`]), node installs through comfy-cli ([`install`]), outside jobs ([`outside`]), and
 //! the model inventory with its report and the stored environment captures ([`inventory`], whose
-//! files [`model_walk`] finds, and [`environment`]).
+//! files [`model_walk`] finds in ComfyUI's [`mod@model_folders`], and [`environment`]).
 
 pub mod client;
 pub mod environment;
@@ -11,6 +11,7 @@ pub mod graph;
 pub mod handler;
 pub mod install;
 pub mod inventory;
+pub mod model_folders;
 pub mod model_walk;
 pub mod outside;
 pub mod salvage;
@@ -31,6 +32,7 @@ pub use handler::{
 };
 pub use install::{INSTALL_KIND, NodeInstallHandler};
 pub use inventory::{INVENTORY_KIND, InventoryHandler, ModelsReport};
+pub use model_folders::{ModelFolder, ModelFolders, model_folders};
 pub use outside::{OutsideWatch, POLL_EVERY};
 pub use supervisor::ComfyEndpoint;
 pub use uploads::{UPLOAD_KEEP, Uploads, upload_name};

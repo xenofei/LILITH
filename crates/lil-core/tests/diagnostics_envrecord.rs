@@ -199,6 +199,8 @@ fn a_setting_change_names_the_key_not_the_value() {
 fn model_hash_comes_from_the_inventory() {
     let file = |path: &str, sha256: Option<String>| ModelFile {
         path: path.into(),
+        dir: None,
+        hidden: false,
         size: 1,
         sha256,
         family: None,

@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::client::{ComfyClient, ComfyError};
 use super::handler::{SuitePrompts, output_tail_detail};
-use super::inventory::Inventory;
+use super::inventory::{Inventory, argv_of};
 use super::outside::{OutsideWatch, Suite};
 use super::uploads::Uploads;
 use crate::engines::config::{ComfyConfig, DEFAULT_PORT, LOOPBACK};
@@ -241,6 +241,9 @@ pub(crate) struct Comfy {
     stored_files: tokio::sync::OnceCell<Arc<Vec<super::inventory::ModelFile>>>,
     /// The asset catalogue as probed in a readiness epoch (ARCH-065).
     catalogue: Mutex<Option<CatalogueProbe>>,
+    /// The command line of the engine that answered last (`system_stats.system.argv`), kept
+    /// after it stopped ([`Comfy::model_args`]).
+    argv: Mutex<Option<Vec<String>>>,
 }
 
 /// One engine session for the fit signal (ARCH-071, P4b-R37 as Appendix H states it): when the
@@ -384,6 +387,7 @@ impl Comfy {
             stored_capture: tokio::sync::OnceCell::new(),
             stored_files: tokio::sync::OnceCell::new(),
             catalogue: Mutex::new(None),
+            argv: Mutex::new(None),
         })
     }
 
@@ -510,6 +514,33 @@ impl Comfy {
 
     pub(crate) fn config(&self) -> Option<&ComfyConfig> {
         self.config.as_ref()
+    }
+
+    /// The arguments that say where ComfyUI looks for models ([`mod@super::model_folders`]): a
+    /// running engine's own. While none runs, or an owned one starts: those an owned one gets,
+    /// when a job would start it; else the last known ones.
+    pub(crate) fn model_args(&self) -> Vec<String> {
+        let (class, state) = {
+            let view = lock(&self.view);
+            (view.class, view.state)
+        };
+        let starts = match class {
+            EngineClass::Owned => state == EngineState::Starting,
+            EngineClass::Attached => false,
+            EngineClass::None => self
+                .config
+                .as_ref()
+                .is_some_and(|c| c.autostart && c.root.is_some()),
+        };
+        // Of an owned start's arguments only `extra_args` can name model folders.
+        let extra = || self.config.as_ref().map(|c| c.extra_args.clone());
+        let last = lock(&self.argv).clone().filter(|_| !starts);
+        last.or_else(extra).unwrap_or_default()
+    }
+
+    /// Keeps the command line of the engine that gave `stats`.
+    fn keep_argv(&self, stats: &Value) {
+        *lock(&self.argv) = Some(argv_of(stats));
     }
 
     /// The cached engine processes.
@@ -1065,6 +1096,7 @@ impl Comfy {
                     if let Some(pids) = pids {
                         self.set_pids(pids);
                     }
+                    self.keep_argv(&stats);
                     self.set_view(View {
                         class: EngineClass::Owned,
                         state: EngineState::Ready,
@@ -1124,6 +1156,7 @@ impl Comfy {
                 match found {
                     Some(found) => self.apply_attached(found, &stats),
                     None => {
+                        self.keep_argv(&stats);
                         let mut v = lock(&self.view).clone();
                         v.version = version_of(&stats);
                         self.set_view(v);
@@ -1289,6 +1322,7 @@ impl Comfy {
             };
         }
         self.set_pids(pids);
+        self.keep_argv(stats);
         self.set_view(View {
             class: EngineClass::Attached,
             state: EngineState::Ready,
@@ -1372,6 +1406,7 @@ impl Comfy {
         self.restart_needed.store(false, Ordering::SeqCst);
         *lock(&self.attached) = AttachedSeen::default();
         self.touch();
+        self.keep_argv(&stats);
         self.set_view(View {
             class: EngineClass::Owned,
             state: EngineState::Ready,
@@ -1926,6 +1961,8 @@ mod tests {
     fn inventory(models: usize) -> Inventory {
         let file = |n: usize| super::super::inventory::ModelFile {
             path: format!(r"checkpoints\m{n}.safetensors"),
+            dir: None,
+            hidden: false,
             size: 4,
             sha256: None,
             family: None,
@@ -1935,6 +1972,7 @@ mod tests {
             files: (0..models).map(file).collect(),
             refreshed: "2026-10-30T10:00:00Z".to_string(),
             argv: Vec::new(),
+            unread: Vec::new(),
         }
     }
 
