@@ -27,6 +27,7 @@ pub mod change_view;
 pub mod checks;
 pub mod claude;
 pub mod cli;
+mod guarded;
 pub mod land;
 pub mod limits;
 pub mod masked_diff;

@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lil_platform::fs::{LockedFile, RetryClass};
 use lil_platform::{Clock, SystemClock};
@@ -50,10 +50,11 @@ use crate::checks::{
     CHECKS_JSON, CheckReport, ChecksRecord, ChecksState, copy_pictures, grabs_for,
 };
 use crate::claude::{RunEvents, removed_vars, restricted_paragraph, run_logged, supported_help};
+use crate::guarded::{Guarded, GuardedFiles};
 use crate::land::report_suites;
 use crate::limits::{CHANGE_VIEW_MAX, DiffStat, Escalate, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::scrub::{Scrubber, Terms};
-use crate::store::{NOTE_FILES, ReplyLine, Summary, temp_name, write_json};
+use crate::store::{ReplyLine, Summary, temp_name, wait_out_replace, write_json};
 use crate::{NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
 /// The channel's worker lock, in its notes folder.
@@ -273,6 +274,9 @@ pub struct Options {
     /// `diff.patch` and the state's detail, and the masked diff of `notes.checkout_changed`.
     /// The default knows only the fixed rules; `lil dev notes work` adds this PC's.
     pub scrubber: Scrubber,
+    /// Waits between two reads of another note's file that the app may be replacing, given when
+    /// the reading began; `false` ends it.
+    pub replace_wait: Box<dyn Fn(Instant) -> bool>,
 }
 
 impl Default for Options {
@@ -284,6 +288,7 @@ impl Default for Options {
             env: Vec::new(),
             checks: Box::new(HiddenChecks),
             scrubber: Scrubber::new(&Terms::default()),
+            replace_wait: Box::new(wait_out_replace),
         }
     }
 }
@@ -1008,6 +1013,19 @@ impl Runner {
         // What the runner relies on outside the worktree, as the model's run starts.
         let git_files = self.checkout_git_files()?;
         let before = self.outside_now(id, &git_files);
+        // A file that can't be read now couldn't be told from one the run changed or added.
+        if let Some(((other, file), why)) = before.notes.iter().find_map(|(key, file)| match file {
+            Guarded::Unreadable(why) => Some((key, why)),
+            Guarded::Read(..) => None,
+        }) {
+            return Ok((
+                State::Failed,
+                Some(format!(
+                    "{file} of note {other} can't be read ({why}), so the runner couldn't tell \
+                     whether the run changed it; claude was not started"
+                )),
+            ));
+        }
         let ran = self.claude_run(&run_dir.join("log.jsonl"), &prompt, report);
         // Before any git or check: the runner's hooks and config are its own again, and a run
         // that changed anything the runner relies on outside the worktree is used no further.
@@ -1208,13 +1226,13 @@ impl Runner {
 
     /// What the runner relies on outside the worktree, as it is now, read without git: the
     /// landing marker, the build folder's files, the checkout's `git_files`, the runner's copies
-    /// of them, and the files of every note but `running` the runner guards ([`NOTE_FILES`]:
-    /// `state.json`, `note.json`, `commit.json` and `run/checks.json`).
+    /// of them, and the files of every note but `running` the runner guards
+    /// ([`Store::guarded_files`]: `state.json`, `note.json`, `commit.json` and
+    /// `run/checks.json`).
     fn outside_now(&self, running: &NoteId, git_files: &[(&'static str, PathBuf)]) -> Outside {
         let paths = RunnerPaths::of(self.store.dir());
         let mut build = BTreeMap::new();
         list_files(&paths.build, Path::new(""), &mut build);
-        let mut notes = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for entry in std::fs::read_dir(self.store.dir())
             .into_iter()
@@ -1222,22 +1240,12 @@ impl Runner {
             .flatten()
         {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Ok(id) = NoteId::parse(&name) else {
-                continue;
-            };
-            ids.insert(id.clone());
-            if &id == running {
-                continue;
-            }
-            for file in NOTE_FILES {
-                let path = entry.path().join(file);
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let read_only =
-                        std::fs::metadata(&path).is_ok_and(|m| m.permissions().readonly());
-                    notes.insert((id.clone(), file), (bytes, read_only));
-                }
+            if let Ok(id) = NoteId::parse(&name) {
+                ids.insert(id);
             }
         }
+        let others = ids.iter().filter(|id| *id != running);
+        let notes = self.store.guarded_files(others, &self.options.replace_wait);
         Outside {
             landing: std::fs::read(&paths.landing).ok(),
             claude_help: std::fs::read(&paths.claude_help).ok(),
@@ -1412,7 +1420,15 @@ impl Runner {
             .filter(|(id, _)| !added.contains(&id))
         {
             let (was, is) = (before.notes.get(key), now.notes.get(key));
-            if was.map(|w| &w.0) != is.map(|i| &i.0) && !notes_changed.contains(key) {
+            if let (None, Some(Guarded::Unreadable(why))) = (was, is) {
+                reached.push(format!(
+                    "{} (it wasn't there when the run started and can't be read, so it was left: \
+                     {why})",
+                    self.store.note_dir(&key.0).join(key.1).display()
+                ));
+            } else if was.map(Guarded::bytes) != is.map(Guarded::bytes)
+                && !notes_changed.contains(key)
+            {
                 notes_changed.push(key.clone());
             }
         }
@@ -1455,7 +1471,9 @@ impl Runner {
         for key in &notes_changed {
             // A file the run added goes too.
             let (bytes, read_only) = match before.notes.get(key) {
-                Some((bytes, read_only)) => (Some(bytes.as_slice()), *read_only),
+                Some(Guarded::Read(bytes, read_only)) => (Some(bytes.as_slice()), *read_only),
+                // What it held isn't known, so it stays (no run starts with one).
+                Some(Guarded::Unreadable(_)) => continue,
                 None => (None, false),
             };
             self.store.put_back(&key.0, key.1, bytes, read_only)?;
@@ -1779,8 +1797,8 @@ struct Outside {
     git: Vec<(&'static str, PathBuf, Option<Vec<u8>>)>,
     /// The runner's copies of them ([`GIT_COPIES`]); `None` when none are recorded.
     copies: Option<BTreeMap<String, Vec<u8>>>,
-    /// Every other note's guarded files ([`NOTE_FILES`]): the bytes, and whether it is read-only.
-    notes: BTreeMap<(NoteId, &'static str), (Vec<u8>, bool)>,
+    /// Every other note's guarded files.
+    notes: GuardedFiles,
     /// Every note folder in the store, the running note's included.
     ids: BTreeSet<NoteId>,
 }

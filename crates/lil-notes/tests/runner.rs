@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lil_notes::land::Landed;
 use lil_notes::runner::{CheckRun, Checks, Git, Options, Runner};
@@ -2901,6 +2901,127 @@ fn another_notes_commit_changed_by_a_run_is_put_back() {
     assert_eq!(state.state, State::Escalated);
     assert!(state.detail.unwrap().contains("commit.json"));
     assert_eq!(fx.store.commit(&b), Some(recorded));
+}
+
+impl Fixture {
+    /// A runner whose waits between two reads of another note's file call `on_wait` with their
+    /// number, from 1: whether to read again.
+    fn runner_waiting(&self, on_wait: impl Fn(usize) -> bool + 'static) -> Runner {
+        let waits = std::cell::Cell::new(0);
+        self.runner_with(Options {
+            replace_wait: Box::new(move |_: Instant| {
+                waits.set(waits.get() + 1);
+                on_wait(waits.get())
+            }),
+            ..self.options("small")
+        })
+        .unwrap()
+    }
+}
+
+#[test] // spec: QA-095
+fn another_notes_file_being_replaced_as_a_run_starts_stays() {
+    // The name is missing at the first read: it was taken for a file the run added, and removed.
+    let fx = Fixture::new();
+    let a = fx.note("Make the icon larger.");
+    let b = fx.note("Make the label bold.");
+    let state = fx.store.note_dir(&b).join("state.json");
+    let aside = fx.fake.join("aside");
+    let was = std::fs::read(&state).unwrap();
+    std::fs::rename(&state, &aside).unwrap();
+    let mut runner = fx.runner_waiting({
+        let state = state.clone();
+        move |wait| {
+            if wait == 1 {
+                std::fs::rename(&aside, &state).unwrap();
+            }
+            wait == 1
+        }
+    });
+    run_one(&mut runner, &a);
+    assert_eq!(std::fs::read(&state).ok(), Some(was));
+    assert_eq!(fx.state(&a).state, State::Proposed);
+}
+
+#[test] // spec: QA-095
+fn another_notes_file_being_replaced_as_a_run_ends_is_no_change() {
+    // The name is missing at the first read after the run: it was taken for a file the run
+    // removed, so the run was thrown away.
+    let fx = Fixture::new();
+    let a = fx.note("Make the icon larger.");
+    let b = fx.note("Make the label bold.");
+    let state = fx.store.note_dir(&b).join("state.json");
+    let aside = fx.fake.join("aside");
+    let mut runner = fx.runner_waiting(move |wait| {
+        match wait {
+            // The run's start: the file has been read.
+            1 => std::fs::rename(&state, &aside).unwrap(),
+            2 => std::fs::rename(&aside, &state).unwrap(),
+            _ => {}
+        }
+        wait == 2
+    });
+    run_one(&mut runner, &a);
+    let ended = fx.state(&a);
+    assert_eq!(ended.state, State::Proposed, "{:?}", ended.detail);
+    assert_eq!(fx.state(&b).state, State::Queued);
+}
+
+/// Opens `path` so that no other handle can read it until this one is closed.
+fn hold(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path)
+        .unwrap()
+}
+
+#[test] // spec: QA-095
+fn another_notes_file_that_cant_be_read_is_never_removed() {
+    // Unreadable as the run starts: what it holds isn't known, so no run could be checked for
+    // changing it, and none starts.
+    let fx = Fixture::new();
+    let a = fx.note("Make the icon larger.");
+    let b = fx.note("Make the label bold.");
+    let state = fx.store.note_dir(&b).join("state.json");
+    let was = std::fs::read(&state).unwrap();
+    let held = std::cell::Cell::new(Some(hold(&state)));
+    let mut runner = fx.runner_waiting(move |_| {
+        drop(held.take());
+        false
+    });
+    run_one(&mut runner, &a);
+    assert_eq!(std::fs::read(&state).ok(), Some(was));
+    let ended = fx.state(&a);
+    assert_eq!(ended.state, State::Failed);
+    let detail = ended.detail.unwrap();
+    assert!(detail.contains("state.json"), "{detail}");
+    assert_eq!(fx.runs(), 0, "claude ran");
+    drop(runner);
+
+    // Absent as the run starts, there but unreadable when it ends: the run escalates, and the
+    // file stays.
+    let commit = fx.store.note_dir(&a).join("commit.json");
+    let held = std::rc::Rc::new(std::cell::Cell::new(None));
+    let mut runner = fx.runner_waiting({
+        let (commit, held) = (commit.clone(), held.clone());
+        move |wait| {
+            if wait == 1 {
+                held.set(Some(hold(&commit)));
+            }
+            false
+        }
+    });
+    run_one(&mut runner, &b);
+    let ended = fx.state(&b);
+    assert_eq!(ended.state, State::Escalated);
+    let detail = ended.detail.unwrap();
+    assert!(detail.contains("commit.json"), "{detail}");
+    drop(held.take());
+    assert!(commit.is_file());
 }
 
 /// The runner's `build.json`, parsed.
