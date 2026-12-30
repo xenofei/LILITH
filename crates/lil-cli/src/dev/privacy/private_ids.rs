@@ -24,26 +24,10 @@ fn digits_end(s: &[u8], at: usize) -> usize {
         .count()
 }
 
-/// The kind of one hyphen-joined part of a ruling label.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
-    /// Starting with a lowercase letter, at least two long (capitals inside, `noSuchWord`,
-    /// included).
-    Word,
-    /// One lowercase letter.
-    Letter,
-    /// Starting with a digit (`6c`, `2`).
-    Digits,
-    /// Starting with a capital (`TOOLS`, `U<nnn>`).
-    Capital,
-}
-
 /// The end of a ledger ruling label at `at`: `T`, a task number and an optional lowercase
 /// letter, or `DF`; then hyphen-joined parts of ASCII letters and digits. It is a label when
-/// the first part is a lowercase word of two letters or more; when it is one letter or starts
-/// with a digit and a lowercase part follows; when it is one or two capitals and digits
-/// (`F<n>`, `AB<n>`); or when it holds a capital and any part follows. A lone capital part of
-/// letters (`T5-XXL`, a text encoder) is not one.
+/// the first part starts with a letter, or when it starts with a digit and a later part starts
+/// with a lowercase letter.
 fn ruling_label_end(s: &[u8], at: usize) -> Option<usize> {
     let start = if s[at] == b'T' {
         let j = digits_end(s, at + 1);
@@ -59,48 +43,24 @@ fn ruling_label_end(s: &[u8], at: usize) -> Option<usize> {
     } else {
         return None;
     };
-    let mut parts: Vec<(Part, usize)> = Vec::new();
+    // What the first part starts with, and whether a later one starts with a lowercase letter.
+    let mut first: Option<u8> = None;
+    let mut lowercase_follows = false;
     let mut j = start;
     while s.get(j) == Some(&b'-') && s.get(j + 1).is_some_and(u8::is_ascii_alphanumeric) {
         let from = j + 1;
-        let end = from
+        if first.is_none() {
+            first = Some(s[from]);
+        } else {
+            lowercase_follows |= s[from].is_ascii_lowercase();
+        }
+        j = from
             + s[from..]
                 .iter()
                 .take_while(|b| b.is_ascii_alphanumeric())
                 .count();
-        let part = &s[from..end];
-        let kind = if part[0].is_ascii_uppercase() {
-            Part::Capital
-        } else if part[0].is_ascii_digit() {
-            Part::Digits
-        } else if part.len() == 1 {
-            Part::Letter
-        } else {
-            Part::Word
-        };
-        parts.push((kind, end));
-        j = end;
     }
-    let (first, first_end) = *parts.first()?;
-    let lowercase_follows = parts[1..]
-        .iter()
-        .any(|(k, _)| matches!(k, Part::Word | Part::Letter));
-    // One or two capitals and digits (`F<n>`, `AB<n>`): a ledger's numbered item, never a
-    // model name.
-    let first_part = &s[start + 1..first_end];
-    let capitals = first_part
-        .iter()
-        .take_while(|b| b.is_ascii_uppercase())
-        .count();
-    let capital_numbered = (1..=2).contains(&capitals)
-        && first_part.len() > capitals
-        && first_part[capitals..].iter().all(u8::is_ascii_digit);
-    let label = match first {
-        Part::Word => true,
-        Part::Letter | Part::Digits => lowercase_follows,
-        Part::Capital => capital_numbered || parts.len() > 1,
-    };
-    label.then_some(j)
+    (first?.is_ascii_alphabetic() || lowercase_follows).then_some(j)
 }
 
 /// The end of a plan 6c ledger label at `at`: the literal `6c`, then one or more hyphen-joined
@@ -202,6 +162,60 @@ fn finding_id_end(s: &[u8], at: usize, prev: Option<u8>) -> Option<usize> {
     .then_some(end)
 }
 
+/// The words that a review's finding ids follow, as [`after_review_word`] reads them; `review`
+/// covers `re-review`, since a word may start after a hyphen.
+const REVIEW_WORDS: [&str; 4] = ["review", "finding", "audit", "re-check"];
+
+/// Whether `before` ends with a review word and a space: one of [`REVIEW_WORDS`], alone or with
+/// a number after it (`review 2`), `round` and a number (all in any case), `QA<n>` or `T<n>`.
+fn after_review_word(before: &[u8]) -> bool {
+    let trimmed = before.trim_ascii_end();
+    if trimmed.len() == before.len() {
+        return false;
+    }
+    let ends_with = |text: &[u8], word: &str| {
+        text.len().checked_sub(word.len()).is_some_and(|at| {
+            text[at..].eq_ignore_ascii_case(word.as_bytes())
+                && !at.checked_sub(1).is_some_and(|j| word_byte(text[j]))
+        })
+    };
+    let review = |text: &[u8]| REVIEW_WORDS.iter().any(|word| ends_with(text, word));
+    let digits = trimmed
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return review(trimmed);
+    }
+    let head = &trimmed[..trimmed.len() - digits];
+    let name = head.trim_ascii_end();
+    if name.len() < head.len() {
+        return review(name) || ends_with(name, "round");
+    }
+    ["QA", "T"]
+        .iter()
+        .any(|word| head.ends_with(word.as_bytes()) && ends_with(head, word))
+}
+
+/// The end of a finding id without its hyphen at `at`, right after a review word
+/// ([`after_review_word`]; anywhere else the same letters are a milestone, a spike or code):
+/// two capitals, or one of `A` to `D`, `G` to `I`, `K` to `N` or `S` (`R<n>` is a public
+/// ruling), then one or two digits and an optional lowercase letter. `M<n>` with a letter is a
+/// milestone wherever it stands.
+fn review_label_end(s: &[u8], at: usize) -> Option<usize> {
+    let capitals = s[at..]
+        .iter()
+        .take_while(|b| b.is_ascii_uppercase())
+        .count();
+    if !(capitals == 2 || capitals == 1 && b"ABCDGHIKLMNS".contains(&s[at])) {
+        return None;
+    }
+    let end = numbered_end(s, at + capitals, b"", 2)?;
+    let milestone = capitals == 1 && s[at] == b'M' && s[end - 1].is_ascii_lowercase();
+    (!milestone && after_review_word(&s[..at])).then_some(end)
+}
+
 /// The en dash, which joins a range as a hyphen does.
 const EN_DASH: &[u8] = "\u{2013}".as_bytes();
 
@@ -275,6 +289,11 @@ enum LookAlike {
     /// A quantization: `Q` and 2 to 8 and, after spaces, one of these whole words (case
     /// ignored).
     Quantization(&'static [&'static str]),
+    /// A model's version: `Q` and a number right after this model name.
+    Version(&'static str),
+    /// The start of a Windows security id, `S` and 1: before a hyphen that no word follows
+    /// (`S-1-` in quotes), or on a line that spells more of one (`S-1-5`).
+    SecurityId,
 }
 
 /// The public names that look like private ids, never reported. One list, so each keep is
@@ -297,6 +316,7 @@ const LOOK_ALIKES: &[LookAlike] = &[
     LookAlike::Exact("T5-large"),
     LookAlike::Exact("T5-small"),
     LookAlike::Exact("T5-xxl"),
+    LookAlike::Exact("T5-XXL"),
     // P-H3-Image, an image model ComfyUI supports.
     LookAlike::Exact("P-H3"),
     // A quarter of a year (`Q3 2026`).
@@ -311,6 +331,10 @@ const LOOK_ALIKES: &[LookAlike] = &[
         "quantization",
         "quantisation",
     ]),
+    // Vidu, a video model whose versions are named like quantizations.
+    LookAlike::Version("Vidu "),
+    // Windows security ids (`S-1-5-18`), in code that reads or tests them.
+    LookAlike::SecurityId,
 ];
 
 /// Whether `id`, found in `line` and ending at byte `end`, is one of [`LOOK_ALIKES`].
@@ -338,6 +362,19 @@ fn looks_alike(id: &str, line: &str, end: usize) -> bool {
                 .to_ascii_lowercase();
             matches!(id, "Q2" | "Q3" | "Q4" | "Q5" | "Q6" | "Q7" | "Q8")
                 && words.contains(&next.as_str())
+        }
+        LookAlike::Version(model) => id.starts_with('Q') && line[..end - id.len()].ends_with(model),
+        LookAlike::SecurityId => {
+            let more = |rest: &str, next: fn(&u8) -> bool| {
+                rest.strip_prefix('-')
+                    .and_then(|r| r.as_bytes().first())
+                    .is_some_and(next)
+            };
+            id == "S-1"
+                && (more(&line[end..], |b| !b.is_ascii_alphanumeric())
+                    || line
+                        .match_indices(id)
+                        .any(|(at, _)| more(&line[at + id.len()..], u8::is_ascii_digit)))
         }
     })
 }
@@ -380,6 +417,7 @@ pub(super) fn ids_in(line: &str, file_line: bool) -> Vec<String> {
                 .or_else(|| numbered_end(s, i, b"Q", 3))
                 .or_else(|| finding_id_end(s, i, prev))
                 .or_else(|| probe_row_end(s, i, prev))
+                .or_else(|| review_label_end(s, i))
         };
         match end {
             Some(end) => {
@@ -399,13 +437,16 @@ pub(super) fn ids_in(line: &str, file_line: bool) -> Vec<String> {
 /// The private ids in one line of a file, each once, in order of appearance. They are the ids
 /// of the plans' private ledgers and reviews:
 ///
-/// - ledger ruling labels: `T<n>-some-words` and the same after `DF` ([`ruling_label_end`]),
-///   and plan 6c's: `6c`, a hyphen and lowercase words ([`plan_6c_label_end`]);
+/// - ledger ruling labels: `T<n>-some-words`, `T<n>-<letter>` and the same after `DF`
+///   ([`ruling_label_end`]), and plan 6c's: `6c`, a hyphen and lowercase words
+///   ([`plan_6c_label_end`]);
 /// - `C-R<n>` rulings;
 /// - question numbers: `Q` and one to three digits, as a whole word (`Q4_K_M`, a quantization,
 ///   is not one);
 /// - review finding ids: a capital, a hyphen and a number (`N-<n>`, `B-<n>`; the letters are
 ///   in [`finding_id_end`]), `NF-<n>`, and lettered ones such as `A-RL<n>`;
+/// - the same without a hyphen, only right after a review word (`review N<n>`,
+///   [`review_label_end`]);
 /// - probe row ids in prose: `R`, `N`, `P` or `U` and three digits, ranges of them included
 ///   ([`probe_row_end`]).
 ///
@@ -922,7 +963,6 @@ mod tests {
             "a 3d-model and an 8b-instruct model",
             "id 0f6c-4a2b and 1a2b3c4d-5e6c-7f80-9a0b-1c2d3e4f5a6b",
             "6c-x alone",
-            &cat(&["T9", "-x alone"]),
             "T9-7 alone",
             // On the keep-list.
             "a T4-class GPU",
@@ -930,6 +970,132 @@ mod tests {
             "T5-base, T5-large, T5-small and T5-xxl",
         ] {
             assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan RF: private ids
+    fn a_ruling_label_may_be_one_letter_or_start_with_a_capital() {
+        for label in [
+            cat(&["T9", "7-q"]),
+            cat(&["T9", "6b-q"]),
+            cat(&["D", "F-q"]),
+            cat(&["T9", "5-q-7"]),
+            cat(&["T9", "4-Sample"]),
+            cat(&["T9", "3-SAMPLE"]),
+            cat(&["T9", "2-S"]),
+            cat(&["D", "F-Sample"]),
+            // Only the encoder's own name is kept, not another word after `T5-`.
+            cat(&["T", "5-Sample"]),
+        ] {
+            assert_eq!(private_ids(&format!("ruling {label}: a case")), [label]);
+        }
+        for kept in [
+            "Chroma uses T5-XXL only",
+            "CLIP-L + T5-XXL",
+            "PDF-R1",
+            "T9-7",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan RF: private ids
+    fn a_label_without_a_hyphen_is_flagged_only_right_after_a_review_word() {
+        let id = cat(&["N", "9"]);
+        for word in [
+            "review",
+            "re-review",
+            "finding",
+            "audit",
+            "re-check",
+            "final Review",
+            "RE-REVIEW",
+            "review 2",
+            "re-review 12",
+            "finding 3",
+            "audit 2",
+            "Re-check 2",
+            "fix round 2",
+            "QA4",
+            "T12",
+        ] {
+            assert_eq!(
+                private_ids(&format!("({word} {id}): a case")),
+                std::slice::from_ref(&id),
+                "{word}"
+            );
+        }
+        for id in [
+            cat(&["A", "7"]),
+            cat(&["D", "17"]),
+            cat(&["G", "7"]),
+            cat(&["I", "17"]),
+            cat(&["K", "7"]),
+            cat(&["M", "17"]),
+            cat(&["S", "7"]),
+            cat(&["N", "F7"]),
+            cat(&["R", "L7"]),
+            cat(&["N", "7c"]),
+        ] {
+            assert_eq!(private_ids(&format!("the review {id}.")), [id]);
+        }
+        for before in [
+            // No review word, or not a whole one, or nothing between it and the label.
+            "",
+            "see ",
+            "spike ",
+            "milestone ",
+            "preview ",
+            "reviewer ",
+            "a check ",
+            "round ",
+            "around 2 ",
+            "XT12 ",
+            "T ",
+            "review",
+            "review2 ",
+            // Only a label right after the word.
+            "review of ",
+        ] {
+            let line = format!("{before}{id} is done");
+            assert!(private_ids(&line).is_empty(), "{line}");
+        }
+        for kept in [
+            // Milestones, whatever stands before them.
+            "M1a and M1b",
+            "the review M1a asks for",
+            // Public rulings and pull requests' numbers.
+            "ruling T8 R1 and audit R25",
+            "review R2",
+            // More than two digits, or a longer word.
+            "review M365",
+            "review M1_x",
+            "review M17ab",
+            "review ABC1",
+            "review E5 and T5 J2",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan RF: private ids
+    fn a_security_id_and_a_model_version_are_kept() {
+        for kept in [
+            r#"assert!(sid.starts_with("S-1-"), "{sid}");"#,
+            r#"("XS-1-5-18 and S-1 and S-1-5", "S-1-5-21"),"#,
+            "| Shengshu | Vidu Q4 | up to 4K |",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+        // The same letters as a finding or a question number stay refused.
+        let (s, q) = (cat(&["S", "-1"]), cat(&["Q", "4"]));
+        for (line, id) in [
+            (format!("// {s}: a broken button"), &s),
+            (format!("{s}-sample"), &s),
+            (format!("ruling {q}"), &q),
+            (format!("Viduo {q}"), &q),
+        ] {
+            assert_eq!(private_ids(&line), std::slice::from_ref(id), "{line}");
         }
     }
 
@@ -1573,10 +1739,10 @@ mod tests {
             ("2026-10-12-lilith-design.md", 5),
             ("2026-10-12-roadmap.md", 3),
             ("2026-10-16-plan-2b-core-platform-i-b.md", 6),
-            ("2026-10-18-plan-3-core-platform-ii.md", 2),
-            ("2026-10-21-plan-4a-shell-and-plumbing.md", 9),
+            ("2026-10-18-plan-3-core-platform-ii.md", 8),
+            ("2026-10-21-plan-4a-shell-and-plumbing.md", 10),
             ("2026-11-04-plan-4b-core.md", 4),
-            ("2026-12-04-plan-4c-panels.md", 1),
+            ("2026-12-04-plan-4c-panels.md", 10),
         ];
         let root = workspace_root();
         let mut docs = 0;

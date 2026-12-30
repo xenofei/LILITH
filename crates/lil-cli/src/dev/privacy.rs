@@ -69,12 +69,13 @@
 //!
 //!    **Known limits.** These get through, by choice:
 //!    - an id with no hyphen (a letter and one or two digits, `X7`), since that matches too
-//!      much ordinary text and code; `Q` and a number is the exception, and is caught;
+//!      much ordinary text and code (milestones, spike numbers); `Q` and a number is the
+//!      exception, and is caught, and so is an id right after a review word and a space on the same line (`review`, `finding`, `round <n>` and the like; not after a comma or a
+//!      bracket, and only the first of a list);
 //!    - a label that starts with capitals, or a capital and a digit, instead of a task number
 //!      (`ABC-some-word`, `X9-some-word`), and a finding id that starts with a review round's
 //!      number (`R9-1`): both have the shape of ordinary text (`GPU-only`);
-//!    - a label whose only part is one lowercase letter (`T<n>-x`), a capital word (`T<n>-FOO`)
-//!      or digits (`T<n>-7`);
+//!    - a label whose only part is digits (`T<n>-7`);
 //!    - a plan 6c label after `/`, `.` or `-` (inside a path or a longer name);
 //!    - in Markdown `_italics_`, any id but a probe row;
 //!    - an id on the keep-list, which hides a probe row of that number (`R100`, `R128`);
