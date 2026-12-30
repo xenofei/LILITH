@@ -21,7 +21,8 @@ use crate::pipeline::{
 };
 use crate::store::versions::with_recorded;
 use crate::store::{
-    CommitOp, ManifestEdit, SNAPSHOT, SealRequest, StoreError, Writer, Written, WsPath, path_key,
+    CommitOp, ManifestEdit, SNAPSHOT, SealRequest, Sealed, StoreError, Writer, Written, WsPath,
+    path_key,
 };
 use crate::tools::pick_log;
 use crate::tools::registry::CallCtx;
@@ -199,6 +200,210 @@ async fn refuse_unrecorded_seal(
     .about(named(&a.project, &a.asset_id)))
 }
 
+/// The files `run` selected, each with the SHA-256 it must have, before anything moves: each
+/// must still be what the run recorded. A file edited outside the suite is refused here (the
+/// fast path), and the seal checks again in its sealing folder, so a save that lands in between
+/// is never sealed either.
+async fn checked_files(
+    ctx: &CallCtx,
+    a: &Asset,
+    run: &CandidateRun,
+    version: Version,
+) -> Result<BTreeMap<String, String>, ErrorBody> {
+    let store = a.store();
+    let error = |e: StoreError| e.to_error(&ctx.trace_id);
+    let mut expected = BTreeMap::new();
+    let mut missing = false;
+    for name in &run.selected {
+        // `plan_signoff` checked each name; a name without a record at the top of the run
+        // folder is refused before anything moves, never skipped.
+        let Some(file) = top_level_file(run, name) else {
+            return Err(invalid(
+                ctx,
+                format!(
+                    "Only files at the top of the run folder can be signed off, and this file of \
+                     the run `{}` is not one.",
+                    run.run_id
+                ),
+            )
+            .about(json!({ "file": name })));
+        };
+        let Some(hex) = file.sha256.clone() else {
+            continue;
+        };
+        let rel = a
+            .dir
+            .join(&format!("candidates/{}/{name}", run.run_id))
+            .map_err(error)?;
+        // A missing file is the seal's to report, after the check below.
+        match store.hash(&rel).await.map_err(error)? {
+            Some(found) if found != hex => {
+                return Err(error(StoreError::Changed {
+                    path: rel,
+                    expected: hex,
+                    found,
+                }));
+            }
+            Some(_) => {}
+            None => missing = true,
+        }
+        expected.insert(name.clone(), hex);
+    }
+    if missing {
+        refuse_unrecorded_seal(ctx, a, run, version).await?;
+    }
+    Ok(expected)
+}
+
+/// The files of the sealed `version` (and its snapshot) as the index hears of them.
+fn sealed_paths(a: &Asset, version: Version, sealed: &Sealed) -> Vec<Written> {
+    let identities: HashMap<&str, _> = sealed
+        .identities
+        .iter()
+        .map(|(p, id)| (p.as_str(), *id))
+        .collect();
+    let mut moved = Vec::with_capacity(sealed.files.len() + 1);
+    // The snapshot as it is in the version (an adopted seal's is its first attempt's).
+    let snapshot_sha = sealed.snapshot_sha256.clone();
+    let snapshot_key = format!("v{version}/{SNAPSHOT}");
+    for (key, sha256) in sealed
+        .files
+        .iter()
+        .map(|(k, h)| (k.as_str(), h.as_str()))
+        .chain([(snapshot_key.as_str(), snapshot_sha.as_str())])
+    {
+        let path = WsPath::from_disk(format!("{}/{key}", a.dir));
+        if let Some(identity) = identities.get(path.as_str()) {
+            moved.push(Written {
+                path,
+                sha256: sha256.to_string(),
+                identity: *identity,
+            });
+        }
+    }
+    moved
+}
+
+/// Writes the `hashes` of the sealed `version` into `out`, the manifest at `rel` as the sign-off
+/// of `run_id` leaves it. The chosen files are a subset of the sealed ones, with the same
+/// hashes; then every sealed file goes into `hashes`, and the `v<version>/` keys must be exactly
+/// the sealed files (a stray key there is a conflict).
+fn record_sealed_hashes(
+    out: &mut Manifest,
+    rel: &WsPath,
+    run_id: &str,
+    version: Version,
+    sealed_files: &[(String, String)],
+) -> Result<(), StoreError> {
+    let prefix = format!("v{version}/");
+    let mut hashes: Map<String, Value> = match out.get("hashes") {
+        Some(Value::Object(h)) => h.clone(),
+        _ => Map::new(),
+    };
+    let chosen: Vec<String> = out
+        .view()
+        .candidate_runs
+        .into_iter()
+        .find(|r| r.run_id.eq_ignore_ascii_case(run_id))
+        .map(|r| r.selected)
+        .unwrap_or_default();
+    for name in &chosen {
+        let key = format!("{prefix}{name}");
+        let recorded = hashes
+            .get(&key)
+            .and_then(Value::as_str)
+            .and_then(bare_sha256);
+        let agrees = sealed_files
+            .iter()
+            .any(|(path, hex)| *path == key && recorded == Some(hex.as_str()));
+        if !agrees {
+            tracing::warn!(answered = true, path = %rel, file = %key, "a chosen file's hash differs from the sealed file");
+            return Err(conflict(rel));
+        }
+    }
+    for (path, hex) in sealed_files {
+        hashes.insert(path.clone(), Value::from(hash_value(hex)));
+    }
+    let recorded: BTreeSet<&str> = hashes
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .map(String::as_str)
+        .collect();
+    let expected: BTreeSet<&str> = sealed_files.iter().map(|(p, _)| p.as_str()).collect();
+    if recorded != expected {
+        tracing::warn!(answered = true, path = %rel, "the sealed version's keys in `hashes` aren't exactly its files");
+        return Err(conflict(rel));
+    }
+    out.set("hashes", Value::Object(hashes));
+    Ok(())
+}
+
+/// Once the sign-off is recorded: `notes_changed` without an `id` on both topics when it moved a
+/// note or changed the count, `notes_changed` holding the count then (P4c-R7; Appendix J
+/// "Sign-off and maintenance").
+fn tell_notes_changed(
+    ctx: &CallCtx,
+    a: &Asset,
+    notes_changed: Arc<std::sync::Mutex<Option<usize>>>,
+) {
+    let (events, topic) = (ctx.events.clone(), a.topic());
+    let (project, asset_id) = (a.project.clone(), a.asset_id.clone());
+    ctx.record.after(Box::pin(async move {
+        let open = *notes_changed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(open_notes) = open {
+            let event = json!({"kind": "notes_changed", "change": "updated",
+                               "open_notes": open_notes});
+            events.publish(&topic, event.clone());
+            let mut on_project = event;
+            on_project["asset_id"] = json!(asset_id);
+            events.publish(&format!("project:{project}"), on_project);
+        }
+    }));
+}
+
+/// Leaves the logging of `pick_lines` for after the Record stage, behind any work already left
+/// there. The sealed files are in `v<version>/` by then. The work holds a copy of the call
+/// without its record slot, which holds the work.
+fn log_picks_later(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    a: &Asset,
+    version: Version,
+    pick_lines: Vec<pick_log::PickLine>,
+) {
+    let lines: Vec<_> = pick_lines
+        .into_iter()
+        .map(|line| {
+            let name = line.file.rsplit('/').next().unwrap_or(&line.file);
+            let thumb = a.dir.join(&format!("v{version}/{name}")).ok();
+            (line, thumb)
+        })
+        .collect();
+    let mut later = ctx.clone();
+    later.record = Arc::new(RecordSlot::new());
+    let thumbs = services.thumbs.get().cloned();
+    let earlier = ctx.record.take_after();
+    ctx.record.after(Box::pin(async move {
+        if let Some(earlier) = earlier {
+            earlier.await;
+        }
+        for (line, thumb) in lines {
+            let sha = line.sha256.clone();
+            let at = thumb.as_ref().zip(sha.as_deref());
+            pick_log::log_pick(
+                &later,
+                thumbs.clone(),
+                line,
+                at,
+                pick_log::SIGNOFF_APPEND_BUDGET,
+            )
+            .await;
+        }
+    }));
+}
+
 /// `asset.signoff` from the version lock on (module docs), `guard` holding it: the Record
 /// stage drops it.
 pub(super) async fn signoff_locked(
@@ -275,49 +480,7 @@ pub(super) async fn signoff_locked(
         .into_iter()
         .find(|r| r.run_id.eq_ignore_ascii_case(&args.run_id))
         .expect("plan_signoff found the run");
-    // Before anything moves: each chosen file must still be what the run recorded. A file
-    // edited outside the suite is refused here (the fast path), and the seal checks again in
-    // its sealing folder, so a save that lands in between is never sealed either.
-    let mut expected = BTreeMap::new();
-    let mut missing = false;
-    for name in &run.selected {
-        // `plan_signoff` checked each name; a name without a record at the top of the run
-        // folder is refused before anything moves, never skipped.
-        let Some(file) = top_level_file(&run, name) else {
-            return Err(invalid(
-                ctx,
-                format!(
-                    "Only files at the top of the run folder can be signed off, and this file of \
-                     the run `{}` is not one.",
-                    run.run_id
-                ),
-            )
-            .about(json!({ "file": name })));
-        };
-        let Some(hex) = file.sha256.clone() else {
-            continue;
-        };
-        let rel = a
-            .dir
-            .join(&format!("candidates/{}/{name}", run.run_id))
-            .map_err(error)?;
-        // A missing file is the seal's to report, after the check below.
-        match store.hash(&rel).await.map_err(error)? {
-            Some(found) if found != hex => {
-                return Err(error(StoreError::Changed {
-                    path: rel,
-                    expected: hex,
-                    found,
-                }));
-            }
-            Some(_) => {}
-            None => missing = true,
-        }
-        expected.insert(name.clone(), hex);
-    }
-    if missing {
-        refuse_unrecorded_seal(ctx, &a, &run, version).await?;
-    }
+    let expected = checked_files(ctx, &a, &run, version).await?;
     let sealed = store
         .seal(
             &guard,
@@ -337,32 +500,8 @@ pub(super) async fn signoff_locked(
         .map_err(error)?;
 
     // The sealed files (and the snapshot) reach the index after the manifest edit (ARCH-075).
-    let identities: HashMap<&str, _> = sealed
-        .identities
-        .iter()
-        .map(|(p, id)| (p.as_str(), *id))
-        .collect();
-    let mut moved = Vec::with_capacity(sealed.files.len() + 1);
-    // The snapshot as it is in the version (an adopted seal's is its first attempt's).
-    let snapshot_sha = sealed.snapshot_sha256.clone();
-    let snapshot_key = format!("v{version}/{SNAPSHOT}");
-    for (key, sha256) in sealed
-        .files
-        .iter()
-        .map(|(k, h)| (k.as_str(), h.as_str()))
-        .chain([(snapshot_key.as_str(), snapshot_sha.as_str())])
-    {
-        let path = WsPath::from_disk(format!("{}/{key}", a.dir));
-        if let Some(identity) = identities.get(path.as_str()) {
-            moved.push(Written {
-                path,
-                sha256: sha256.to_string(),
-                identity: *identity,
-            });
-        }
-    }
+    let moved = sealed_paths(&a, version, &sealed);
 
-    let prefix = format!("v{version}/");
     let sealed_files: Vec<(String, String)> = sealed.files.clone();
     // An adopted seal was signed off when it was sealed: the manifest takes the snapshot's
     // date (ruling P2b-R34).
@@ -392,48 +531,7 @@ pub(super) async fn signoff_locked(
             return Err(conflict(&rel));
         }
         out.name_trust_refs();
-        // The chosen files are a subset of the sealed ones, with the same hashes; then every sealed
-        // file goes into `hashes`, and the `v<version>/` keys must be exactly the sealed files (a
-        // stray key there is a conflict).
-        let mut hashes: Map<String, Value> = match out.get("hashes") {
-            Some(Value::Object(h)) => h.clone(),
-            _ => Map::new(),
-        };
-        let chosen: Vec<String> = out
-            .view()
-            .candidate_runs
-            .into_iter()
-            .find(|r| r.run_id.eq_ignore_ascii_case(&run_id))
-            .map(|r| r.selected)
-            .unwrap_or_default();
-        for name in &chosen {
-            let key = format!("{prefix}{name}");
-            let recorded = hashes
-                .get(&key)
-                .and_then(Value::as_str)
-                .and_then(bare_sha256);
-            let agrees = sealed_files
-                .iter()
-                .any(|(path, hex)| *path == key && recorded == Some(hex.as_str()));
-            if !agrees {
-                tracing::warn!(answered = true, path = %rel, file = %key, "a chosen file's hash differs from the sealed file");
-                return Err(conflict(&rel));
-            }
-        }
-        for (path, hex) in &sealed_files {
-            hashes.insert(path.clone(), Value::from(hash_value(hex)));
-        }
-        let recorded: BTreeSet<&str> = hashes
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .map(String::as_str)
-            .collect();
-        let expected: BTreeSet<&str> = sealed_files.iter().map(|(p, _)| p.as_str()).collect();
-        if recorded != expected {
-            tracing::warn!(answered = true, path = %rel, "the sealed version's keys in `hashes` aren't exactly its files");
-            return Err(conflict(&rel));
-        }
-        out.set("hashes", Value::Object(hashes));
+        record_sealed_hashes(&mut out, &rel, &run_id, version, &sealed_files)?;
         if let Some(date) = &sealed_on {
             for run in out.runs_mut() {
                 let ours = run
@@ -462,57 +560,9 @@ pub(super) async fn signoff_locked(
         sha256: Some(sealed.content_hash.clone()),
     }
     .to_string();
-    // Once the sign-off is recorded: `notes_changed` without an `id` on both topics when it
-    // moved a note or changed the count (P4c-R7; Appendix J "Sign-off and maintenance").
-    {
-        let (events, topic) = (ctx.events.clone(), a.topic());
-        let (project, asset_id) = (a.project.clone(), a.asset_id.clone());
-        ctx.record.after(Box::pin(async move {
-            let open = *notes_changed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(open_notes) = open {
-                let event = json!({"kind": "notes_changed", "change": "updated",
-                                   "open_notes": open_notes});
-                events.publish(&topic, event.clone());
-                let mut on_project = event;
-                on_project["asset_id"] = json!(asset_id);
-                events.publish(&format!("project:{project}"), on_project);
-            }
-        }));
-    }
+    tell_notes_changed(ctx, &a, notes_changed);
     if !pick_lines.is_empty() {
-        // The sealed files are in `v<version>/` by then. The work holds a copy of the call
-        // without its record slot, which holds the work.
-        let lines: Vec<_> = pick_lines
-            .into_iter()
-            .map(|line| {
-                let name = line.file.rsplit('/').next().unwrap_or(&line.file);
-                let thumb = a.dir.join(&format!("v{version}/{name}")).ok();
-                (line, thumb)
-            })
-            .collect();
-        let mut later = ctx.clone();
-        later.record = Arc::new(RecordSlot::new());
-        let thumbs = services.thumbs.get().cloned();
-        let earlier = ctx.record.take_after();
-        ctx.record.after(Box::pin(async move {
-            if let Some(earlier) = earlier {
-                earlier.await;
-            }
-            for (line, thumb) in lines {
-                let sha = line.sha256.clone();
-                let at = thumb.as_ref().zip(sha.as_deref());
-                pick_log::log_pick(
-                    &later,
-                    thumbs.clone(),
-                    line,
-                    at,
-                    pick_log::SIGNOFF_APPEND_BUDGET,
-                )
-                .await;
-            }
-        }));
+        log_picks_later(ctx, services, &a, version, pick_lines);
     }
     ctx.record.set(RecordPlan {
         branch: RecordBranch::SealedVersion { version },
