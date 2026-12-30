@@ -13,8 +13,9 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
+use common::diagnostics::{created_ago, created_at, path_of, tree, wait_done};
 use lil_core::diagnostics::{
     DIAGNOSTICS_MODULE, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, RECENT_CAPACITY,
     Redactor, STORE_FILE, Store, register_diagnostics_tools,
@@ -435,15 +436,6 @@ fn entries(path: &Path) -> BTreeMap<String, String> {
     found
 }
 
-/// The bundle result's `path`.
-fn path_of(result: &Value) -> PathBuf {
-    PathBuf::from(
-        result["path"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no path: {result}")),
-    )
-}
-
 /// The same folder, whatever its case or `\\?\` prefix.
 fn same_folder(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
@@ -604,21 +596,6 @@ fn bundle_holds_the_listed_entries_and_no_workspace_file() {
     }
 }
 
-/// Every file under `dir` with its length and modification time.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
-    let mut found = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            found.extend(tree(&path));
-        } else {
-            found.insert(path, (meta.len(), meta.modified().unwrap()));
-        }
-    }
-    found
-}
-
 #[test] // spec: ARCH-121, QA-084
 fn bundle_writes_only_under_the_diagnostics_folder() {
     let env = TestEnv::new();
@@ -671,18 +648,6 @@ fn bundle_writes_only_under_the_diagnostics_folder() {
         .filter(|n| n.starts_with('.'))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-}
-
-/// Waits until job `id` has finished; returns its summary.
-fn wait_done(pipe: &mut RawPipe, id: &str) -> Value {
-    let until = Instant::now() + DEADLINE;
-    loop {
-        let waited = pipe.tool_ok("job.wait", json!({"job_id": id, "timeout_s": 5}), None);
-        if waited["done"] == true {
-            return waited["job"].clone();
-        }
-        assert!(Instant::now() < until, "job {id} did not finish: {waited}");
-    }
 }
 
 /// A job's final failure is a recent error, with its kind as the tool, its id and its message
@@ -1159,20 +1124,6 @@ async fn a_bundle_a_second_later_trims_the_folder_back_to_ten() {
     want.insert(notes.display().to_string());
     assert_eq!(listed(), want);
     assert!(!later.ends_with("-2.zip"), "{later}");
-}
-
-/// Sets the file system's creation time of `path` to `at`.
-#[allow(clippy::disallowed_methods)]
-fn created_at(path: &Path, at: SystemTime) {
-    use std::os::windows::fs::FileTimesExt as _;
-    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.set_times(std::fs::FileTimes::new().set_created(at))
-        .unwrap();
-}
-
-/// Sets the file system's creation time of `path` to `ago` before now.
-fn created_ago(path: &Path, ago: Duration) {
-    created_at(path, SystemTime::now() - ago);
 }
 
 /// No bundle removes the one made most recently before it (by creation time), whatever the

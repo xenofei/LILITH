@@ -5,6 +5,8 @@
     reason = "each test binary uses some of these; the calls return the wire ErrorBody"
 )]
 
+pub mod diagnostics;
+
 use std::sync::Arc;
 
 use lil_core::events::EventBus;

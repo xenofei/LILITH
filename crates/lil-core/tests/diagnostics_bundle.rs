@@ -18,8 +18,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
 
+use common::diagnostics::{
+    created_ago, open_run, path_of, session_without_workspace as session, tree, wait_done,
+};
 use futures_util::future::BoxFuture;
 use lil_core::confirm::{
     Confirm, ConfirmRequest, ListState, McpConfirmation, NoNotificationPath, UiPresence,
@@ -31,7 +34,6 @@ use lil_core::diagnostics::{
 };
 use lil_core::engines::Engines;
 use lil_core::engines::tools::EnginesSlot;
-use lil_core::events::span::Span;
 use lil_core::events::{EventBus, Op, PlaceComponent, Reporter};
 use lil_core::jobs::Jobs;
 use lil_core::meter::{UsageCtx, UsageDraft, UsageSink};
@@ -45,15 +47,12 @@ use lil_platform::fs::SystemProbe;
 use lil_platform::hw::{SysSample, SysSource};
 use lil_platform::sockets::OsSockets;
 use lil_platform::{Channel, Clock, Env, IdSource, Roots};
-use lil_protocol::{CallerKind, Cover, SpanKind, codes};
+use lil_protocol::{CallerKind, Cover, codes};
 use lil_testkit::files::write_file;
 use lil_testkit::{CoreFixture, FakeClock, RawPipe, SeqIds, TestEnv};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-
-/// A failure deadline only, never a measurement (QA-031).
-const DEADLINE: Duration = Duration::from_secs(60);
 
 /// The fake clock's start, 2027-01-15T08:00:00Z, and the next midnight (UTC).
 const START_SECS: i64 = 1_800_000_000;
@@ -114,38 +113,6 @@ fn log_line(date: &str, time: &str, message: &str) -> String {
     )
 }
 
-/// Opens run `key` of `kind` now, in a span of its own, and takes its record; the span.
-async fn open_run(d: &Diagnostics, bus: &EventBus, kind: &str, key: &str) -> Arc<Span> {
-    let span = bus.open_span(SpanKind::Internal, Vec::new());
-    span.clone()
-        .scope(async {
-            d.run_opened(kind, key);
-            d.run_recorded(kind, key, None).await;
-        })
-        .await;
-    span
-}
-
-/// A `cli` session of `env`'s core.
-fn session(env: &TestEnv) -> RawPipe {
-    let mut pipe = RawPipe::connect(env);
-    let hello = pipe.hello(json!({ "workspace": "none" }));
-    assert_eq!(hello["result"]["status"], "ok", "hello: {hello}");
-    pipe
-}
-
-/// Waits until job `id` has finished; returns its summary.
-fn wait_done(pipe: &mut RawPipe, id: &str) -> Value {
-    let until = Instant::now() + DEADLINE;
-    loop {
-        let waited = pipe.tool_ok("job.wait", json!({"job_id": id, "timeout_s": 5}), None);
-        if waited["done"] == true {
-            return waited["job"].clone();
-        }
-        assert!(Instant::now() < until, "job {id} did not finish: {waited}");
-    }
-}
-
 /// A failed `test.job` whose arguments hold `canary`; its id.
 fn failed_job(pipe: &mut RawPipe, canary: &str, key: &str) -> String {
     let submitted = pipe.tool_ok(
@@ -156,30 +123,6 @@ fn failed_job(pipe: &mut RawPipe, canary: &str, key: &str) -> String {
     let id = submitted["job"]["job_id"].as_str().unwrap().to_string();
     assert_eq!(wait_done(pipe, &id)["status"], "failed");
     id
-}
-
-/// A result's `path`.
-fn path_of(result: &Value) -> PathBuf {
-    PathBuf::from(
-        result["path"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no path: {result}")),
-    )
-}
-
-/// Every file under `dir` with its length and modification time.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
-    let mut found = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            found.extend(tree(&path));
-        } else {
-            found.insert(path, (meta.len(), meta.modified().unwrap()));
-        }
-    }
-    found
 }
 
 /// Whether `path` is under `dir`, whatever the case or a `\\?\` prefix.
@@ -1675,15 +1618,6 @@ fn hold(path: &Path) -> std::fs::File {
         .share_mode(0)
         .open(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-/// Sets the file system's creation time of `path` to `ago` before now.
-#[allow(clippy::disallowed_methods)] // a test's own file time, no content write
-fn created_ago(path: &Path, ago: Duration) {
-    use std::os::windows::fs::FileTimesExt as _;
-    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.set_times(std::fs::FileTimes::new().set_created(SystemTime::now() - ago))
-        .unwrap();
 }
 
 /// The data of each occurrence of `code`'s finding at `place`, oldest first.

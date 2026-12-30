@@ -7,14 +7,17 @@
 //! a module other than the server reports through the bus and opens a finding, and a report
 //! with no route is logged and dropped.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::diagnostics::{session_without_workspace as session, set_readonly, store_path};
 use lil_core::diagnostics::store::{FindingRow, Row, ms};
 use lil_core::diagnostics::{
     Component, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, MAX_OPEN_ROWS,
-    OCCURRENCE_WINDOW, Place, Refused, STORE_FILE, State, Store, finding_key,
+    OCCURRENCE_WINDOW, Place, Refused, State, Store, finding_key,
 };
 use lil_core::events::{
     CORE_PROCESS, EventBus, EventSink, FailureLatch, Op, PlaceComponent, Reporter,
@@ -30,10 +33,6 @@ use serde_json::{Value, json};
 
 /// A workspace id, as a place's subject.
 const WS: &str = "0123456789abcdef";
-
-fn store_path(env: &TestEnv) -> PathBuf {
-    env.env.local_dir().join(STORE_FILE)
-}
 
 /// Diagnostics over `env`'s store with `clock`, its bus's events kept in the same store.
 fn diagnostics(env: &TestEnv, clock: &Arc<FakeClock>) -> Arc<Diagnostics> {
@@ -690,22 +689,6 @@ fn a_repeat_adds_its_limited_count_to_its_row() {
 // ---------------------------------------------------------------------------------------------
 // The tools, through a core.
 // ---------------------------------------------------------------------------------------------
-
-/// A test's own fixture file, made read-only or writable again.
-#[allow(clippy::disallowed_methods)]
-fn set_readonly(path: &Path, readonly: bool) {
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_readonly(readonly);
-    std::fs::set_permissions(path, perms).unwrap();
-}
-
-/// A `cli` session of `env`'s core, with no workspace.
-fn session(env: &TestEnv) -> RawPipe {
-    let mut pipe = RawPipe::connect(env);
-    let hello = pipe.hello(json!({ "workspace": "none" }));
-    assert_eq!(hello["result"]["status"], "ok", "hello: {hello}");
-    pipe
-}
 
 /// The tools over a core whose store can't be written, the one way a finding opens in a core
 /// before plan DF Task 10 codes the background failures: `diagnostics.store_unavailable`.

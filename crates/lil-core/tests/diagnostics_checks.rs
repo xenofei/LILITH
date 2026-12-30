@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::diagnostics::{set_readonly, wait_for};
 use lil_core::diagnostics::checks::{
     CHECK_IDS, CHECK_INTERVAL, CheckFuture, IDLE_AFTER, Quiet, RETRY_SKIPPED, TorchBuildFuture,
     code_of, fixed_git_floor, git_floor_of, registry, run_by_themselves, torch_build_of,
@@ -99,14 +100,6 @@ fn quiet_signal() -> (Quiet, Arc<Mutex<Option<Duration>>>, Arc<AtomicUsize>) {
         *read.lock().unwrap()
     };
     (Arc::new(signal), quiet, reads)
-}
-
-async fn wait_for(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + DEADLINE;
-    while !done() {
-        assert!(Instant::now() < deadline, "never: {what}");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }
 
 fn runs(count: &AtomicUsize) -> usize {
@@ -1763,13 +1756,4 @@ fn a_suggested_setup_asks_first_and_adds_exactly_what_it_names() {
             .any(|f| f["code"] == code),
         "{findings}"
     );
-}
-
-/// Makes `path` read-only, or writable again: the fixture stands in for a file the suite can't
-/// write, so it sets the permission itself.
-#[allow(clippy::disallowed_methods, clippy::permissions_set_readonly_false)]
-fn set_readonly(path: &std::path::Path, readonly: bool) {
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_readonly(readonly);
-    std::fs::set_permissions(path, permissions).unwrap();
 }
