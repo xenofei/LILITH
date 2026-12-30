@@ -211,18 +211,20 @@ const LIST_JOINS: [&str; 8] = [", ", " and ", ", and ", " or ", " & ", "/", "-",
 /// ruling (`R<n>`, which [`ids_in`] doesn't report). It stands right after a review word
 /// ([`after_review_word`]), or after one of [`LIST_JOINS`] and the item that ends at `last`;
 /// anywhere else the same letters are a milestone, a spike or code. An id is two capitals, or
-/// one of `A` to `D`, `G` to `I`, `K` to `N` or `S`, then one or two digits and an optional
-/// lowercase letter. `M<n>` with a letter is a milestone wherever it stands, and an id before a
+/// one of `A` to `D`, `G` to `I`, `K` to `N`, `S`, `m` or `n`, then one or two digits and an
+/// optional lowercase letter. `M<n>` with a letter is a milestone wherever it stands, and an id before a
 /// dot and a digit is a spike's step (`S<n>.<n>`).
 fn review_item_end(s: &[u8], at: usize, last: Option<usize>) -> Option<usize> {
     let capitals = s[at..]
         .iter()
         .take_while(|b| b.is_ascii_uppercase())
         .count();
-    if !(capitals == 2 || capitals == 1 && b"ABCDGHIKLMNRS".contains(&s[at])) {
+    // `m` and `n`, a review's small findings.
+    let lowercase = matches!(s[at], b'm' | b'n');
+    if !(capitals == 2 || lowercase || capitals == 1 && b"ABCDGHIKLMNRS".contains(&s[at])) {
         return None;
     }
-    let end = numbered_end(s, at + capitals, b"", 2)?;
+    let end = numbered_end(s, at + capitals + usize::from(lowercase), b"", 2)?;
     let milestone = capitals == 1 && s[at] == b'M' && s[end - 1].is_ascii_lowercase();
     let step = s.get(end) == Some(&b'.') && s.get(end + 1).is_some_and(u8::is_ascii_digit);
     let in_list = last.is_some_and(|from| {
@@ -418,7 +420,9 @@ pub(super) fn ids_in(line: &str, file_line: bool) -> Vec<String> {
             i = end;
             continue;
         }
-        if !s[i].is_ascii_uppercase() {
+        // Only a review's small finding starts with a lowercase letter.
+        let lowercase = matches!(s[i], b'm' | b'n');
+        if !s[i].is_ascii_uppercase() && !lowercase {
             i += 1;
             continue;
         }
@@ -428,7 +432,9 @@ pub(super) fn ids_in(line: &str, file_line: bool) -> Vec<String> {
             i += 1;
             continue;
         }
-        let end = if italic {
+        let end = if lowercase {
+            None
+        } else if italic {
             probe_row_end(s, i, prev)
         } else {
             ruling_label_end(s, i)
@@ -1188,6 +1194,25 @@ mod tests {
     }
 
     #[test] // plan RF: private ids
+    fn a_review_s_lowercase_label_is_flagged_only_right_after_a_review_word() {
+        let (m, n) = (cat(&["m", "9"]), cat(&["n", "8"]));
+        for line in [
+            format!("(fix round 2, {m}/{n})"),
+            format!("Review 3 ({m}, {n}): a case"),
+        ] {
+            assert_eq!(private_ids(&line), [m.as_str(), n.as_str()], "{line}");
+        }
+        for kept in [
+            "let m9 = n8 + 1;",
+            r#"core.emit("preview:j1", "event")"#,
+            "review j1 and t2",
+            "the review m365 and m4x4",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan RF: private ids
     fn a_security_id_and_a_model_version_are_kept() {
         for kept in [
             r#"assert!(sid.starts_with("S-1-"), "{sid}");"#,
@@ -1892,7 +1917,7 @@ mod tests {
             ("2026-10-16-plan-2b-core-platform-i-b.md", 6),
             ("2026-10-18-plan-3-core-platform-ii.md", 8),
             ("2026-10-21-plan-4a-shell-and-plumbing.md", 10),
-            ("2026-11-04-plan-4b-core.md", 19),
+            ("2026-11-04-plan-4b-core.md", 20),
             ("2026-12-04-plan-4c-panels.md", 11),
         ];
         let root = workspace_root();

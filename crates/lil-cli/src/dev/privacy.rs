@@ -75,7 +75,7 @@
 //!      a number, and an id right after a review word on the same line (`review`, `finding`,
 //!      `round <n>` and the like; spaces, a comma, a colon, a semicolon or an opening bracket
 //!      may stand between) or further on in a list that starts there;
-//!    - a finding id in lowercase (`m<n>`), wherever it stands;
+//!    - a finding id in lowercase, but for `m<n>` and `n<n>` right after a review word;
 //!    - a label that starts with capitals, or a capital and a digit, instead of a task number
 //!      (`ABC-some-word`, `X9-some-word`), and a finding id that starts with a review round's
 //!      number (`R9-1`): both have the shape of ordinary text (`GPU-only`);
