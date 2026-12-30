@@ -1455,9 +1455,9 @@ async fn folded_orphans(fx: &Fx) -> Vec<String> {
 
 /// Orphans come from the index's rows (CORE-038), so a project folder renamed only in case
 /// (`sketchbook` to `Sketchbook`, as Explorer allows) gives the same orphans, and none spurious,
-/// a copied asset folder's included (Task 8's review, N6): the walk this replaced read only a
-/// manifest named after the folder, so it listed every run and sealed version of a copy, whose
-/// manifest still has the original's name.
+/// a copied asset folder's included: the walk this replaced read only a manifest named after the
+/// folder, so it listed every run and sealed version of a copy, whose manifest still has the
+/// original's name.
 #[tokio::test] // spec: CORE-038, CORE-047
 async fn a_case_only_project_rename_gives_the_same_orphans() {
     let env = TestEnv::new();

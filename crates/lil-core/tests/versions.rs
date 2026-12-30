@@ -526,10 +526,9 @@ async fn held_file_during_seal_is_retried() {
     ws.shutdown().await;
 }
 
-/// Plan 2b carry (final review 102): the seal's look for links and cloud-only files in
-/// `source/` opens each file there inside the store's `fs_retry`. A `source/` file held without
-/// sharing past the budget ends the seal with `store.busy` before anything moves; one released
-/// within it is retried, and the seal goes on.
+/// The seal's look for links and cloud-only files in `source/` opens each file there inside the
+/// store's `fs_retry`. A `source/` file held without sharing past the budget ends the seal with
+/// `store.busy` before anything moves; one released within it is retried, and the seal goes on.
 #[tokio::test(start_paused = true)] // spec: CORE-026, CORE-028, ARCH-074
 async fn unsafe_entry_opens_source_files_inside_fs_retry() {
     let ws = workspace();
@@ -578,9 +577,9 @@ async fn unsafe_entry_opens_source_files_inside_fs_retry() {
     ws.shutdown().await;
 }
 
-/// Final review A (Task 21 L-2): a `source/` file held with read sharing lets the seal's look
-/// open it, but its folder's move is refused with error 5 past the budget: `store.busy`, as a
-/// held file is, and the run's tree is as it was.
+/// A `source/` file held with read sharing lets the seal's look open it, but its folder's move
+/// is refused with error 5 past the budget: `store.busy`, as a held file is, and the run's tree
+/// is as it was.
 #[tokio::test(start_paused = true)] // spec: CORE-026, CORE-028, ARCH-074
 async fn a_held_source_folder_makes_the_seal_busy() {
     let ws = workspace();
@@ -601,11 +600,11 @@ async fn a_held_source_folder_makes_the_seal_busy() {
     ws.shutdown().await;
 }
 
-/// Plan 2b carry (final review 148): a chosen file whose run record has no `sha256` (a pre-2b
-/// run) and no `expected` entry is hashed before the seal moves anything, from the hash the
-/// seal's plan takes. It is checked in the sealing folder like any other, so an outside save
-/// after that hash is never sealed, and the snapshot records the hash in the run's file record.
-/// A record that has a hash keeps it, and a file that isn't chosen gets none.
+/// A chosen file whose run record has no `sha256` (a pre-2b run) and no `expected` entry is
+/// hashed before the seal moves anything, from the hash the seal's plan takes. It is checked in
+/// the sealing folder like any other, so an outside save after that hash is never sealed, and
+/// the snapshot records the hash in the run's file record. A record that has a hash keeps it,
+/// and a file that isn't chosen gets none.
 #[tokio::test(start_paused = true)] // spec: CORE-026, ARCH-079
 async fn chosen_names_without_a_recorded_sha256_are_hashed_before_seal() {
     let ws = workspace();
@@ -1268,7 +1267,7 @@ async fn a_derived_file_edited_outside_is_never_sealed() {
     ws.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)] // spec: CORE-047, CORE-026 (ruling Q32)
+#[tokio::test(start_paused = true)] // spec: CORE-047, CORE-026
 async fn version_content_hashes_come_from_the_manifest() {
     let ws = workspace();
     let m = ws.run("r_1", &[("a.png", "candidate", None)]);
@@ -1297,7 +1296,7 @@ async fn version_content_hashes_come_from_the_manifest() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ruling Q34: adoption of an unrecorded seal is exact and never follows a link.
+// Ruling P2b-R34: adoption of an unrecorded seal is exact and never follows a link.
 // ---------------------------------------------------------------------------------------------
 
 /// `m` as the sign-off of `run` as `version` with `files` chosen leaves it: the snapshot a
@@ -1353,7 +1352,7 @@ fn junction(link: &Path, target: &Path) {
         .unwrap_or_else(|e| panic!("cannot create a junction at {}: {e}", link.display()));
 }
 
-#[tokio::test(start_paused = true)] // spec: CORE-026 (ruling Q34)
+#[tokio::test(start_paused = true)] // spec: CORE-026
 async fn a_linked_version_folder_is_never_adopted_or_followed() {
     let ws = workspace();
     let req = unrecorded_seal(&ws, &[("a.png", "candidate", None)], &["a.png"]).await;
@@ -1384,7 +1383,7 @@ async fn a_linked_version_folder_is_never_adopted_or_followed() {
     ws.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)] // spec: CORE-026 (ruling Q34)
+#[tokio::test(start_paused = true)] // spec: CORE-026
 async fn a_file_named_like_the_version_folder_is_version_exists() {
     let ws = workspace();
     let m = ws.run("r_1", &[("a.png", "candidate", None)]);
@@ -1411,7 +1410,7 @@ async fn a_file_named_like_the_version_folder_is_version_exists() {
     ws.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)] // spec: CORE-026 (ruling Q34)
+#[tokio::test(start_paused = true)] // spec: CORE-026
 async fn a_version_without_a_derived_file_still_in_the_run_is_not_adopted() {
     let ws = workspace();
     let req = unrecorded_seal(
@@ -1441,7 +1440,7 @@ async fn a_version_without_a_derived_file_still_in_the_run_is_not_adopted() {
     ws.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)] // spec: CORE-026 (ruling Q34)
+#[tokio::test(start_paused = true)] // spec: CORE-026
 async fn adoption_makes_writable_sealed_files_read_only_again() {
     let ws = workspace();
     let req = unrecorded_seal(&ws, &[("a.png", "candidate", None)], &["a.png"]).await;
@@ -1461,10 +1460,10 @@ async fn adoption_makes_writable_sealed_files_read_only_again() {
     ws.shutdown().await;
 }
 
-/// Task 21 fix 1 (M-2): adoption opens the unrecorded seal's files inside `fs_retry` too. A
-/// sealed file held with no sharing past the retry budget ends the retry in `store.busy`, and
-/// after the release the retry adopts the seal.
-#[tokio::test(start_paused = true)] // spec: CORE-026, ARCH-079 (ruling Q34)
+/// Adoption opens the unrecorded seal's files inside `fs_retry` too. A sealed file held with no
+/// sharing past the retry budget ends the retry in `store.busy`, and after the release the
+/// retry adopts the seal.
+#[tokio::test(start_paused = true)] // spec: CORE-026, ARCH-079
 async fn adoption_opens_sealed_files_inside_fs_retry() {
     let ws = workspace();
     let req = unrecorded_seal(&ws, &[("a.png", "candidate", None)], &["a.png"]).await;
@@ -1516,11 +1515,10 @@ impl Probe for FailingAt {
     }
 }
 
-/// Ledger Q34 carry: when the probe can't tell whether a path the seal checks is there, the
-/// seal fails with `store.io` instead of taking it as absent, and nothing moves. Both checks:
-/// step 1's version folder, and adoption's "a file the seal would have sealed is still in the
-/// run".
-#[tokio::test(start_paused = true)] // spec: CORE-026 (ruling Q34)
+/// When the probe can't tell whether a path the seal checks is there, the seal fails with
+/// `store.io` instead of taking it as absent, and nothing moves. Both checks: step 1's version
+/// folder, and adoption's "a file the seal would have sealed is still in the run".
+#[tokio::test(start_paused = true)] // spec: CORE-026
 async fn exists_now_fails_closed_on_a_probe_error() {
     let store_failing_at = |ws: &Ws, rel: &str| {
         Arc::new(

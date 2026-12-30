@@ -856,7 +856,7 @@ async fn refs_exclude_source_and_carry_the_content_hash() {
             fx.ws_id()
         )
     );
-    // Ruling Q17: `hashes` lists every sealed file, `source/**` included.
+    // `hashes` lists every sealed file, `source/**` included.
     let m = fx.manifest(KITE);
     assert_eq!(
         m["hashes"]["v1.0.0/source/kite.kra"],
@@ -1174,7 +1174,7 @@ async fn a_kept_run_is_signable_once_the_asset_is_approved() {
     fx.signoff(KITE, &first, &["a.png"], json!({"keep_runs": [kept]}))
         .await;
     assert_eq!(fx.manifest(KITE)["status"], "approved");
-    // Ruling Q23: the kept run is new work on the approved asset.
+    // The kept run is new work on the approved asset.
     let r = fx
         .ok(
             "asset.request_signoff",
@@ -1182,7 +1182,7 @@ async fn a_kept_run_is_signable_once_the_asset_is_approved() {
         )
         .await;
     assert_eq!(r["status"], "in_review", "{r}");
-    // Ruling Q22: no bump accepts the proposal, here 1.0.0 bumped by minor.
+    // No bump accepts the proposal, here 1.0.0 bumped by minor.
     let r = fx.signoff(KITE, &kept, &["b.png"], json!({})).await;
     assert_eq!(r["version"], "1.1.0", "{r}");
     let m = fx.manifest(KITE);
@@ -1481,7 +1481,7 @@ impl Probe for CountingProbe {
     }
 }
 
-#[tokio::test] // spec: CORE-047, ARCH-042 (ruling Q32)
+#[tokio::test] // spec: CORE-047, ARCH-042
 async fn asset_get_opens_no_sealed_file() {
     let probe = Arc::new(CountingProbe::default());
     let shared = probe.clone();
@@ -1528,7 +1528,7 @@ async fn asset_get_opens_no_sealed_file() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-033, ARCH-079 (ruling Q32)
+#[tokio::test] // spec: CORE-033, ARCH-079
 async fn a_cloud_only_legacy_file_leaves_its_version_without_a_content_hash() {
     const OLD: &str = "projects/sketchbook/assets/prop_old_sign";
     let fx = Fx::build(
@@ -1770,8 +1770,7 @@ async fn every_status_path_writes_one_log_entry() {
     fx.signoff(KITE, &first, &["kite_ext.png"], json!({})).await;
     assert_newest(&fx, KITE, 4, "in_review", "approved", "cli");
     // A run on an approved asset leaves its status, with no entry (CORE-023); a Signoff of it
-    // (approved to approved, ruling PF-5) makes the dependent stale: the core's MarkStale names
-    // the input.
+    // (approved to approved) makes the dependent stale: the core's MarkStale names the input.
     let second = fx.import_run(KITE, "kite.png", b"kite two").await;
     assert_newest(&fx, KITE, 4, "in_review", "approved", "cli");
     fx.signoff(KITE, &second, &["kite.png"], json!({})).await;
@@ -1807,7 +1806,7 @@ async fn every_status_path_writes_one_log_entry() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-170, CORE-156 (ruling PF-21)
+#[tokio::test] // spec: CORE-170, CORE-156
 async fn undeprecate_without_history_follows_the_fallback_order() {
     // An older deprecated asset: no `status_before_deprecated`, no status log, but an
     // `approved_version`.
@@ -1924,7 +1923,7 @@ async fn deprecate_keeps_files_and_dependents() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-170, CORE-156 (PR #91 audit L3)
+#[tokio::test] // spec: CORE-170, CORE-156
 async fn undeprecate_of_an_asset_that_is_not_deprecated_changes_nothing() {
     let fx = Fx::new();
     let run = fx.import_run(KITE, "kite.png", b"kite one").await;
@@ -1993,7 +1992,7 @@ fn snapshot_newest(fx: &Fx, version: &str) -> Value {
     status_log(&snapshot).last().cloned().unwrap()
 }
 
-#[tokio::test] // spec: CORE-156, CORE-053, CORE-032 (rulings Q23, PF-5)
+#[tokio::test] // spec: CORE-156, CORE-053, CORE-032
 async fn a_kept_run_on_an_approved_asset_logs_one_entry_per_action() {
     let fx = Fx::new();
     let first = fx.import_run(KITE, "a.png", b"a").await;
@@ -4798,9 +4797,9 @@ fn auto_pick_records_why() {
 }
 
 /// The kite's run with `a.png` and `b.png`, `a.png` signed off as `v1.0.0` and that sign-off
-/// made automatic as `auto_approve` will record it (no tool signs off as `auto`, ruling 4; the
-/// sign-off path with `auto` is `pipeline::signoff`'s unit tests): `by: auto`, `via` and its
-/// pick. Returns the run id.
+/// made automatic as `auto_approve` will record it (no tool signs off as `auto`; the sign-off path
+/// with `auto` is `pipeline::signoff`'s unit tests): `by: auto`, `via` and its pick. Returns the
+/// run id.
 async fn auto_signed_kite(fx: &Fx) -> String {
     let r = fx
         .import(KITE, &[("a.png", b"kite a"), ("b.png", b"kite b")])
@@ -5210,7 +5209,7 @@ async fn a_nested_namesake_listed_first_does_not_block_the_seal() {
                    "sha256": sha256_bytes(b"nested a")}),
         );
     });
-    // A bare `a.png` is ambiguous here (ruling 4): the top-level file is named by its path.
+    // A bare `a.png` is ambiguous here: the top-level file is named by its path.
     let signed = fx
         .signoff(KITE, &run, &[&format!("candidates/{run}/a.png")], json!({}))
         .await;
@@ -5222,9 +5221,8 @@ async fn a_nested_namesake_listed_first_does_not_block_the_seal() {
     fx.shutdown().await;
 }
 
-/// A seal takes only files at the top of the run folder (ruling 4): a nested file is refused
-/// before anything moves, a bare name two files share is ambiguous, and the top-level file's
-/// path seals it.
+/// A seal takes only files at the top of the run folder: a nested file is refused before anything
+/// moves, a bare name two files share is ambiguous, and the top-level file's path seals it.
 #[tokio::test] // spec: CORE-026
 async fn only_files_at_the_top_of_the_run_folder_are_signed_off() {
     let fx = Fx::new();
@@ -5276,7 +5274,7 @@ async fn only_files_at_the_top_of_the_run_folder_are_signed_off() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Restore and sign-off failure paths (Task 14 audit, PR #113).
+// Restore and sign-off failure paths (PR #113).
 // ---------------------------------------------------------------------------------------------
 
 /// Clears the read-only attribute of the sealed file `path` (the fixture writes past the
@@ -5318,7 +5316,7 @@ fn open_runs(m: &Value) -> Vec<String> {
 
 /// A restore whose Record stage failed is finished by a plain retry: the leftover run is
 /// signed off as the version its seal made, with the `restored` reason and event, and nothing
-/// is left over (Task 14 audit M-1).
+/// is left over.
 #[tokio::test] // spec: CORE-177, CORE-038
 async fn a_retry_finishes_a_restore_whose_record_failed() {
     let fp = lil_core::store::FailPoints::none();
@@ -5380,7 +5378,7 @@ async fn a_retry_finishes_a_restore_whose_record_failed() {
 }
 
 /// A legacy version of an asset with no `approved_version` restores, bumped from its highest
-/// version folder, and leaves no extra open run (Task 14 audit M-2).
+/// version folder, and leaves no extra open run.
 #[tokio::test] // spec: CORE-177, CORE-033
 async fn a_legacy_version_without_an_approved_version_restores() {
     let lamp = |bump: Option<&str>| {
@@ -5405,7 +5403,7 @@ async fn a_legacy_version_without_an_approved_version_restores() {
 
 /// A version whose folder doesn't hold exactly its recorded files is refused before anything
 /// is staged or written: a deleted companion, an extra top-level file, an extra `source/`
-/// file (Task 14 audit M-3).
+/// file.
 #[tokio::test] // spec: CORE-177, CORE-024
 async fn a_version_folder_that_isnt_its_recorded_files_is_refused() {
     for case in ["missing", "extra", "extra source"] {
@@ -5448,7 +5446,7 @@ async fn a_version_folder_that_isnt_its_recorded_files_is_refused() {
 }
 
 /// A record that isn't at the top of its run folder is refused before anything moves, even
-/// when it lies outside the run folder (Task 14 audit M-4).
+/// when it lies outside the run folder.
 #[tokio::test] // spec: CORE-026, CORE-024
 async fn a_record_outside_the_run_folder_is_refused_before_the_seal() {
     let fx = Fx::new();
@@ -5475,7 +5473,7 @@ async fn a_record_outside_the_run_folder_is_refused_before_the_seal() {
 }
 
 /// A refused restore leaves nothing in the staging folder: an edited sealed file (found while
-/// copying) and a deprecated asset (Task 14 audit L-1).
+/// copying) and a deprecated asset.
 #[tokio::test] // spec: CORE-177, CORE-038
 async fn a_refused_restore_leaves_no_staged_copies() {
     for case in ["edited", "deprecated"] {
@@ -5506,7 +5504,7 @@ async fn a_refused_restore_leaves_no_staged_copies() {
 }
 
 /// A snapshot that is there but doesn't parse is `manifest.needs_repair` for a restore, and
-/// `asset.get_version` still reads the version's files (Task 14 audit L-2).
+/// `asset.get_version` still reads the version's files.
 #[tokio::test] // spec: CORE-177, APP-141
 async fn a_restore_of_a_version_whose_snapshot_doesnt_parse_needs_repair() {
     let fx = Fx::new();
@@ -5531,7 +5529,7 @@ async fn a_restore_of_a_version_whose_snapshot_doesnt_parse_needs_repair() {
     fx.shutdown().await;
 }
 
-/// `asset.get_version` checks its ids as the other asset tools do (Task 14 audit L-3).
+/// `asset.get_version` checks its ids as the other asset tools do.
 #[tokio::test] // spec: APP-141
 async fn get_version_validates_its_ids() {
     let fx = Fx::new();
@@ -5552,7 +5550,7 @@ async fn get_version_validates_its_ids() {
 }
 
 /// An override refuses a file its automatic version holds already, such as a derived file the
-/// automatic seal copied (Task 14 audit L-4).
+/// automatic seal copied.
 #[tokio::test] // spec: CORE-052
 async fn an_override_refuses_a_file_already_in_the_overridden_version() {
     let fx = Fx::new();
@@ -5763,9 +5761,9 @@ async fn agent_import_of_an_instruction_file_fails() {
 }
 
 /// A store-shaped name standing for an instruction name (a backup recovery would restore as
-/// `CLAUDE.md`, a legacy backup, a temp, a conflict copy) is one too (audit H-1): an agent's
-/// import of it fails as for the name itself, naming it in the asset's folder, and nothing is
-/// staged. A store-shaped name of any other file imports as before.
+/// `CLAUDE.md`, a legacy backup, a temp, a conflict copy) is one too: an agent's import of it
+/// fails as for the name itself, naming it in the asset's folder, and nothing is staged. A
+/// store-shaped name of any other file imports as before.
 #[tokio::test] // spec: CORE-040
 async fn agent_import_of_a_store_name_for_an_instruction_file_fails() {
     let fx = Fx::new();
@@ -5774,7 +5772,7 @@ async fn agent_import_of_a_store_name_for_an_instruction_file_fails() {
         "..mcp.json.ww-bak-2-3",
         ".AGENTS.md.lil-tmp-1-1",
         "CLAUDE.md.lil-conflict-20270101T000000Z",
-        // A target with a trailing space, which Win32 opens as `CLAUDE.md` (audit H-2).
+        // A target with a trailing space, which Win32 opens as `CLAUDE.md`.
         ".CLAUDE.md .lil-bak-1-1",
     ] {
         let got = import_as(
@@ -5906,7 +5904,7 @@ async fn a_refused_instruction_name_is_untrusted_text() {
 }
 
 /// An agent's `asset.collect` of a link to an instruction file you linked fails before
-/// anything is staged, naming the file in the asset's folder (audit L-1).
+/// anything is staged, naming the file in the asset's folder.
 #[tokio::test] // spec: CORE-040, CORE-029
 async fn agent_collect_of_a_linked_instruction_file_fails_before_staging() {
     let fx = Fx::new();
@@ -5953,7 +5951,7 @@ async fn agent_collect_of_a_linked_instruction_file_fails_before_staging() {
 }
 
 /// Your import whose every file is left out answers `params.invalid` with the files left out
-/// in `data`, on one line, and writes nothing (I-1).
+/// in `data`, on one line, and writes nothing.
 #[tokio::test] // spec: CORE-040
 async fn owner_import_of_only_instruction_files_answers_what_was_left_out() {
     let fx = Fx::new();
@@ -6206,7 +6204,7 @@ fn assert_instruction_folder_refused(got: Outcome<ToolOutput>, path: &Path, what
 
 /// `workspace.create` and `workspace.set_default` refuse a folder with an instruction-named
 /// component for every caller, the app's included, as given and in its 8.3 form; nothing is
-/// created and nothing is registered (C-1).
+/// created and nothing is registered.
 #[tokio::test] // spec: CORE-040
 async fn workspace_tools_refuse_a_folder_under_an_instruction_name_for_every_caller() {
     let fx = Fx::new();
@@ -6274,7 +6272,7 @@ async fn workspace_tools_refuse_a_folder_under_an_instruction_name_for_every_cal
 
 /// `workspace.create` at `<root>\edges\<tail>` from `caller` is refused as `instruction_surface`
 /// before anything is made: the fail point after the folder's creation is never reached, `edges`
-/// stays absent, and the registry unchanged (fix round 2, M-1; audit L-3).
+/// stays absent, and the registry unchanged.
 async fn refused_as_given_leaving_nothing(caller: CallerKind, tail: &str) {
     let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fp = lil_core::store::FailPoints::none();
@@ -6556,10 +6554,10 @@ async fn mark_status_and_signoff_reach_workspace() {
     fx.shutdown().await;
 }
 
-/// Review M-2: an import whose commit fails before its manifest edit runs (at
-/// `store.after_output`) publishes nothing, and the next import of that asset, which is its
-/// first manifest write, publishes `created` first. The edit never runs here, so this can't
-/// tell when `created` is published; a failure after the edit ran is
+/// An import whose commit fails before its manifest edit runs (at `store.after_output`) publishes
+/// nothing, and the next import of that asset, which is its first manifest write, publishes
+/// `created` first. The edit never runs here, so this can't tell when `created` is published; a
+/// failure after the edit ran is
 /// `a_failed_first_manifest_write_announces_no_created_and_the_next_import_does`.
 #[tokio::test] // spec: ARCH-044, ARCH-032
 async fn a_failed_import_announces_nothing_and_the_next_one_announces_created() {
@@ -6600,11 +6598,10 @@ async fn a_failed_import_announces_nothing_and_the_next_one_announces_created() 
     fx.shutdown().await;
 }
 
-/// Review M-2: a copy import and a link import of the same new asset, run at once, give it
-/// exactly one `created`, before its other events; for several assets. This doesn't force the
-/// two manifest writes to race (in this test neither re-applies its edit), so it can't catch a
-/// flag that a re-applied edit fails to clear; the `…_loses_the_first_manifest_write_…` tests
-/// do.
+/// A copy import and a link import of the same new asset, run at once, give it exactly one
+/// `created`, before its other events; for several assets. This doesn't force the two manifest
+/// writes to race (in this test neither re-applies its edit), so it can't catch a flag that a
+/// re-applied edit fails to clear; the `…_loses_the_first_manifest_write_…` tests do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: ARCH-044, ARCH-032
 async fn concurrent_copy_and_link_imports_create_each_asset_once() {
     const ASSETS: usize = 8;
@@ -6765,11 +6762,11 @@ fn assert_edit_applied_on_the_winner(fx: &Fx) {
     assert_eq!(manifest["creation_uuid"], OTHER_WRITER_UUID, "{manifest:#}");
 }
 
-/// Audit M-1: a copy import whose first manifest write loses to another writer (the hook writes
-/// the manifest just before the copy's write moves its temp file in) gets a hash conflict, has
-/// its edit applied again on the winner's manifest, and announces no `created`: the winner is
-/// an outside write here, so the kite gets none. This fails if the Record stage's `created`
-/// flag survives the edit being applied again.
+/// A copy import whose first manifest write loses to another writer (the hook writes the manifest
+/// just before the copy's write moves its temp file in) gets a hash conflict, has its edit applied
+/// again on the winner's manifest, and announces no `created`: the winner is an outside write
+/// here, so the kite gets none. This fails if the Record stage's `created` flag survives the edit
+/// being applied again.
 #[tokio::test] // spec: ARCH-044, ARCH-032
 async fn a_copy_import_that_loses_the_first_manifest_write_announces_no_created() {
     let fp = lil_core::store::FailPoints::none();
@@ -6785,10 +6782,10 @@ async fn a_copy_import_that_loses_the_first_manifest_write_announces_no_created(
     fx.shutdown().await;
 }
 
-/// Audit M-1: a link import whose first manifest write loses to another writer (the hook writes
-/// the manifest just before the link's write moves its temp file in) gets a hash conflict, has
-/// its edit applied again on the winner's manifest, and announces no `created`. This fails if
-/// `link_external`'s flag survives the edit being applied again.
+/// A link import whose first manifest write loses to another writer (the hook writes the manifest
+/// just before the link's write moves its temp file in) gets a hash conflict, has its edit applied
+/// again on the winner's manifest, and announces no `created`. This fails if `link_external`'s
+/// flag survives the edit being applied again.
 #[tokio::test] // spec: ARCH-044, ARCH-032
 async fn a_link_import_that_loses_the_first_manifest_write_announces_no_created() {
     let fp = lil_core::store::FailPoints::none();
@@ -6809,10 +6806,10 @@ async fn a_link_import_that_loses_the_first_manifest_write_announces_no_created(
     fx.shutdown().await;
 }
 
-/// Audit M-1: a copy import whose first manifest write fails after its edit ran (the edit made
-/// the manifest in memory) announces no `created`, and the next import, whose write is the
-/// first to land, announces it first. This fails if the Record stage publishes `created`
-/// before it knows the commit succeeded.
+/// A copy import whose first manifest write fails after its edit ran (the edit made the manifest
+/// in memory) announces no `created`, and the next import, whose write is the first to land,
+/// announces it first. This fails if the Record stage publishes `created` before it knows the
+/// commit succeeded.
 #[tokio::test] // spec: ARCH-044, ARCH-032
 async fn a_failed_first_manifest_write_announces_no_created_and_the_next_import_does() {
     let fp = lil_core::store::FailPoints::none();
@@ -7045,10 +7042,10 @@ fn semver(v: &Value) -> (u64, u64, u64) {
     (parts[0], parts[1], parts[2])
 }
 
-/// Audit M-1: a restore whose Record stage failed leaves its run open with a sealed, unrecorded
-/// `v1.2.0/`; a restore of 1.1.0 with `bump: major` then seals 2.0.0 and leaves that run open.
-/// The retry of the first restore must not adopt the leftover (its target is below the approved
-/// version): it makes a new run and seals the next version, so the versions only ever go up.
+/// A restore whose Record stage failed leaves its run open with a sealed, unrecorded `v1.2.0/`; a
+/// restore of 1.1.0 with `bump: major` then seals 2.0.0 and leaves that run open. The retry of the
+/// first restore must not adopt the leftover (its target is below the approved version): it makes
+/// a new run and seals the next version, so the versions only ever go up.
 #[tokio::test] // spec: CORE-177, CORE-027, CORE-038
 async fn a_retried_restore_never_seals_below_the_approved_version() {
     let fp = lil_core::store::FailPoints::none();
@@ -7305,7 +7302,7 @@ async fn a_stale_leftovers_plain_signoff_is_refused_and_seals_nothing() {
 
 /// The other side of the pin: a plain `asset.signoff` of that leftover as its own target (no
 /// `bump`, nothing approved past it yet) is not refused: the seal adopts the unrecorded folder
-/// (ruling Q31) and the sign-off is recorded as 1.2.0.
+/// (ruling P2b-R31) and the sign-off is recorded as 1.2.0.
 #[tokio::test] // spec: CORE-027, CORE-038
 async fn a_leftovers_plain_signoff_as_its_target_adopts_the_folder() {
     let fp = lil_core::store::FailPoints::none();
@@ -7461,8 +7458,8 @@ async fn a_missing_file_beside_a_recorded_target_is_not_an_unrecorded_seal() {
     fx.shutdown().await;
 }
 
-/// Review L-2: `ref.resolve` of the unrecorded `v1.2.0/` a failed restore left is
-/// `asset.unknown`, as `asset.get_version` answers; a recorded version still resolves.
+/// `ref.resolve` of the unrecorded `v1.2.0/` a failed restore left is `asset.unknown`, as
+/// `asset.get_version` answers; a recorded version still resolves.
 #[tokio::test] // spec: CORE-177, CORE-038
 async fn ref_resolve_refuses_an_unrecorded_sealed_folder() {
     let fp = lil_core::store::FailPoints::none();

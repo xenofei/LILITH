@@ -750,7 +750,7 @@ async fn outputs_are_fetched_into_staging_with_the_prefix_and_engine_copies_remo
     let error = failed.error.unwrap();
     assert_eq!(error.code, "store.io");
     let prefix = format!("lil_{}_", &id[2..]);
-    // ComfyUI's file name is untrusted detail, never in the message (M1).
+    // ComfyUI's file name is untrusted detail, never in the message.
     assert!(!error.message.contains(&prefix), "{error:?}");
     let detail = error.detail.unwrap();
     assert!(
@@ -763,7 +763,7 @@ async fn outputs_are_fetched_into_staging_with_the_prefix_and_engine_copies_remo
         "the engine copy stays"
     );
     // The GPU time of a prompt that ran is attributed even though its outputs weren't taken
-    // (CORE-065, Task 12 re-review N7).
+    // (CORE-065).
     let windows = job_windows(&rig, &id);
     assert_eq!(windows.len(), 1, "{windows:?}");
     assert!(!windows[0].ok, "{windows:?}");
@@ -800,7 +800,7 @@ async fn uploads_are_hash_named_once_and_reference_counted() {
     let in_comfy = fake.root().join("input").join(&name);
     assert_eq!(std::fs::read(&in_comfy).unwrap(), bytes);
 
-    // Inputs outside the job's workspace and cache folder are refused before any upload (I3).
+    // Inputs outside the job's workspace and cache folder are refused before any upload.
     let outside = env.root().join("outside.png");
     lil_testkit::files::write_file(&outside, b"elsewhere");
     lil_testkit::files::write_file(&ws_root.join(".lilith").join("private.png"), b"data");
@@ -855,7 +855,7 @@ async fn uploads_are_hash_named_once_and_reference_counted() {
     uploads.release(&name).await;
     uploads.release(&name).await;
     assert_eq!(uploads.refs(&name).await, Some(0));
-    // A reference a dead core never gave back is dropped at the next start (M3).
+    // A reference a dead core never gave back is dropped at the next start.
     uploads
         .acquire(&client, &input, Some(&fake.root()))
         .await
@@ -1044,7 +1044,7 @@ async fn oom_frees_then_retries_at_most_twice() {
         2,
         "a /free before each retry only"
     );
-    // Each failed run reports its execution window (CORE-065, I6).
+    // Each failed run reports its execution window (CORE-065).
     let windows = job_windows(&rig, &id);
     assert_eq!(windows.len(), 3, "{windows:?}");
     assert!(windows.iter().all(|w| !w.ok), "{windows:?}");
@@ -1272,7 +1272,7 @@ async fn execution_windows_feed_telemetry_and_the_watchdog_starts_at_execution_s
         Duration::from_secs(4),
         "from execution_start to success"
     );
-    // Every engine process, never a lone pid 0 (QA1 I4).
+    // Every engine process, never a lone pid 0.
     let pids = rig.engines.engine_pids(EngineKind::ComfyUi);
     let pid = rig.engines.status().await[0].pid;
     let want = if pids.is_empty() {
@@ -1296,7 +1296,7 @@ async fn executed_graph_is_recorded_from_history() {
     let rig = Rig::new(&env);
     let id = rig.submit(tiny_args(1), Priority::Agent).await;
     let done = rig.done(&id).await;
-    // The row keeps it; a summary leaves it out (Appendix G, Checkpoint A I4).
+    // The row keeps it; a summary leaves it out (Appendix G).
     assert!(
         done.result
             .unwrap()
@@ -1429,8 +1429,8 @@ fn job_windows(rig: &Rig, id: &str) -> Vec<ExecWindow> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: external side effects (C1, P3-R21), outside cancels (I1), the shutdown gate
-// (I2), silence (I4), prefixes and names (I5, I7), previews (M2).
+// External side effects (P3-R21), outside cancels, the shutdown gate, silence, prefixes and
+// names, previews.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-128, ARCH-072
@@ -1476,7 +1476,7 @@ async fn an_external_post_that_may_have_landed_is_unknown_and_never_reposted() {
     assert_eq!(
         count(&fake, "POST", &format!("/jobs/{prompt_id}/cancel")),
         1,
-        "the abandoned prompt is cancelled (M4)"
+        "the abandoned prompt is cancelled"
     );
 }
 
@@ -1900,10 +1900,10 @@ async fn previews_before_the_jobs_own_execution_are_dropped() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 2 (Task 12 re-review N2, N4, N5, N6).
+// A prompt that lands late, the shutdown step at the POST, and a long silence.
 // ---------------------------------------------------------------------------------------------
 
-/// N2: a "may have landed" prompt that ComfyUI queues only after the precautionary cancel is
+/// A "may have landed" prompt that ComfyUI queues only after the precautionary cancel is
 /// cancelled when it shows up, so it never runs on behind the suite's back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-128, CORE-123
 async fn an_abandoned_prompt_that_lands_late_is_cancelled_when_it_shows_up() {
@@ -1944,8 +1944,8 @@ async fn an_abandoned_prompt_that_lands_late_is_cancelled_when_it_shows_up() {
     assert_eq!(posted(&fake).len(), 1, "never re-posted");
 }
 
-/// N5: the shutdown step that runs after an attempt began, while it is still uploading its
-/// inputs, stops it at the `POST /prompt` itself: nothing is posted.
+/// The shutdown step that runs after an attempt began, while it is still uploading its inputs,
+/// stops it at the `POST /prompt` itself: nothing is posted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-021, CORE-120
 async fn the_post_itself_checks_the_shutdown_step() {
     let env = TestEnv::new();
@@ -1977,8 +1977,8 @@ async fn the_post_itself_checks_the_shutdown_step() {
     );
 }
 
-/// N6: more than 30 s without an HTTP answer (the paused clock jumps while the job waits) is
-/// still not a lost prompt: the job follows it through to its end, and nothing is posted again.
+/// More than 30 s without an HTTP answer (the paused clock jumps while the job waits) is still
+/// not a lost prompt: the job follows it through to its end, and nothing is posted again.
 #[tokio::test(flavor = "current_thread")] // spec: CORE-128, CORE-123
 async fn a_silence_past_30_seconds_is_not_a_lost_prompt() {
     let env = TestEnv::new();
@@ -2228,8 +2228,8 @@ async fn all_cached_run_says_nothing_changed() {
     assert!(!done.all_cached, "{done:?}");
     assert_eq!(done.cache_hit_nodes, None, "{done:?}");
 
-    // N3 and recommendation A (plan 4a ruling, 2026-10-24): image `1` -> invert `3` -> Save
-    // `2`, and an image `4` nothing uses, which ComfyUI never runs.
+    // Plan 4a ruling, 2026-10-24: image `1` -> invert `3` -> Save `2`, and an image `4` nothing
+    // uses, which ComfyUI never runs.
     let graph = json!({
         "1": {"class_type": "EmptyImage",
               "inputs": {"width": 64, "height": 64, "batch_size": 1, "color": 0}},
@@ -2254,7 +2254,7 @@ async fn all_cached_run_says_nothing_changed() {
 }
 
 /// Polls until the `gpu-heavy` lane counts `n` withdrawn prompts: a pause answers at once,
-/// and its withdrawals run on their own (N2).
+/// and its withdrawals run on their own.
 async fn until_withdrawn(rig: &Rig, n: u32) {
     let deadline = Instant::now() + DEADLINE;
     loop {
@@ -2450,9 +2450,9 @@ async fn a_prompt_that_starts_between_the_queue_read_and_the_withdrawal_runs_on(
     fake.release(&outside);
 }
 
-/// Fix round 1, I1 (CORE-160): a job of the lane that is still `submitting` when the lane pauses
-/// (here: its input upload is held) posts nothing. At its POST it is held instead, back in
-/// `queue_paused` with its unposted prompt id cleared, and it posts once after the resume.
+/// CORE-160: a job of the lane that is still `submitting` when the lane pauses (here: its input
+/// upload is held) posts nothing. At its POST it is held instead, back in `queue_paused` with its
+/// unposted prompt id cleared, and it posts once after the resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160
 async fn a_pause_while_submitting_holds_the_job_before_it_posts() {
     let env = TestEnv::new();
@@ -2495,9 +2495,9 @@ async fn a_pause_while_submitting_holds_the_job_before_it_posts() {
     assert_eq!(posted(&fake).len(), 1, "posted once, after the resume");
 }
 
-/// Fix round 1, I1 (CORE-160): a pause that comes while a job waits out a retry's backoff
-/// holds its next attempt: it returns to `queue_paused` and posts nothing until the resume,
-/// then runs as that next attempt.
+/// CORE-160: a pause that comes while a job waits out a retry's backoff holds its next attempt:
+/// it returns to `queue_paused` and posts nothing until the resume, then runs as that next
+/// attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-123
 async fn a_pause_during_a_retry_backoff_holds_the_next_attempt() {
     let env = TestEnv::new();
@@ -2540,10 +2540,10 @@ async fn a_pause_during_a_retry_backoff_holds_the_next_attempt() {
     assert_eq!(posted(&fake).len(), 3, "one POST of the next attempt");
 }
 
-/// Fix round 1, I2 (CORE-160, CORE-120): the withdrawn prompt's id is in the row
-/// (`withdrawn_id`), so after a drain (`clean`) or a crash once the withdrawal's row is
-/// written, the next start holds the job, and once it is released the core asks
-/// `/api/jobs/{old}` and `/history/{old}` before its one new `POST /prompt`.
+/// CORE-160, CORE-120: the withdrawn prompt's id is in the row (`withdrawn_id`), so after a drain
+/// (`clean`) or a crash once the withdrawal's row is written, the next start holds the job, and
+/// once it is released the core asks `/api/jobs/{old}` and `/history/{old}` before its one new
+/// `POST /prompt`.
 async fn withdrawn_then_restarted(clean: bool) {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
@@ -2625,10 +2625,10 @@ async fn a_withdrawn_job_asks_about_its_old_prompt_after_a_crash() {
     withdrawn_then_restarted(false).await;
 }
 
-/// Fix round 1, I2 (CORE-160, CORE-120): a crash after the withdrawal's row write, when the
-/// old prompt ran after all (ComfyUI kept it). The row still names it in `withdrawn_id`, so
-/// the next start holds the job; once released, the job finds the old prompt done and takes
-/// its outputs. Nothing is posted again: the work never runs twice.
+/// CORE-160, CORE-120: a crash after the withdrawal's row write, when the old prompt ran after
+/// all (ComfyUI kept it). The row still names it in `withdrawn_id`, so the next start holds the
+/// job; once released, the job finds the old prompt done and takes its outputs. Nothing is posted
+/// again: the work never runs twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120
 async fn a_withdrawn_prompt_that_ran_after_all_is_taken_up_never_posted_again() {
     let env = TestEnv::new();
@@ -2686,8 +2686,8 @@ async fn a_withdrawn_prompt_that_ran_after_all_is_taken_up_never_posted_again() 
     rig.shutdown(env).await;
 }
 
-/// Fix round 2, N1: a job held after its retry backoff (a pause came meanwhile) and then
-/// cancelled ends `cancelled` at once, without waiting for a resume.
+/// A job held after its retry backoff (a pause came meanwhile) and then cancelled ends
+/// `cancelled` at once, without waiting for a resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-123
 async fn a_cancel_of_a_job_held_after_its_backoff_ends_it_at_once() {
     let env = TestEnv::new();
@@ -2718,9 +2718,9 @@ async fn a_cancel_of_a_job_held_after_its_backoff_ends_it_at_once() {
     assert_eq!(rig.jobs.queue_state(Lane::GpuHeavy).held, 0);
 }
 
-/// Fix round 2, N2: ComfyUI takes the withdrawal's delete and then answers nothing. The pause
-/// answers at once, and the looks run without the POST's lock: a cancel (or the shutdown
-/// step's `cancel_all`) reaches ComfyUI while they still wait.
+/// ComfyUI takes the withdrawal's delete and then answers nothing. The pause answers at once, and
+/// the looks run without the POST's lock: a cancel (or the shutdown step's `cancel_all`) reaches
+/// ComfyUI while they still wait.
 async fn hung_after_the_delete(shutdown: bool) {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
@@ -2786,11 +2786,10 @@ async fn a_hung_comfyui_never_holds_up_the_shutdown_steps_cancel() {
     hung_after_the_delete(true).await;
 }
 
-/// Fix round 2, recommendation B (plan 4a ruling, 2026-10-24): ComfyUI takes the delete and
-/// then answers none of the withdrawal's looks, so the attempt follows the prompt on. When it
-/// later finds it gone, that is the withdrawal: the job returns to `queue_paused` with the id
-/// in `withdrawn_id` (never "cancelled from outside the suite"), and the resume asks about the
-/// old id before its one new POST.
+/// Plan 4a ruling, 2026-10-24: ComfyUI takes the delete and then answers none of the withdrawal's
+/// looks, so the attempt follows the prompt on. When it later finds it gone, that is the
+/// withdrawal: the job returns to `queue_paused` with the id in `withdrawn_id` (never "cancelled
+/// from outside the suite"), and the resume asks about the old id before its one new POST.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120
 async fn a_gone_prompt_after_an_unseen_withdrawal_is_withdrawn() {
     let env = TestEnv::new();
@@ -2871,10 +2870,9 @@ async fn a_gone_prompt_after_an_unseen_withdrawal_is_withdrawn() {
     assert_eq!(posted(&fake).len(), 2, "exactly one new POST /prompt");
 }
 
-/// Fix round 2, N5 (plan 4a ruling, 2026-10-24): a retry of a job whose row still names a
-/// withdrawn prompt copies the id. While that prompt still runs in ComfyUI the retry posts
-/// nothing (it never takes over the other job's prompt); once it ended, the retry posts its
-/// own.
+/// Plan 4a ruling, 2026-10-24: a retry of a job whose row still names a withdrawn prompt copies
+/// the id. While that prompt still runs in ComfyUI the retry posts nothing (it never takes over
+/// the other job's prompt); once it ended, the retry posts its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120
 async fn a_retry_waits_for_the_withdrawn_prompt_of_the_job_it_retries() {
     let env = TestEnv::new();
@@ -2910,8 +2908,8 @@ async fn a_retry_waits_for_the_withdrawn_prompt_of_the_job_it_retries() {
         Some(old.as_str()),
         "the id is copied"
     );
-    // Fix round 3: it waits (no retry used up) while the old prompt runs, over several of
-    // its looks, posting nothing.
+    // It waits (no retry used up) while the old prompt runs, over several of its looks, posting
+    // nothing.
     let deadline = Instant::now() + DEADLINE;
     while count(&fake, "GET", &format!("/jobs/{old}")) < 3 {
         assert!(
@@ -2969,10 +2967,10 @@ async fn a_retry_waits_for_the_withdrawn_prompt_of_the_job_it_retries() {
     assert_eq!(rig.row(&retry).await.withdrawn_id, None);
 }
 
-/// Fix round 3, I1 (CORE-117; Appendix G, plan 4a ruling, 2026-10-24): an output node that
-/// has no `filename_prefix` (a sampler marked `output_node`, with a `save_prefix` of its own,
-/// as Easy-Use's are) is judged like any other node: when it runs again on a new seed, the run
-/// is not all cached. Only the Save node, whose prefix the suite sets, may run again.
+/// CORE-117 (Appendix G, plan 4a ruling, 2026-10-24): an output node that has no
+/// `filename_prefix` (a sampler marked `output_node`, with a `save_prefix` of its own, as
+/// Easy-Use's are) is judged like any other node: when it runs again on a new seed, the run is
+/// not all cached. Only the Save node, whose prefix the suite sets, may run again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-117
 async fn an_output_node_without_a_filename_prefix_is_judged_too() {
     let env = TestEnv::new();
@@ -3022,9 +3020,9 @@ async fn an_output_node_without_a_filename_prefix_is_judged_too() {
     assert!(done.all_cached, "{done:?}");
 }
 
-/// Fix round 3, M3: ComfyUI hangs before the withdrawal's `/queue` read answers. The part
-/// under the POST's lock is bounded (5 s), so a cancel reaches ComfyUI within that, not after
-/// the client's 10 s request timeout.
+/// ComfyUI hangs before the withdrawal's `/queue` read answers. The part under the POST's lock is
+/// bounded (5 s), so a cancel reaches ComfyUI within that, not after the client's 10 s request
+/// timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, ARCH-021
 async fn a_hung_queue_read_holds_a_cancel_only_briefly() {
     let env = TestEnv::new();
@@ -3099,14 +3097,14 @@ async fn external_side_effects_jobs_are_never_withdrawn() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// NF-24: the earlier attempt's prompt a retry waits out, while the lane is paused (CORE-160,
-// CORE-120; Appendix H "Jobs").
+// The earlier attempt's prompt a retry waits out, while the lane is paused (CORE-160, CORE-120;
+// Appendix H "Jobs").
 // ---------------------------------------------------------------------------------------------
 
-/// A retry waiting out the prompt of the job it retries (N5): an earlier core's job
-/// `j_…d<n>` (interrupted, its row naming its prompt in `withdrawn_id`) whose prompt the fake
-/// holds, and the retry, which copied the id and is in `wait_out` once it has looked at the old
-/// prompt. `(original, retry)`: which of the two jobs have external side effects. Returns
+/// A retry waiting out the prompt of the job it retries: an earlier core's job `j_…d<n>`
+/// (interrupted, its row naming its prompt in `withdrawn_id`) whose prompt the fake holds, and
+/// the retry, which copied the id and is in `wait_out` once it has looked at the old prompt.
+/// `(original, retry)`: which of the two jobs have external side effects. Returns
 /// `(retry, old prompt)`.
 async fn a_retry_waiting_out(
     rig: &Rig,
@@ -3167,11 +3165,11 @@ async fn until_looks(fake: &FakeComfy, old: &str, from: usize, n: usize) {
     }
 }
 
-/// NF-24 (CORE-160, CORE-120): a pause while a retry waits out the earlier attempt's prompt,
-/// which ComfyUI lists pending, deletes it with one `POST /queue {"delete": [old]}` through the
-/// pause's withdrawal (never a cancel or `/interrupt`): the retry is held (`queue_paused`, the
-/// pause counts it), its row still naming the old prompt. On resume it asks about the old id,
-/// finds it gone and makes its own first post: exactly one, and the old prompt never ran.
+/// CORE-160, CORE-120: a pause while a retry waits out the earlier attempt's prompt, which
+/// ComfyUI lists pending, deletes it with one `POST /queue {"delete": [old]}` through the pause's
+/// withdrawal (never a cancel or `/interrupt`): the retry is held (`queue_paused`, the pause
+/// counts it), its row still naming the old prompt. On resume it asks about the old id, finds it
+/// gone and makes its own first post: exactly one, and the old prompt never ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120
 async fn a_waited_out_prompt_is_deleted_while_paused_and_the_retry_posts_once() {
     let env = TestEnv::new();
@@ -3246,9 +3244,9 @@ async fn a_waited_out_prompt_is_deleted_while_paused_and_the_retry_posts_once() 
     );
 }
 
-/// NF-24: the old prompt has started when the lane pauses. The withdrawal's `/queue` read
-/// finds it running, so nothing is deleted and it runs on; the retry waits it out, is held at
-/// its POST while the lane stays paused, and posts once after the resume.
+/// The old prompt has started when the lane pauses. The withdrawal's `/queue` read finds it
+/// running, so nothing is deleted and it runs on; the retry waits it out, is held at its POST
+/// while the lane stays paused, and posts once after the resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120
 async fn a_waited_out_prompt_that_started_runs_on() {
     let env = TestEnv::new();
@@ -3303,10 +3301,10 @@ async fn a_waited_out_prompt_that_started_runs_on() {
     assert!(queue_deletes(&fake).is_empty());
 }
 
-/// NF-24: ComfyUI carries out the delete and then answers nothing, so the core never learns
-/// where the old prompt went; it doesn't delete again (it doesn't post either, since the row
-/// still names the old prompt), and the core stops with the retry held. The next core holds
-/// it, and once released it finds the old prompt gone and posts exactly once.
+/// ComfyUI carries out the delete and then answers nothing, so the core never learns where the
+/// old prompt went; it doesn't delete again (it doesn't post either, since the row still names
+/// the old prompt), and the core stops with the retry held. The next core holds it, and once
+/// released it finds the old prompt gone and posts exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120, ARCH-022
 async fn crash_after_the_delete_never_posts_twice() {
     let env = TestEnv::new();
@@ -3367,8 +3365,8 @@ async fn crash_after_the_delete_never_posts_twice() {
     );
 }
 
-/// NF-24: a prompt of a job with external side effects is never deleted, paused lane or not:
-/// the retry goes on waiting it out, nothing is withdrawn, and the old prompt runs.
+/// A prompt of a job with external side effects is never deleted, paused lane or not: the retry
+/// goes on waiting it out, nothing is withdrawn, and the old prompt runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-128
 async fn external_side_effects_prompts_are_never_deleted() {
     let env = TestEnv::new();
@@ -3426,12 +3424,11 @@ fn queue_reads(fake: &FakeComfy, from: usize) -> usize {
         .count()
 }
 
-/// Fix round 1, M1 (NF-24): ComfyUI answers nothing during the waiting retry's paused polls
-/// (the withdrawal's `/queue` read and the look at the old prompt both fail). The attempt
-/// doesn't end on a failed look while the withdrawal can still be tried: it is tried again at
-/// the next poll, deletes the old prompt once ComfyUI answers, and the retry posts exactly once
-/// after the resume. The lane's state is published only when it changes, never once per
-/// failed poll (M4).
+/// ComfyUI answers nothing during the waiting retry's paused polls (the withdrawal's `/queue`
+/// read and the look at the old prompt both fail). The attempt doesn't end on a failed look while
+/// the withdrawal can still be tried: it is tried again at the next poll, deletes the old prompt
+/// once ComfyUI answers, and the retry posts exactly once after the resume. The lane's state is
+/// published only when it changes, never once per failed poll.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120
 async fn a_failed_look_while_paused_retries_the_withdrawal_at_the_next_poll() {
     let env = TestEnv::new();
@@ -3510,9 +3507,9 @@ async fn a_failed_look_while_paused_retries_the_withdrawal_at_the_next_poll() {
     );
 }
 
-/// Fix round 1, M6 (NF-24): only the job the retry re-runs has external side effects, the
-/// retry none. Its prompt is never deleted either: the retry waits it out over paused polls,
-/// nothing is withdrawn, and the retry posts once after the old prompt ran.
+/// Only the job the retry re-runs has external side effects, the retry none. Its prompt is never
+/// deleted either: the retry waits it out over paused polls, nothing is withdrawn, and the retry
+/// posts once after the old prompt ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-128
 async fn an_external_originals_prompt_is_never_deleted() {
     let env = TestEnv::new();
@@ -3621,11 +3618,10 @@ fn capture_logs(name: &str) -> Option<Captured> {
     Some(logs)
 }
 
-/// Fix round 2 (re-review R1-M1): a ComfyUI that answers nothing over several of a waiting
-/// retry's paused polls is logged once when the outage starts and once when it answers again,
-/// at info; nothing is written at info per poll in between (the withdrawal's own `/queue`
-/// failure goes to debug for a waited-out prompt). Exactly once is unchanged: one delete, one
-/// POST of the retry's own.
+/// A ComfyUI that answers nothing over several of a waiting retry's paused polls is logged once
+/// when the outage starts and once when it answers again, at info; nothing is written at info per
+/// poll in between (the withdrawal's own `/queue` failure goes to debug for a waited-out prompt).
+/// Exactly once is unchanged: one delete, one POST of the retry's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, ARCH-117
 async fn an_outage_while_paused_is_logged_once() {
     let Some(logs) = capture_logs("an_outage_while_paused_is_logged_once") else {
@@ -3680,10 +3676,10 @@ async fn an_outage_while_paused_is_logged_once() {
     assert_eq!(queue_deletes(&fake), [json!([old])], "deleted once");
 }
 
-/// Audit fix round 1, L1: as [`an_outage_while_paused_is_logged_once`], with a ComfyUI that
-/// takes connections and answers nothing (`hang_http`): each paused poll's withdrawal runs
-/// into its bound on the `/queue` read, and that goes to debug for a waited-out prompt. The
-/// outage is logged once as it starts and once as it ends.
+/// As [`an_outage_while_paused_is_logged_once`], with a ComfyUI that takes connections and
+/// answers nothing (`hang_http`): each paused poll's withdrawal runs into its bound on the
+/// `/queue` read, and that goes to debug for a waited-out prompt. The outage is logged once as it
+/// starts and once as it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, ARCH-117
 async fn a_hang_while_paused_is_logged_once() {
     let Some(logs) = capture_logs("a_hang_while_paused_is_logged_once") else {
@@ -3748,11 +3744,11 @@ async fn a_hang_while_paused_is_logged_once() {
     assert_eq!(queue_deletes(&fake), [json!([old])], "deleted once");
 }
 
-/// Audit fix round 1, L2 (P4a-R41): a retry waits out the old prompt while the lane is paused
-/// and ComfyUI refuses every connection, so it stays `submitting` (fix round 1, M1). When the
-/// core stops then (`clean`: the drain's shutdown steps; else a crash), the next start holds
-/// it (`restart`) instead of failing it: it never posted a prompt of its own. Released with
-/// ComfyUI up, it asks about the old prompt first and posts exactly once.
+/// P4a-R41: a retry waits out the old prompt while the lane is paused and ComfyUI refuses every
+/// connection, so it stays `submitting`. When the core stops then (`clean`: the drain's shutdown
+/// steps; else a crash), the next start holds it (`restart`) instead of failing it: it never
+/// posted a prompt of its own. Released with ComfyUI up, it asks about the old prompt first and
+/// posts exactly once.
 async fn waiting_out_then_restarted(n: u8, clean: bool) {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
@@ -3832,11 +3828,10 @@ async fn a_drain_while_waiting_out_during_an_outage_holds_the_retry() {
     waiting_out_then_restarted(9, true).await;
 }
 
-/// Audit fix round 1, controller ruling: a crash while a retry waits out the old prompt (no
-/// pause; ComfyUI up, the old prompt pending) leaves the retry `submitting`. The next start
-/// holds it only when neither it nor the job it re-runs has external side effects; else it
-/// keeps the old behaviour (interrupted: `interrupted_unknown` for an external retry), and
-/// you decide.
+/// A crash while a retry waits out the old prompt (no pause; ComfyUI up, the old prompt pending)
+/// leaves the retry `submitting`. The next start holds it only when neither it nor the job it
+/// re-runs has external side effects; else it keeps the old behaviour (interrupted:
+/// `interrupted_unknown` for an external retry), and you decide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-022, CORE-128, CORE-160
 async fn a_restart_holds_a_waiting_retry_only_without_external_side_effects() {
     for (n, (original, retry_external)) in
@@ -3894,7 +3889,7 @@ async fn a_restart_holds_a_waiting_retry_only_without_external_side_effects() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Instruction-file names (CORE-040; P4b-R29; Task 17 fix round 1, I-2).
+// Instruction-file names (CORE-040; P4b-R29).
 // ---------------------------------------------------------------------------------------------
 
 /// An output named like Claude Code's instructions isn't staged for an agent's job: it is
@@ -4044,9 +4039,9 @@ async fn a_retry_leaves_the_instruction_output(original: CallerKind, retrier: Ca
     assert!(!cache.join("CLAUDE.md").is_file(), "the retry staged it");
 }
 
-/// A retry runs as the stricter of its job's writer and its own caller's (audit L-2): your
-/// retry of an agent's job re-runs the agent's arguments, so an instruction-named output is
-/// still left in ComfyUI with the warning, as in the agent's own job.
+/// A retry runs as the stricter of its job's writer and its own caller's: your retry of an
+/// agent's job re-runs the agent's arguments, so an instruction-named output is still left in
+/// ComfyUI with the warning, as in the agent's own job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040, ARCH-060
 async fn your_retry_of_an_agents_job_keeps_the_agents_writer() {
     a_retry_leaves_the_instruction_output(CallerKind::Mcp, CallerKind::Ui("image".into())).await;

@@ -1143,7 +1143,7 @@ async fn resolve_path_maps_sealed_candidate_inbox_and_outside() {
     )))
     .await;
     assert_eq!(r["kind"], "asset", "{r}");
-    // A version the asset doesn't have isn't sealed (M1).
+    // A version the asset doesn't have isn't sealed.
     let r = resolve(path(&format!("projects/{P}/assets/{CRANE}/v9.9.9/x.png"))).await;
     assert_eq!(r["kind"], "outside", "{r}");
     // One of `ref` and `path`.

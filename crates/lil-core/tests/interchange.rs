@@ -1,10 +1,10 @@
 //! The app handler registry, `open_in` and `ui.show` (APP-061, APP-063–066): registrations
 //! from both folders, handlers matched on type and format, a running app told without focus
 //! for an agent, a launch command and no process for an app that isn't running, whose last
-//! argument is the target as a base64url `open/` URL (APP-020, N6), and the closed set of
-//! intents; and `lilref.write` (APP-021), which writes only in the `.lilref` cache. Driven
-//! through the registered tools on a `Registry`, with the connections the production router
-//! reports ([`ConnObserver`]) simulated.
+//! argument is the target as a base64url `open/` URL (APP-020), and the closed set of intents;
+//! and `lilref.write` (APP-021), which writes only in the `.lilref` cache. Driven through the
+//! registered tools on a `Registry`, with the connections the production router reports
+//! ([`ConnObserver`]) simulated.
 
 mod common;
 
@@ -162,8 +162,8 @@ fn registrations_load_from_both_folders() {
     );
 }
 
-/// Ruling I1 of the Task 11 review: an external registration whose exe is in the core's folder
-/// (or below it) is skipped, so it can't start a suite program with arguments of its own.
+/// An external registration whose exe is in the core's folder (or below it) is skipped, so it
+/// can't start a suite program with arguments of its own.
 #[test] // spec: APP-061, ARCH-015
 #[allow(clippy::disallowed_methods)] // makes the hard link and the folder it is in
 fn an_external_registration_of_a_suite_exe_is_skipped() {
@@ -219,7 +219,7 @@ fn an_external_registration_of_a_suite_exe_is_skipped() {
     };
     assert_eq!(names(false), ["image", "viewer"]);
 
-    // Review N1: the same file by another path is caught by its identity, not its path.
+    // The same file by another path is caught by its identity, not its path.
     write_file(&r.core_dir.join("lil-image.exe"), b"MZ suite program");
     let tools = r.env.root().join("tools");
     std::fs::create_dir_all(&tools).unwrap();
@@ -689,7 +689,7 @@ fn lilref_write_stays_in_the_cache_folder() {
         env.root().join("elsewhere.lilref"),
         cache.clone(),
         PathBuf::from("a.lilref"),
-        // Names Windows reads as something else (review M1).
+        // Names Windows reads as something else.
         cache.join("a.lilref:evil"),
         cache.join("a*.lilref"),
         cache.join("a?.lilref"),
@@ -734,9 +734,9 @@ fn lilref_write_stays_in_the_cache_folder() {
     }
 }
 
-/// Review M2: a crash's temp files older than a day are swept when the folder is written
-/// next; newer ones, and other files, stay. A backup file is never swept (Checkpoint A store
-/// M1): one is left only when a failed replace couldn't put the old file back, the only copy.
+/// A crash's temp files older than a day are swept when the folder is written next; newer
+/// ones, and other files, stay. A backup file is never swept: one is left only when a failed
+/// replace couldn't put the old file back, the only copy.
 #[test] // spec: APP-021, ARCH-119
 #[allow(clippy::disallowed_methods)] // ages the leftovers it plants
 fn suite_cache_leftovers_older_than_a_day_are_swept() {
@@ -776,11 +776,11 @@ fn suite_cache_leftovers_older_than_a_day_are_swept() {
     );
 }
 
-/// Checkpoint A store M3: a `.lilref` someone holds open without `FILE_SHARE_DELETE` (a reader
-/// or a scanner) is replaced once they let go, within the store's backoff, instead of failing
-/// at once. A smoke test of the real files: whether the writer meets the held file first rests
-/// on timing, so the retry itself is tested deterministically by `fsops`'
-/// `a_sharing_violation_is_retried_and_nothing_else_is` (review M-5).
+/// A `.lilref` someone holds open without `FILE_SHARE_DELETE` (a reader or a scanner) is
+/// replaced once they let go, within the store's backoff, instead of failing at once. A smoke
+/// test of the real files: whether the writer meets the held file first rests on timing, so
+/// the retry itself is tested deterministically by `fsops`'
+/// `a_sharing_violation_is_retried_and_nothing_else_is`.
 #[test] // spec: APP-021, ARCH-074
 #[allow(clippy::disallowed_methods)] // holds the file open without FILE_SHARE_DELETE
 fn a_sharing_violation_on_the_cache_writer_is_retried() {
@@ -809,8 +809,8 @@ fn a_sharing_violation_on_the_cache_writer_is_retried() {
     assert_eq!(names_in(&cache), ["a.lilref"], "no temp or backup left");
 }
 
-/// Checkpoint A store M3: a temp file a crashed core left under this process's pid (Windows
-/// reuses pids) doesn't block the next write: its name is skipped.
+/// A temp file a crashed core left under this process's pid (Windows reuses pids) doesn't
+/// block the next write: its name is skipped.
 #[test] // spec: APP-021, ARCH-074
 fn a_crashed_cores_temp_name_is_skipped() {
     use lil_core::store::fsops::write_suite_cache_file;

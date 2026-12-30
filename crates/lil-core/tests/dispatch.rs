@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 /// Failure deadline for anything the test waits on.
 const DEADLINE: Duration = Duration::from_secs(30);
-/// How long a client retries while its call is `idempotency.in_progress` (ruling I16).
+/// How long a client retries while its call is `idempotency.in_progress`.
 const RETRY_FOR: Duration = Duration::from_secs(10);
 /// The pause between those retries.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
@@ -65,7 +65,7 @@ fn response_for(pipe: &mut RawPipe, id: u64) -> Value {
     }
 }
 
-/// Waits until the suite `state.db` holds a `running` row for `key` (read-only, ruling P8).
+/// Waits until the suite `state.db` holds a `running` row for `key` (read-only).
 fn wait_for_running_row(db: &Path, key: &str) {
     let deadline = Instant::now() + DEADLINE;
     loop {
@@ -191,7 +191,7 @@ fn set_context_changes_the_session_project() {
     // The first session keeps its own.
     assert_eq!(context(&mut app), "harbor");
 
-    // `{}` changes nothing (review M3): it answers the session's project.
+    // `{}` changes nothing: it answers the session's project.
     let unchanged = app.call("app/set_context", json!({}));
     assert_eq!(unchanged["result"]["status"], "ok", "{unchanged}");
     assert_eq!(unchanged["result"]["project"], "harbor", "{unchanged}");
@@ -239,7 +239,7 @@ fn set_context_changes_the_session_project() {
 }
 
 /// The answer's `effective_project` is what a call naming none would use: the hint before
-/// `sketchbook`. Reading it pins nothing and writes no hint (Appendix G; review I8).
+/// `sketchbook`. Reading it pins nothing and writes no hint (Appendix G).
 #[test] // spec: ARCH-088, ARCH-098
 fn set_context_answers_the_effective_project_and_writes_nothing() {
     let env = TestEnv::new();
@@ -614,10 +614,10 @@ fn touch_field_problem(
     }
 }
 
-/// P4b-R33 and ruling T10-S1: over the server's full registry, every touch template names only
-/// fields of its tool's input schema (or `{project}`, which falls back to the call's project),
-/// each of the type `fill_touches` fills from (review M4), only `destructive` and `exec` tools
-/// declare touches, and at least one does.
+/// P4b-R33: over the server's full registry, every touch template names only fields of its tool's
+/// input schema (or `{project}`, which falls back to the call's project), each of the type
+/// `fill_touches` fills from, only `destructive` and `exec` tools declare touches, and at least
+/// one does.
 #[test] // spec: APP-115, CORE-157
 fn touch_templates_name_only_input_fields() {
     // The check itself: wrong types and a missing field are caught.

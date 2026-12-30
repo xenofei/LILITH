@@ -1329,8 +1329,8 @@ fn a_whole_reconcile_never_waits_on_a_held_version_lock() {
     states.close();
 }
 
-/// Ruling R2-1: an open records its workspace id in `suite.toml` by a swap, and a hello that
-/// reads the file meanwhile still resolves; two records at once in one core both land. Without
+/// An open records its workspace id in `suite.toml` by a swap, and a hello that reads the file
+/// meanwhile still resolves; two records at once in one core both land. Without
 /// `Env::read_suite_toml` a read met the swap's sharing violation or the name's absence inside
 /// `ReplaceFileW` (on this machine roughly half the reads of a loop like this one).
 #[test] // spec: QA-038, CORE-005

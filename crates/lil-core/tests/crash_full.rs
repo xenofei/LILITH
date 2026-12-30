@@ -556,10 +556,9 @@ fn install_trace(
 /// A node install (`comfy.install_node`, an `exec` call the app approves) killed at each fail
 /// point it passes, the meter's two. After the restart, and again after a second one:
 /// at most one install job, never run again (comfy-cli ran at most once, and only when the
-/// core died after it), at most one usage line (QA1 I5), and nothing left held under the cap
-/// (a registry request is `free_tier`). `comfy.inventory` is exempt: the core submits it
-/// itself when the engine becomes ready, it only reads, and it runs again harmlessly at the
-/// next readiness.
+/// core died after it), at most one usage line, and nothing left held under the cap (a registry
+/// request is `free_tier`). `comfy.inventory` is exempt: the core submits it itself when the
+/// engine becomes ready, it only reads, and it runs again harmlessly at the next readiness.
 #[test]
 #[ignore = "nightly"] // spec: QA-055, CORE-131, CORE-069, CORE-071, QA-047
 fn crash_full_node_install_at_its_meter_fail_points() {

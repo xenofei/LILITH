@@ -787,7 +787,7 @@ async fn same_key_same_job_and_handler_runs_once() {
         .await
         .unwrap_err();
     assert_eq!(other.code, "idempotency.conflict");
-    // M6: one call submits at most one job (it hands its one reservation to it).
+    // One call submits at most one job (it hands its one reservation to it).
     let second = fx
         .jobs
         .submit(&ctx, spec(Lane::Cpu, Priority::Agent, json!({"y": 1})))
@@ -1072,10 +1072,10 @@ async fn class_rank_then_fifo() {
     fx.shutdown().await;
 }
 
-/// Fix round 1, I3 (CORE-124, CORE-160; Appendix G "Queue order"): the order key is one
-/// core-wide submission sequence, not each `state.db`'s `seq`, so jobs of the suite scope and of
-/// a workspace, submitted alternately into one lane and class, start in submission order even
-/// when the suite `state.db`'s own sequence runs ahead.
+/// CORE-124, CORE-160 (Appendix G "Queue order"): the order key is one core-wide submission
+/// sequence, not each `state.db`'s `seq`, so jobs of the suite scope and of a workspace, submitted
+/// alternately into one lane and class, start in submission order even when the suite `state.db`'s
+/// own sequence runs ahead.
 #[tokio::test(start_paused = true)] // spec: CORE-124, CORE-160
 async fn fifo_within_a_class_holds_across_the_suite_and_workspace_scopes() {
     let fx = Fx::workspace().await;
@@ -1120,9 +1120,9 @@ async fn fifo_within_a_class_holds_across_the_suite_and_workspace_scopes() {
     fx.shutdown().await;
 }
 
-/// Fix round 2, N4 (Appendix G "Queue order"): the order counter's high-water mark is kept in
-/// the suite `state.db`, so after a restart with the clock set back an hour, a new job still
-/// sorts after a job queued before the restart (here one of a workspace not recovered yet).
+/// Appendix G "Queue order": the order counter's high-water mark is kept in the suite `state.db`,
+/// so after a restart with the clock set back an hour, a new job still sorts after a job queued
+/// before the restart (here one of a workspace not recovered yet).
 #[tokio::test(start_paused = true)] // spec: CORE-124, CORE-160
 async fn the_order_counter_survives_a_restart_with_the_clock_set_back() {
     let fx = Fx::workspace().await;
@@ -1461,7 +1461,7 @@ async fn cancel_queued_is_immediate_running_goes_through_the_handler() {
     ];
     want.sort();
     assert_eq!(lines, want);
-    // M9: a completion's context is never cancelled itself (completions read the outcome).
+    // A completion's context is never cancelled itself (completions read the outcome).
     let flags = seen(&flags);
     assert_eq!(flags.len(), 2);
     assert!(flags.iter().all(|(_, _, _, cancel)| !cancel), "{flags:?}");
@@ -1564,8 +1564,8 @@ async fn retry_only_failed_or_cancelled() {
     fx.shutdown().await;
 }
 
-/// I3: a retry's job is in the retrying caller's class (Appendix F: `assistant`, `mcp` and
-/// `cli` jobs are `agent`), whatever class the retried job had, and records `retry_of`.
+/// A retry's job is in the retrying caller's class (Appendix F: `assistant`, `mcp` and `cli` jobs
+/// are `agent`), whatever class the retried job had, and records `retry_of`.
 #[tokio::test(start_paused = true)] // spec: CORE-124, CORE-146
 async fn a_retry_runs_in_the_retrying_callers_class() {
     let fx = Fx::suite().await;
@@ -1696,7 +1696,7 @@ async fn a_job_submitted_from_the_app_completes_with_the_owners_writer() {
 }
 
 /// A handler can't write for anyone but the caller that submitted the job: a plan that says
-/// `Writer::Owner` in an agent's job is recorded with the agent's writer, and refused (M-2).
+/// `Writer::Owner` in an agent's job is recorded with the agent's writer, and refused.
 #[tokio::test] // spec: CORE-040, CORE-015
 async fn a_handler_that_claims_the_owners_writer_is_overridden() {
     let fx = Fx::workspace().await;
@@ -1980,8 +1980,8 @@ fn seen(log: &Arc<Mutex<Ends>>) -> Ends {
     log.lock().unwrap().clone()
 }
 
-/// C2: preemption never cancels a job with external side effects (a paid prompt would be
-/// submitted twice); the interactive job waits for it.
+/// Preemption never cancels a job with external side effects (a paid prompt would be submitted
+/// twice); the interactive job waits for it.
 #[tokio::test(start_paused = true)] // spec: CORE-125, CORE-128, ARCH-022
 async fn preemption_never_touches_a_job_with_external_side_effects() {
     let fx = Fx::suite().await;
@@ -2012,9 +2012,9 @@ async fn preemption_never_touches_a_job_with_external_side_effects() {
     fx.shutdown().await;
 }
 
-/// C2: an interrupted local `agent` job is re-run once, and the re-run takes its reservation
-/// over (its own completions get none, the re-run's settle it); one with external side effects
-/// is never re-run and keeps its reservation for its own completions.
+/// An interrupted local `agent` job is re-run once, and the re-run takes its reservation over (its
+/// own completions get none, the re-run's settle it); one with external side effects is never
+/// re-run and keeps its reservation for its own completions.
 #[tokio::test(start_paused = true)] // spec: CORE-128, CORE-088, ARCH-022, QA-009
 async fn an_interrupted_rerun_takes_the_reservation_and_external_jobs_never_rerun() {
     let fx = Fx::suite().await;
@@ -2086,8 +2086,8 @@ async fn an_interrupted_rerun_takes_the_reservation_and_external_jobs_never_reru
     fx.shutdown().await;
 }
 
-/// I1: a cancel never hides an unknown outcome (the provider may have taken a paid request),
-/// and a preemption never requeues a job its engine lost.
+/// A cancel never hides an unknown outcome (the provider may have taken a paid request), and a
+/// preemption never requeues a job its engine lost.
 #[tokio::test(start_paused = true)] // spec: CORE-117, CORE-128, QA-007, CORE-125
 async fn a_cancel_or_preemption_keeps_unknown_and_interrupted_outcomes() {
     let fx = Fx::suite().await;
@@ -2160,8 +2160,8 @@ async fn a_cancel_or_preemption_keeps_unknown_and_interrupted_outcomes() {
     fx.shutdown().await;
 }
 
-/// I2: a call whose key gives back the job it made before submitted nothing: its own
-/// reservation is released, and the job keeps the one it took over.
+/// A call whose key gives back the job it made before submitted nothing: its own reservation is
+/// released, and the job keeps the one it took over.
 #[tokio::test(start_paused = true)] // spec: CORE-016, CORE-088
 async fn a_replayed_key_releases_the_new_calls_reservation() {
     let fx = Fx::suite().await;
@@ -2203,8 +2203,8 @@ async fn a_replayed_key_releases_the_new_calls_reservation() {
     fx.shutdown().await;
 }
 
-/// I4, M5: a shutdown that comes while a job's completions run waits for them, so its usage and
-/// its row agree; its result is written before them; a cancel meanwhile returns it as it is.
+/// A shutdown that comes while a job's completions run waits for them, so its usage and its row
+/// agree; its result is written before them; a cancel meanwhile returns it as it is.
 #[tokio::test(start_paused = true)] // spec: ARCH-021, CORE-015, CORE-146
 async fn shutdown_waits_for_a_jobs_completions() {
     let fx = Fx::suite().await;
@@ -2232,8 +2232,8 @@ async fn shutdown_waits_for_a_jobs_completions() {
     fx.shutdown().await;
 }
 
-/// I4: a job whose completions outlast the shutdown's grace is marked `interrupted`, with its
-/// result kept (a retry is an informed choice), and nothing is written for it after that.
+/// A job whose completions outlast the shutdown's grace is marked `interrupted`, with its result
+/// kept (a retry is an informed choice), and nothing is written for it after that.
 #[tokio::test(start_paused = true)] // spec: ARCH-021, ARCH-022
 async fn shutdown_marks_a_job_stuck_in_its_completions_interrupted_with_its_result() {
     let fx = Fx::suite().await;
@@ -2263,9 +2263,9 @@ async fn shutdown_marks_a_job_stuck_in_its_completions_interrupted_with_its_resu
     fx.shutdown().await;
 }
 
-/// I5: at recovery, a job that never started gets its completions with a "not started"
-/// outcome and its reservation (nothing was used: it is released); one that had started keeps
-/// its reservation (Appendix F's pending usage rule).
+/// At recovery, a job that never started gets its completions with a "not started" outcome and its
+/// reservation (nothing was used: it is released); one that had started keeps its reservation
+/// (Appendix F's pending usage rule).
 #[tokio::test(start_paused = true)] // spec: ARCH-022, CORE-088
 async fn recovery_runs_the_completions_of_jobs_that_never_started() {
     let fx = Fx::suite().await;
@@ -2313,8 +2313,8 @@ async fn recovery_runs_the_completions_of_jobs_that_never_started() {
     fx.shutdown().await;
 }
 
-/// I5: an `interrupted_unknown` job is yours to resolve: an agent's cancel is refused; yours
-/// makes it `cancelled` and runs its completions once, with its reservation.
+/// An `interrupted_unknown` job is yours to resolve: an agent's cancel is refused; yours makes it
+/// `cancelled` and runs its completions once, with its reservation.
 #[tokio::test(start_paused = true)] // spec: CORE-117, CORE-088, AI-029
 async fn an_interrupted_unknown_job_is_resolved_only_by_you() {
     let fx = Fx::suite().await;
@@ -2345,8 +2345,8 @@ async fn an_interrupted_unknown_job_is_resolved_only_by_you() {
     let resolved = fx.jobs.cancel(&you, &id).await.unwrap();
     assert_eq!(resolved.status, JobStatus::Cancelled);
     assert!(resolved.error.is_none());
-    // N4: a distinct outcome, so Caps settles the reservation at its reserved amount (P3-R15)
-    // instead of releasing it as for an ordinary cancel.
+    // A distinct outcome, so Caps settles the reservation at its reserved amount (P3-R15) instead
+    // of releasing it as for an ordinary cancel.
     let want = [(
         job.job_id.clone(),
         Some("rv_u".into()),
@@ -2360,9 +2360,9 @@ async fn an_interrupted_unknown_job_is_resolved_only_by_you() {
     fx.shutdown().await;
 }
 
-/// I7: once the core drains, no queued job starts: the drain waits for the running job only.
-/// From plan 4a the shutdown step leaves the queued ones queued, keeping their reservations, so
-/// the next start holds them (P4a-R41: a restart never fails a job that never started).
+/// Once the core drains, no queued job starts: the drain waits for the running job only. From plan
+/// 4a the shutdown step leaves the queued ones queued, keeping their reservations, so the next
+/// start holds them (P4a-R41: a restart never fails a job that never started).
 #[tokio::test(start_paused = true)] // spec: ARCH-021, ARCH-023
 async fn a_drain_starts_no_queued_job_and_waits_only_for_the_running_one() {
     let fx = Fx::suite().await;
@@ -2404,8 +2404,8 @@ async fn a_drain_starts_no_queued_job_and_waits_only_for_the_running_one() {
     fx.shutdown().await;
 }
 
-/// I8 (CORE-120): when the state of an attempt can't be persisted, the handler never runs; the
-/// job fails with `state.unavailable`, and its completions see that it never started.
+/// CORE-120: when the state of an attempt can't be persisted, the handler never runs; the job
+/// fails with `state.unavailable`, and its completions see that it never started.
 #[tokio::test(start_paused = true)] // spec: CORE-120, ARCH-022
 async fn an_attempt_that_cant_be_persisted_never_runs() {
     let fx = Fx::suite().await;
@@ -2446,7 +2446,7 @@ impl Admission for WaitOnce {
     }
 }
 
-/// M1: a job admitted before its `waiting_for_vram` write ran never gets that write.
+/// A job admitted before its `waiting_for_vram` write ran never gets that write.
 #[tokio::test(start_paused = true)] // spec: CORE-117, ARCH-071
 async fn a_late_waiting_for_vram_write_never_lands_on_a_started_job() {
     let fx = Fx::suite().await;
@@ -2478,7 +2478,7 @@ async fn a_late_waiting_for_vram_write_never_lands_on_a_started_job() {
     fx.shutdown().await;
 }
 
-/// M3: `jobs.list` gives a cursor only when another page exists.
+/// `jobs.list` gives a cursor only when another page exists.
 #[tokio::test(start_paused = true)] // spec: CORE-146
 async fn jobs_list_gives_no_cursor_on_the_last_page() {
     let fx = Fx::suite().await;
@@ -2501,9 +2501,9 @@ async fn jobs_list_gives_no_cursor_on_the_last_page() {
     fx.shutdown().await;
 }
 
-/// Checkpoint A I3 (conformance I-1): a queued job's `queue_position` is its place in its
-/// lane's queue order (class, then `order_key`), and `jobs.list {order: "queue"}` lists the
-/// queued jobs in that order, in pages; a moved job reads back in its new place.
+/// A queued job's `queue_position` is its place in its lane's queue order (class, then
+/// `order_key`), and `jobs.list {order: "queue"}` lists the queued jobs in that order, in pages; a
+/// moved job reads back in its new place.
 #[tokio::test(start_paused = true)] // spec: CORE-160, CORE-124
 async fn queue_position_and_queue_order_follow_a_move() {
     let fx = Fx::suite().await;
@@ -2647,9 +2647,9 @@ async fn a_dispatched_job_is_in_the_status_read_and_not_the_queue_order() {
     fx.shutdown().await;
 }
 
-/// Review I-1: a job a restart holds is never picked until it is released, so it has no
-/// `queue_position`, isn't counted ahead of a job submitted after it, and the queue order lists
-/// it after the runnable jobs of its lane.
+/// A job a restart holds is never picked until it is released, so it has no `queue_position`,
+/// isn't counted ahead of a job submitted after it, and the queue order lists it after the
+/// runnable jobs of its lane.
 #[tokio::test(start_paused = true)] // spec: CORE-160, ARCH-022
 async fn a_restart_held_job_has_no_place_and_is_listed_last() {
     let fx = Fx::suite().await;
@@ -2692,9 +2692,9 @@ async fn a_restart_held_job_has_no_place_and_is_listed_last() {
     fx.shutdown().await;
 }
 
-/// Review M-1: the queue order's cursor names the last job's place, so a job that starts, ends
-/// or is cancelled between pages is neither repeated nor skipped; one submitted ahead of the
-/// cursor meanwhile is left to a re-read from the start (Appendix G).
+/// The queue order's cursor names the last job's place, so a job that starts, ends or is cancelled
+/// between pages is neither repeated nor skipped; one submitted ahead of the cursor meanwhile is
+/// left to a re-read from the start (Appendix G).
 #[tokio::test(start_paused = true)] // spec: CORE-160
 async fn the_queue_orders_cursor_survives_a_change_between_pages() {
     let fx = Fx::suite().await;
@@ -2746,8 +2746,8 @@ async fn the_queue_orders_cursor_survives_a_change_between_pages() {
     fx.shutdown().await;
 }
 
-/// Review M-2: a jobs.list page reads its rows without their arguments (a `comfy.prompt`'s
-/// whole graph), which no summary shows.
+/// A jobs.list page reads its rows without their arguments (a `comfy.prompt`'s whole graph), which
+/// no summary shows.
 #[tokio::test(start_paused = true)] // spec: CORE-146
 async fn a_list_reads_rows_without_their_arguments() {
     let fx = Fx::suite().await;
@@ -2774,8 +2774,8 @@ async fn a_list_reads_rows_without_their_arguments() {
     fx.shutdown().await;
 }
 
-/// Checkpoint A I4: a summary leaves out `result.structured.executed_graph`; the row and the
-/// diagnostics bundle's job (`get_with_origin`) keep it.
+/// A summary leaves out `result.structured.executed_graph`; the row and the diagnostics bundle's
+/// job (`get_with_origin`) keep it.
 #[tokio::test(start_paused = true)] // spec: CORE-130, ARCH-025
 async fn a_summary_leaves_out_the_executed_graph() {
     let fx = Fx::suite().await;
@@ -2807,7 +2807,7 @@ async fn a_summary_leaves_out_the_executed_graph() {
         .await
         .unwrap();
     assert_eq!(full.result.unwrap().structured["executed_graph"], graph);
-    // Review M-9: `get` serves the summary as every other path does.
+    // `get` serves the summary as every other path does.
     let got = fx
         .jobs
         .get(&fx.ctx(), &JobId(job.job_id.clone()))
@@ -2818,10 +2818,10 @@ async fn a_summary_leaves_out_the_executed_graph() {
     fx.shutdown().await;
 }
 
-/// Checkpoint A I4: a `jobs.list` page ends before 3 MiB of summaries, with a cursor, so it
-/// stays under the line cap; the pages together list every job once. Each listed row is cut
-/// (ARCH-025, "no one row breaks the budget": `structured` to 4 KiB, `artifacts` to 100), each
-/// row so cut still under the `ROW_LISTED_BYTES` backstop, and the job as it finished is whole.
+/// A `jobs.list` page ends before 3 MiB of summaries, with a cursor, so it stays under the line
+/// cap; the pages together list every job once. Each listed row is cut (ARCH-025, "no one row
+/// breaks the budget": `structured` to 4 KiB, `artifacts` to 100), each row so cut still under the
+/// `ROW_LISTED_BYTES` backstop, and the job as it finished is whole.
 #[tokio::test(start_paused = true)] // spec: ARCH-025, CORE-146
 async fn a_jobs_list_page_stays_under_the_line_cap() {
     let fx = Fx::suite().await;
@@ -2877,9 +2877,8 @@ async fn a_jobs_list_page_stays_under_the_line_cap() {
     fx.shutdown().await;
 }
 
-/// Checkpoint A M3 (conformance M-1): `updated` is kept in whole seconds, so a `since` with a
-/// fractional part also lists the jobs updated in its own second; a whole-second `since`
-/// lists the later ones.
+/// `updated` is kept in whole seconds, so a `since` with a fractional part also lists the jobs
+/// updated in its own second; a whole-second `since` lists the later ones.
 #[tokio::test(start_paused = true)] // spec: CORE-146
 async fn jobs_list_since_keeps_the_jobs_of_its_own_second() {
     let fx = Fx::suite().await;
@@ -3214,9 +3213,9 @@ async fn dispatched_true_and_false_partition_the_queue() {
     fx.shutdown().await;
 }
 
-/// Fix round 1, M5: a malformed `status` or `origin` is refused with a message that names the
-/// field and the forms it takes, never an internal type (the tool turns it into
-/// `params.invalid`, "invalid arguments for jobs.list: …").
+/// A malformed `status` or `origin` is refused with a message that names the field and the forms
+/// it takes, never an internal type (the tool turns it into `params.invalid`, "invalid arguments
+/// for jobs.list: …").
 #[test] // spec: APP-114, CORE-160
 fn malformed_status_and_origin_say_what_they_take() {
     let refused = |v: Value| {
@@ -3337,9 +3336,9 @@ async fn filters_page_with_cursors_as_before() {
     fx.shutdown().await;
 }
 
-/// Earlier behaviour (re-review observation): an agent never retries a job that was already re-run
-/// automatically (the re-run is the retry); it is told which job that is. From plan 4a nobody
-/// does (Appendix G: only the newest attempt is retried), you neither.
+/// Earlier behaviour: an agent never retries a job that was already re-run automatically (the
+/// re-run is the retry); it is told which job that is. From plan 4a nobody does (Appendix G: only
+/// the newest attempt is retried), you neither.
 #[tokio::test(start_paused = true)] // spec: CORE-128, CORE-146, QA-009
 async fn nobody_retries_a_job_that_was_re_run_automatically() {
     let fx = Fx::suite().await;
@@ -3380,8 +3379,8 @@ async fn nobody_retries_a_job_that_was_re_run_automatically() {
     fx.shutdown().await;
 }
 
-/// N3: a job whose Record step is still running when the shutdown's grace ends is left to
-/// write its own final state, so the row agrees with the run it recorded.
+/// A job whose Record step is still running when the shutdown's grace ends is left to write its
+/// own final state, so the row agrees with the run it recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-021, ARCH-075
 async fn a_record_step_that_outlasts_the_grace_still_ends_the_row_as_recorded() {
     let fx = Fx::workspace().await;
@@ -3418,8 +3417,8 @@ async fn a_record_step_that_outlasts_the_grace_still_ends_the_row_as_recorded() 
     fx.shutdown().await;
 }
 
-/// N1: a retry runs in the retried job's project, not in the one the retrying session would
-/// resolve (its active project).
+/// A retry runs in the retried job's project, not in the one the retrying session would resolve
+/// (its active project).
 #[test] // spec: ARCH-088, ARCH-098, CORE-146
 fn a_retry_runs_in_the_retried_jobs_project() {
     let env = TestEnv::new();
@@ -3456,11 +3455,11 @@ fn a_retry_runs_in_the_retried_jobs_project() {
     assert_eq!(retried["job"]["project"], "castle", "{retried}");
 }
 
-/// QA1 I1, QA-004, QA-007: a finished job's `error.retry` is about the job, never about sending
-/// its call again (the call's idempotency key gives back the same job): `after_resolve` with a
-/// `job.retry` hint for a failed job, `auto` only for the one automatic re-run, and
-/// `after_resolve` without a hint for `interrupted_unknown`. A recovered row's stale transient
-/// error is replaced by the core's own.
+/// QA-004, QA-007: a finished job's `error.retry` is about the job, never about sending its call
+/// again (the call's idempotency key gives back the same job): `after_resolve` with a `job.retry`
+/// hint for a failed job, `auto` only for the one automatic re-run, and `after_resolve` without a
+/// hint for `interrupted_unknown`. A recovered row's stale transient error is replaced by the
+/// core's own.
 #[tokio::test(start_paused = true)] // spec: QA-004, QA-007, CORE-128
 async fn a_finished_jobs_error_says_how_to_retry_the_job() {
     use lil_protocol::RetryPolicy;
@@ -3575,8 +3574,8 @@ async fn a_finished_jobs_error_says_how_to_retry_the_job() {
     fx.shutdown().await;
 }
 
-/// QA1 I2: `job.wait` on an `interrupted_unknown` job returns at once with `done`: only you can
-/// resolve it, so a wait loop on it would never end.
+/// `job.wait` on an `interrupted_unknown` job returns at once with `done`: only you can resolve
+/// it, so a wait loop on it would never end.
 #[tokio::test(start_paused = true)] // spec: AI-113, QA-007
 async fn job_wait_is_done_for_an_interrupted_unknown_job() {
     let fx = Fx::suite().await;
@@ -3603,8 +3602,8 @@ async fn job_wait_is_done_for_an_interrupted_unknown_job() {
     fx.shutdown().await;
 }
 
-/// QA1 M2: an engine that loses a job while you cancel it ends the job `interrupted`, with the
-/// outputs it salvaged, and it is not run again.
+/// An engine that loses a job while you cancel it ends the job `interrupted`, with the outputs it
+/// salvaged, and it is not run again.
 #[tokio::test(start_paused = true)] // spec: CORE-128, QA-009
 async fn an_engine_loss_during_a_cancel_is_an_interruption_that_is_not_rerun() {
     let fx = Fx::suite().await;
@@ -3633,9 +3632,9 @@ async fn an_engine_loss_during_a_cancel_is_an_interruption_that_is_not_rerun() {
     fx.shutdown().await;
 }
 
-/// Task 12 re-review N4 (ruling P3-R21): a job with external side effects whose row holds an
-/// engine id is never plain `interrupted`, even when the recovery can't take it up (here: the
-/// core is draining) or it was waiting for its turn after an earlier take-up.
+/// Ruling P3-R21: a job with external side effects whose row holds an engine id is never plain
+/// `interrupted`, even when the recovery can't take it up (here: the core is draining) or it was
+/// waiting for its turn after an earlier take-up.
 #[tokio::test(start_paused = true)] // spec: CORE-128, QA-007, ARCH-022
 async fn an_external_job_with_an_engine_id_is_never_plain_interrupted() {
     let fx = Fx::suite().await;
@@ -4123,9 +4122,8 @@ async fn resume_removes_only_its_reason() {
     fx.shutdown().await;
 }
 
-/// Checkpoint A walkthrough (ODD-1): a job submitted into a paused lane is `queue_paused`,
-/// with its reasons, in the submit result itself, as `jobs.list` then shows it; a batch's
-/// jobs too.
+/// A job submitted into a paused lane is `queue_paused`, with its reasons, in the submit result
+/// itself, as `jobs.list` then shows it; a batch's jobs too.
 #[tokio::test(start_paused = true)] // spec: CORE-160, CORE-117
 async fn a_job_submitted_into_a_paused_lane_is_queue_paused_in_its_result() {
     let fx = Fx::suite().await;
@@ -4444,8 +4442,8 @@ async fn queue_event(fx: &Fx, held: u32, restart_held: u32) -> Value {
         .unwrap_or_else(|| panic!("no queue event with held {held}, restart_held {restart_held}"))
 }
 
-/// Checkpoint A I2: the lane's `QueueState` goes out on `jobs` whenever its counts change: a
-/// recovery's restart hold, a held job's cancel, a submission into a paused lane.
+/// The lane's `QueueState` goes out on `jobs` whenever its counts change: a recovery's restart
+/// hold, a held job's cancel, a submission into a paused lane.
 #[tokio::test(start_paused = true)] // spec: CORE-160, ARCH-022
 async fn the_queue_state_is_published_on_every_count_change() {
     let fx = Fx::suite().await;
@@ -4474,8 +4472,8 @@ async fn the_queue_state_is_published_on_every_count_change() {
     fx.shutdown().await;
 }
 
-/// Checkpoint A M2: a job the core submitted itself (origin `core`, as `comfy.inventory`) is
-/// never held by a restart: it is interrupted, as ARCH-022 says.
+/// A job the core submitted itself (origin `core`, as `comfy.inventory`) is never held by a
+/// restart: it is interrupted, as ARCH-022 says.
 #[tokio::test(start_paused = true)] // spec: ARCH-022, CORE-160
 async fn a_core_job_is_never_held_by_a_restart() {
     let fx = Fx::suite().await;
@@ -4503,7 +4501,7 @@ async fn a_core_job_is_never_held_by_a_restart() {
     fx.shutdown().await;
 }
 
-/// Checkpoint A M2: `job.cancel {all_mine: true}` from `cli` leaves the core's own jobs.
+/// `job.cancel {all_mine: true}` from `cli` leaves the core's own jobs.
 #[tokio::test(start_paused = true)] // spec: CORE-146
 async fn all_mine_leaves_the_cores_own_jobs() {
     let fx = Fx::suite().await;

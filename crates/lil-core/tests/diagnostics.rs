@@ -345,7 +345,7 @@ fn recent_groups_by_code_newest_first_over_the_last_1000() {
     assert_eq!(d.recent(1).len(), 1);
 }
 
-/// Review M-6: a tool call's error message is kept redacted, as a job's is, so every row of
+/// A tool call's error message is kept redacted, as a job's is, so every row of
 /// `diagnostics.recent` reads the same way, and with its paths cut by the rule the core and the
 /// apps share (Appendix M "App reports").
 #[test] // spec: ARCH-121, QA-083
@@ -685,8 +685,8 @@ fn wait_done(pipe: &mut RawPipe, id: &str) -> Value {
     }
 }
 
-/// Checkpoint A ruling (conformance M-4): a job's final failure is a recent error, with its
-/// kind as the tool, its id and its message redacted; a cancelled job adds none.
+/// A job's final failure is a recent error, with its kind as the tool, its id and its message
+/// redacted; a cancelled job adds none.
 #[test] // spec: QA-083, ARCH-121
 fn a_jobs_failure_is_a_recent_error_with_its_id_and_a_redacted_message() {
     let env = TestEnv::new();
@@ -965,8 +965,8 @@ fn every_canary_is_gone_from_every_entry() {
     ));
     let _core = CoreFixture::start_with_env(&env, &[("COMPUTERNAME", &canary.machine)]);
     let mut pipe = session(&env, None);
-    // Each canary after a space, after a `\n` (an escape before a value, N1), after an ANSI
-    // colour code and after `%3D`.
+    // Each canary after a space, after a `\n` (an escape before a value), after an ANSI colour
+    // code and after `%3D`.
     let spaced = canary.parts.join(" ");
     let lined = canary.parts.join("\n");
     let coloured = format!("\u{1b}[32m{}", canary.parts.join("\u{1b}[0m\u{1b}[32m"));

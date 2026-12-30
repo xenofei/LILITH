@@ -30,11 +30,11 @@
 //!
 //! The scan reads every `crate::<module>` path in a module's files (`src/<module>.rs` and
 //! `src/<module>/**.rs`), `use crate::{a::…, b::…}` groups included, outside comments. It also
-//! resolves the two forms a bare `crate::<module>` scan used to miss (I3): a crate-root
-//! re-export reached by its item name (`crate::RunningCore` → `server`, from `src/lib.rs`'s
-//! `pub use`), and a `super::…` / `super::super::…` path (resolved against the file's module
-//! depth, so `super::super::state` from `src/store/write.rs` names `state`). `declared()` matches
-//! a `mod` at any visibility, so a `pub(crate) mod` can't slip past the list check.
+//! resolves the two forms a bare `crate::<module>` scan used to miss: a crate-root re-export
+//! reached by its item name (`crate::RunningCore` → `server`, from `src/lib.rs`'s `pub use`), and
+//! a `super::…` / `super::super::…` path (resolved against the file's module depth, so
+//! `super::super::state` from `src/store/write.rs` names `state`). `declared()` matches a `mod` at
+//! any visibility, so a `pub(crate) mod` can't slip past the list check.
 //!
 //! `#[cfg(test)]` modules are **not** counted: they don't ship, so they aren't part of the
 //! crate's production dependency graph (CORE-010). That is why a store unit test may build a
@@ -671,9 +671,8 @@ fn the_check_detects_a_cycle_and_every_use_form() {
     assert_eq!(found.first(), found.last());
 }
 
-/// The three forms the reviewer's probes slipped past before (extras fix round 1, I3): a
-/// `super::super::` path, a crate-root re-export reached by its item name, and a `pub(crate) mod`
-/// declaration. Each must now be seen.
+/// The three forms the scan used to miss: a `super::super::` path, a crate-root re-export reached
+/// by its item name, and a `pub(crate) mod` declaration. Each must now be seen.
 #[test] // spec: CORE-010
 fn the_scan_sees_super_reexports_and_restricted_mods() {
     // 1. `super::super::state` from `src/store/write.rs` climbs to the crate root, so it names

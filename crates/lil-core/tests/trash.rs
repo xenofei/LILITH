@@ -783,8 +783,7 @@ async fn restore_under_a_version_folder_reapplies_read_only() {
     let snapshot_rel = format!("{ASSET}/v1.0.0/manifest.snapshot.json");
     let (a, snapshot) = (ws.read(&sealed), ws.read(&snapshot_rel));
 
-    // A sealed file or version folder is never moved to the trash (Minor 4 of the plan-2b
-    // review); nothing moves.
+    // A sealed file or version folder is never moved to the trash; nothing moves.
     for path in [sealed.clone(), format!("{ASSET}/v1.0.0")] {
         let refused = store.trash(&p(&path), "test").await;
         assert!(
@@ -1056,7 +1055,7 @@ fn remove_empty_outside(path: &Path) {
 
 /// The long form doesn't see through a junction, so the trash checks every folder on the way
 /// for links, as a write does: a junction to a sealed version folder, to `.lilith\` or to
-/// `.git\` never lets a file there be moved, and nothing moves (Task 3 review fix round 1).
+/// `.git\` never lets a file there be moved, and nothing moves.
 #[tokio::test(start_paused = true)] // spec: ARCH-002, ARCH-058, CORE-026
 async fn trash_refuses_a_path_through_a_linked_folder() {
     let ws = workspace();
@@ -1238,10 +1237,10 @@ async fn trash_of_a_folder_holding_a_locked_path_is_refused() {
     }
 }
 
-/// Plan 3 carry (Task 21 review M9): a `locks` entry written as the 8.3 alias of a folder that
-/// is now in the trash names nothing on disk while the folder is away, and the folder takes that
-/// alias again when it comes back. A restore onto it is `store.locked`, and the entry stays in
-/// the trash as it was. On a volume with 8.3 names off the test has nothing to check.
+/// A `locks` entry written as the 8.3 alias of a folder that is now in the trash names nothing on
+/// disk while the folder is away, and the folder takes that alias again when it comes back. A
+/// restore onto it is `store.locked`, and the entry stays in the trash as it was. On a volume
+/// with 8.3 names off the test has nothing to check.
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037, ARCH-058
 async fn a_lock_written_as_an_8_3_alias_refuses_a_restore_onto_it() {
     let ws = workspace();
@@ -1315,9 +1314,9 @@ async fn assert_restore_locked(ws: &Ws, store: &Store, record: &TrashRecord, rel
     assert_eq!(store.trash_list().await.unwrap().len(), 1);
 }
 
-/// Ruling E2: an alias-shaped `locks` entry that leaves the restore's path in a folder that is
-/// already on disk (the restore creates no name there) leaves the restore alone, whether its
-/// folder exists or not. No real short name is needed: the rule goes by shape.
+/// An alias-shaped `locks` entry that leaves the restore's path in a folder that is already on
+/// disk (the restore creates no name there) leaves the restore alone, whether its folder exists
+/// or not. No real short name is needed: the rule goes by shape.
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
 async fn an_alias_shaped_lock_in_a_folder_the_restore_does_not_touch_does_not_block_it() {
     let ws = workspace();
@@ -1341,9 +1340,9 @@ async fn an_alias_shaped_lock_in_a_folder_the_restore_does_not_touch_does_not_bl
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
-/// Ruling E2 (review I-3): a restore that recreates a missing parent creates names at the
-/// parent's depth too, so a `locks` entry that follows the target into the parent and then
-/// has an alias-shaped name refuses the restore. No real short name is needed.
+/// A restore that recreates a missing parent creates names at the parent's depth too, so a
+/// `locks` entry that follows the target into the parent and then has an alias-shaped name
+/// refuses the restore. No real short name is needed.
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
 async fn a_lock_with_an_alias_under_a_parent_the_restore_recreates_refuses_it() {
     let ws = workspace();
@@ -1359,9 +1358,9 @@ async fn a_lock_with_an_alias_under_a_parent_the_restore_recreates_refuses_it() 
     assert!(!ws.exists(&format!("{ASSET}/sub")));
 }
 
-/// Ruling E2 (review I-2): NTFS drops non-ASCII characters from a short name, so no prefix of
-/// the long name predicts it; the lock written as the folder's alias still refuses the
-/// restore. On a volume with 8.3 names off the test has nothing to check.
+/// NTFS drops non-ASCII characters from a short name, so no prefix of the long name predicts it;
+/// the lock written as the folder's alias still refuses the restore. On a volume with 8.3 names
+/// off the test has nothing to check.
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
 async fn a_non_ascii_name_restore_is_refused_by_an_alias_shaped_lock() {
     let ws = workspace();
@@ -1382,9 +1381,9 @@ async fn a_non_ascii_name_restore_is_refused_by_an_alias_shaped_lock() {
     assert_restore_locked(&ws, &store, &record, &rel).await;
 }
 
-/// Ruling E2: the inside of the restored folder isn't on disk while it is in the trash, so a
-/// `locks` entry that walks through the target and then has an alias-shaped name refuses the
-/// restore. No real short name is needed.
+/// The inside of the restored folder isn't on disk while it is in the trash, so a `locks` entry
+/// that walks through the target and then has an alias-shaped name refuses the restore. No real
+/// short name is needed.
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
 async fn a_lock_with_an_alias_inside_the_restored_folder_refuses_it() {
     let ws = workspace();
@@ -1398,8 +1397,8 @@ async fn a_lock_with_an_alias_inside_the_restored_folder_refuses_it() {
     assert_restore_locked(&ws, &store, &record, &rel).await;
 }
 
-/// Ruling M-1 at restore: an alias-shaped `locks` entry with a trailing dot is read as Win32
-/// opens it (without the dot) and refuses the restore like the alias itself.
+/// At restore, an alias-shaped `locks` entry with a trailing dot is read as Win32 opens it
+/// (without the dot) and refuses the restore like the alias itself.
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
 async fn a_lock_alias_with_a_trailing_dot_refuses_a_restore() {
     let ws = workspace();
@@ -1413,10 +1412,9 @@ async fn a_lock_alias_with_a_trailing_dot_refuses_a_restore() {
     assert_restore_locked(&ws, &store, &record, &rel).await;
 }
 
-/// Task 21 audit fix 1 (PR #120 M-1): an 8.3 alias whose extension holds a `~`
-/// (`promptsfolder.~old` is `PROMPT~1.~OL`) is alias-shaped, so the lock written as it while
-/// the folder is in the trash refuses the restore. On a volume with 8.3 names off the test has
-/// nothing to check.
+/// An 8.3 alias whose extension holds a `~` (`promptsfolder.~old` is `PROMPT~1.~OL`) is
+/// alias-shaped, so the lock written as it while the folder is in the trash refuses the restore.
+/// On a volume with 8.3 names off the test has nothing to check.
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
 async fn a_lock_with_a_tilde_in_the_alias_extension_refuses_a_restore() {
     let ws = workspace();
@@ -1590,9 +1588,9 @@ async fn rejected_runs_go_to_trash_90_days_after_signoff_unless_pinned() {
     assert!(ws.exists(&format!("{ASSET}/candidates/r_20270110_0802/x.png")));
 }
 
-/// Audit L-4: a rejected, due run whose `trashed_utc` isn't a string (null, a number) reads as
-/// not trashed, so the maintenance trashes it: it then gets the string stamp, and a second pass
-/// changes nothing.
+/// A rejected, due run whose `trashed_utc` isn't a string (null, a number) reads as not trashed,
+/// so the maintenance trashes it: it then gets the string stamp, and a second pass changes
+/// nothing.
 #[tokio::test(start_paused = true)] // spec: CORE-032, CORE-180
 async fn a_rejected_run_with_a_non_string_trashed_utc_gets_the_stamp_once() {
     let ws = workspace();
@@ -2230,7 +2228,7 @@ async fn cloud_only_restore_records_are_skipped_never_read() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ruling Q19: a folder move retries error 5.
+// A folder move retries error 5.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)] // spec: ARCH-074, ARCH-058
@@ -2816,11 +2814,11 @@ fn trash_args(asset: &str) -> Value {
     json!({"project": P4, "asset_id": asset})
 }
 
-/// CORE-157, APP-115 (ruling 2): `asset.trash` asks the app too, and agents; its confirmation
-/// lists the folder it deletes (`files`), the dependents and the sealed versions (`facts`,
-/// present, with empty lists, for an asset that has neither); nothing moves before the answer;
-/// approved, the retry moves the folder as one entry and returns the dependents. Every other
-/// tool still runs at once for the app.
+/// CORE-157, APP-115: `asset.trash` asks the app too, and agents; its confirmation lists the
+/// folder it deletes (`files`), the dependents and the sealed versions (`facts`, present, with
+/// empty lists, for an asset that has neither); nothing moves before the answer; approved, the
+/// retry moves the folder as one entry and returns the dependents. Every other tool still runs at
+/// once for the app.
 #[tokio::test] // spec: CORE-157, APP-115, ARCH-052, CORE-109
 async fn asset_trash_asks_even_the_app_and_lists_dependents_and_versions() {
     let (fx, _fake) = AssetFx::faked(lamp_uses_crane).await;
@@ -3030,8 +3028,8 @@ async fn a_retry_asks_again_when_dependents_changed() {
     fx.shutdown().await;
 }
 
-/// Ruling 4 (Task 10 audit L6): the result's dependents are those found at the move, under the
-/// version lock, not those the confirmation showed.
+/// The result's dependents are those found at the move, under the version lock, not those the
+/// confirmation showed.
 #[tokio::test] // spec: CORE-157
 async fn the_result_names_the_dependents_found_at_the_move() {
     let (fx, fake) = AssetFx::faked(|_| {}).await;
@@ -3057,8 +3055,8 @@ async fn the_result_names_the_dependents_found_at_the_move() {
     fx.shutdown().await;
 }
 
-/// P4b-R32, PF-11: with the `asset_use` slot empty, `asset.trash` fails closed with
-/// `state.unavailable` before anything is asked, and nothing moves.
+/// P4b-R32: with the `asset_use` slot empty, `asset.trash` fails closed with `state.unavailable`
+/// before anything is asked, and nothing moves.
 #[tokio::test] // spec: CORE-157
 async fn an_unwired_asset_use_refuses_asset_trash() {
     let fx = AssetFx::with(|_| {}, AssetServices::unwired()).await;
@@ -3250,9 +3248,9 @@ async fn the_in_use_check_runs_before_the_question_and_at_the_retry() {
     fx.shutdown().await;
 }
 
-/// Ruling 3 (Task 10 audit L4): `asset.trash` moves exactly the folder its arguments name. A
-/// name that only redirects to the crane is refused (`asset.unknown`), and the crane stays; a
-/// name already in the trash answers `asset.trashed`; nothing is asked either time.
+/// `asset.trash` moves exactly the folder its arguments name. A name that only redirects to the
+/// crane is refused (`asset.unknown`), and the crane stays; a name already in the trash answers
+/// `asset.trashed`; nothing is asked either time.
 #[tokio::test] // spec: CORE-157, ARCH-125, APP-115
 async fn a_redirected_name_is_refused_and_its_target_stays() {
     let (fx, _fake) = AssetFx::faked(|ws| {
@@ -3337,9 +3335,9 @@ async fn refs_and_dependents_see_asset_trashed() {
     fx.shutdown().await;
 }
 
-/// Task 13's audit M2: a read of an asset in the trash, `asset.get` and the `asset:` topic's
-/// snapshot alike, answers `asset.trashed` with the entry's id, as the resolver does; restored,
-/// both answer the asset again; a name never used is `asset.unknown` as before.
+/// A read of an asset in the trash, `asset.get` and the `asset:` topic's snapshot alike, answers
+/// `asset.trashed` with the entry's id, as the resolver does; restored, both answer the asset
+/// again; a name never used is `asset.unknown` as before.
 #[tokio::test] // spec: CORE-157, ARCH-125, ARCH-044
 async fn a_read_of_a_trashed_asset_answers_asset_trashed() {
     let (fx, _fake) = AssetFx::faked(|ws| {
@@ -3406,10 +3404,10 @@ async fn a_read_of_a_trashed_asset_answers_asset_trashed() {
     fx.shutdown().await;
 }
 
-/// Audit L-1: a read of a name that isn't a valid asset name answers `asset.unknown`, as
-/// before the trashed answer: a trashed sub-folder's path, an upper-case asset id and an
-/// upper-case project, from `asset.get` and from the `asset:` snapshot alike (a sub-folder's
-/// path is no `asset:` topic: its snapshot is `params.invalid`, as it was).
+/// A read of a name that isn't a valid asset name answers `asset.unknown`, as before the trashed
+/// answer: a trashed sub-folder's path, an upper-case asset id and an upper-case project, from
+/// `asset.get` and from the `asset:` snapshot alike (a sub-folder's path is no `asset:` topic:
+/// its snapshot is `params.invalid`, as it was).
 #[tokio::test] // spec: CORE-157, ARCH-125
 async fn a_read_of_a_name_that_isnt_an_asset_name_answers_asset_unknown() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -3443,9 +3441,9 @@ async fn a_read_of_a_name_that_isnt_an_asset_name_answers_asset_unknown() {
     fx.shutdown().await;
 }
 
-/// Audit L-2: an old name whose redirect leads to a target that is missing (no folder, not in
-/// the trash) answers `ref.redirect_broken` with `data.chain` from `asset.get`, the `asset:`
-/// snapshot and `asset.get_version` alike.
+/// An old name whose redirect leads to a target that is missing (no folder, not in the trash)
+/// answers `ref.redirect_broken` with `data.chain` from `asset.get`, the `asset:` snapshot and
+/// `asset.get_version` alike.
 #[tokio::test] // spec: CORE-157, ARCH-125, CORE-177
 async fn a_read_of_a_name_whose_redirect_leads_nowhere_answers_redirect_broken() {
     let (fx, _fake) = AssetFx::faked(|ws| {
@@ -3524,9 +3522,8 @@ async fn a_version_read_of_a_trashed_asset_answers_asset_trashed() {
     fx.shutdown().await;
 }
 
-/// Final review B (M1): a plain `trash.restore` of a whole asset (no `to`, or `to` its own id)
-/// publishes `untrashed` where `asset.trash` published `trashed`: on the asset's topic and on
-/// `project:<p>`.
+/// A plain `trash.restore` of a whole asset (no `to`, or `to` its own id) publishes `untrashed`
+/// where `asset.trash` published `trashed`: on the asset's topic and on `project:<p>`.
 #[tokio::test] // spec: CORE-037, CORE-157
 async fn a_plain_restore_of_a_whole_asset_publishes_untrashed() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -3578,9 +3575,9 @@ async fn a_plain_restore_of_a_whole_asset_publishes_untrashed() {
     fx.shutdown().await;
 }
 
-/// Task 13's review m1: `moved {from, to}` is published on the old name's topic as well as on
-/// the new name's, once each, for an accepted rename and for a restore under another name; the
-/// `workspace` topic's events are as before: one `asset_changed` for the new name.
+/// `moved {from, to}` is published on the old name's topic as well as on the new name's, once
+/// each, for an accepted rename and for a restore under another name; the `workspace` topic's
+/// events are as before: one `asset_changed` for the new name.
 #[tokio::test] // spec: CORE-154, CORE-037, ARCH-032
 async fn a_move_is_told_on_the_old_names_topic_too() {
     for how in ["accept_move", "restore_to"] {
@@ -3659,9 +3656,9 @@ async fn a_move_is_told_on_the_old_names_topic_too() {
     }
 }
 
-/// Review I1: a restore under another name while another asset answers to the old name tells
-/// the old name's topic nothing: the live asset there didn't move. The new name's topic and
-/// `workspace` hear of the move as when the old name is free.
+/// A restore under another name while another asset answers to the old name tells the old name's
+/// topic nothing: the live asset there didn't move. The new name's topic and `workspace` hear of
+/// the move as when the old name is free.
 #[tokio::test] // spec: ARCH-032, CORE-037
 async fn a_restore_under_another_name_tells_a_live_old_name_nothing() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -3731,9 +3728,9 @@ async fn a_restore_under_another_name_tells_a_live_old_name_nothing() {
     fx.shutdown().await;
 }
 
-/// Audit M-2: the same with a copy of the asset itself (same creation UUID) put back at the
-/// old place after the trash: a live asset answers to the old name, so its topic is told
-/// nothing; the new name's topic gets its `moved`.
+/// The same with a copy of the asset itself (same creation UUID) put back at the old place after
+/// the trash: a live asset answers to the old name, so its topic is told nothing; the new name's
+/// topic gets its `moved`.
 #[tokio::test] // spec: ARCH-032, CORE-037
 async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -3975,9 +3972,9 @@ async fn restore_to_a_taken_name_conflicts_and_replaces_nothing() {
     fx.shutdown().await;
 }
 
-/// Ruling 8 (Task 8 audit A-L1): a `trash.restore {to}` round trip makes a redirect loop (A →
-/// B, then B → A); once the asset is trashed again, both names answer `asset.trashed` with the
-/// newest entry instead of `cycle`, and neither needs repair. A live name resolves to itself.
+/// A `trash.restore {to}` round trip makes a redirect loop (A → B, then B → A); once the asset is
+/// trashed again, both names answer `asset.trashed` with the newest entry instead of `cycle`, and
+/// neither needs repair. A live name resolves to itself.
 #[tokio::test] // spec: ARCH-125, CORE-037, CORE-157
 async fn a_restore_round_trip_then_a_trash_answers_asset_trashed() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -4025,9 +4022,9 @@ async fn a_restore_round_trip_then_a_trash_answers_asset_trashed() {
     fx.shutdown().await;
 }
 
-/// Ruling 7 (P4b-R34): a `trash.restore {to}` cut short after the folder moved and the redirect
-/// was appended (a crash before the manifest edit) leaves a `moved` asset, and
-/// `asset.accept_move` finishes it without a second redirect.
+/// P4b-R34: a `trash.restore {to}` cut short after the folder moved and the redirect was appended
+/// (a crash before the manifest edit) leaves a `moved` asset, and `asset.accept_move` finishes it
+/// without a second redirect.
 #[tokio::test] // spec: CORE-037, CORE-154, ARCH-125
 async fn a_restore_to_cut_short_is_finished_by_accept_move_without_a_second_redirect() {
     let (fx, _fake) = AssetFx::faked(|ws| {
@@ -4061,9 +4058,8 @@ async fn a_restore_to_cut_short_is_finished_by_accept_move_without_a_second_redi
     fx.shutdown().await;
 }
 
-/// Ruling 10 (Task 8): the accept-move refusal for a name in the trash says to restore that
-/// entry or empty it. Restoring it puts the older asset back at its name, and the moved folder
-/// then shows as a copy.
+/// The accept-move refusal for a name in the trash says to restore that entry or empty it.
+/// Restoring it puts the older asset back at its name, and the moved folder then shows as a copy.
 #[tokio::test] // spec: CORE-154, CORE-157, ARCH-125
 async fn the_accept_move_refusal_advice_holds_after_asset_trash() {
     let (fx, _fake) = AssetFx::faked(|ws| {
@@ -4140,9 +4136,8 @@ async fn a_held_handle_leaves_the_folder_whole() {
     assert!(read_only(&ws.file(&format!("{ASSET}/v1.0.0/a.png"))));
 }
 
-/// Final review A (Task 21 L-2): a handle held inside a trashed asset folder past the retry
-/// budget makes its restore `store.busy` (the folder's move is refused with error 5), and the
-/// entry stays in the trash.
+/// A handle held inside a trashed asset folder past the retry budget makes its restore
+/// `store.busy` (the folder's move is refused with error 5), and the entry stays in the trash.
 #[tokio::test(start_paused = true)] // spec: CORE-037, ARCH-074, ARCH-058
 async fn a_held_handle_makes_the_restore_of_a_folder_busy() {
     let ws = workspace();
@@ -4321,10 +4316,10 @@ impl Gate {
     }
 }
 
-/// P4b-R24, P4b-R32 (ruling 5): the server's in-use check refuses `asset.trash` with
-/// `asset.in_use`, nothing moved, while an unfinished job names the asset, while a sign-off
-/// holds its version lock, and while a document hold lies inside its folder, by a relative and
-/// by an absolute path; once all of that is done, the trash goes through.
+/// P4b-R24, P4b-R32: the server's in-use check refuses `asset.trash` with `asset.in_use`, nothing
+/// moved, while an unfinished job names the asset, while a sign-off holds its version lock, and
+/// while a document hold lies inside its folder, by a relative and by an absolute path; once all
+/// of that is done, the trash goes through.
 #[test] // spec: CORE-157
 fn trash_is_refused_while_a_job_or_hold_uses_the_asset() {
     let env = TestEnv::with_label("Ünïcödé space");
@@ -4423,11 +4418,10 @@ fn trash_is_refused_while_a_job_or_hold_uses_the_asset() {
     assert_eq!(asset_trash_entries(&mut pipe).len(), 1);
 }
 
-/// Ruling 6 (Task 10 review M5): an app's `asset.trash` question ends with the app: once its
-/// process is gone the confirmation is cancelled, and can't be approved. A retry with its key
-/// then answers `confirm.expired` (Appendix F: a cancelled confirmation releases the key), and
-/// the next call with that key gets a fresh question. An agent's question outlives its
-/// connection, as before.
+/// An app's `asset.trash` question ends with the app: once its process is gone the confirmation
+/// is cancelled, and can't be approved. A retry with its key then answers `confirm.expired`
+/// (Appendix F: a cancelled confirmation releases the key), and the next call with that key gets
+/// a fresh question. An agent's question outlives its connection, as before.
 #[test] // spec: CORE-157, APP-044, ARCH-055
 fn an_app_trash_question_ends_with_its_app() {
     let env = TestEnv::new();
@@ -4676,7 +4670,7 @@ fn crash_after_the_move_restores_cleanly() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 11, fix round 1 (review I-1, M-1 to M-4).
+// Folders renamed outside, payloads held open, and holds that name a folder another way.
 // ---------------------------------------------------------------------------------------------
 
 /// The crane's folder renamed in Explorer to `chr_origami`: its manifest keeps its file name,
@@ -4685,9 +4679,9 @@ fn crane_folder_renamed(ws: &Path) {
     explorer_rename(&asset_path(ws, CRANE), &asset_path(ws, ORIGAMI));
 }
 
-/// Review I-1 (PL-1): an asset folder whose manifest isn't `<asset_id>.manifest.json` (renamed
-/// in Explorer) is found as the resolver finds it, so the card still warns about its locked
-/// files, with their paths under the folder as it is now.
+/// An asset folder whose manifest isn't `<asset_id>.manifest.json` (renamed in Explorer) is found
+/// as the resolver finds it, so the card still warns about its locked files, with their paths
+/// under the folder as it is now.
 #[tokio::test] // spec: CORE-157, CORE-035, CORE-154
 async fn a_renamed_locked_asset_still_warns_on_the_card() {
     let (fx, _fake) = AssetFx::faked(crane_folder_renamed).await;
@@ -4705,10 +4699,9 @@ async fn a_renamed_locked_asset_still_warns_on_the_card() {
     fx.shutdown().await;
 }
 
-/// Review I-1, the store side: any other trash of a renamed asset folder holding a locked path
-/// is refused with `store.locked` (ruling P3-R7), its manifest found under its own name, and
-/// nothing moves; a folder whose manifest doesn't parse is refused too (its locks can't be
-/// known: fail closed).
+/// The store side: any other trash of a renamed asset folder holding a locked path is refused
+/// with `store.locked` (ruling P3-R7), its manifest found under its own name, and nothing moves;
+/// a folder whose manifest doesn't parse is refused too (its locks can't be known: fail closed).
 #[tokio::test(start_paused = true)] // spec: CORE-035, CORE-154, ARCH-058
 async fn a_plain_trash_of_a_renamed_locked_asset_folder_is_refused() {
     let ws = workspace();
@@ -4745,10 +4738,10 @@ async fn a_plain_trash_of_a_renamed_locked_asset_folder_is_refused() {
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
-/// Review M-3 (PC-3): a resource restored under a new id while its payload is held (Defender,
-/// Search) is `store.busy` after the store's retries, and nothing changes: no new file, the
-/// entry still in the trash. Once released, the restore finishes and the entry is gone, so no
-/// later restore can make the resource twice.
+/// A resource restored under a new id while its payload is held (Defender, Search) is
+/// `store.busy` after the store's retries, and nothing changes: no new file, the entry still in
+/// the trash. Once released, the restore finishes and the entry is gone, so no later restore can
+/// make the resource twice.
 #[tokio::test(start_paused = true)] // spec: CORE-037, ARCH-074
 async fn a_held_payload_makes_a_restore_with_a_new_id_busy_and_keeps_the_entry() {
     let ws = workspace();
@@ -4817,8 +4810,8 @@ async fn a_held_payload_makes_a_restore_with_a_new_id_busy_and_keeps_the_entry()
     assert!(!ws.exists(original), "never restored twice");
 }
 
-/// Review M-4 (PC-1): a whole asset's `trash.restore {to}` checks the redirects file before
-/// anything moves: a file that doesn't parse refuses the restore, and the entry stays.
+/// A whole asset's `trash.restore {to}` checks the redirects file before anything moves: a file
+/// that doesn't parse refuses the restore, and the entry stays.
 #[tokio::test] // spec: CORE-037, ARCH-125
 async fn restore_to_with_unreadable_redirects_moves_nothing() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -4840,8 +4833,8 @@ async fn restore_to_with_unreadable_redirects_moves_nothing() {
     fx.shutdown().await;
 }
 
-/// Review M-2: the messages of `trash.restore {to}` inside an asset folder and of an unwired
-/// in-use check read as text (no runs of spaces from a lost line continuation).
+/// The messages of `trash.restore {to}` inside an asset folder and of an unwired in-use check
+/// read as text (no runs of spaces from a lost line continuation).
 #[tokio::test] // spec: CORE-037, CORE-157
 async fn trash_messages_have_no_runs_of_spaces() {
     let fx = AssetFx::with(|_| {}, AssetServices::unwired()).await;
@@ -4864,9 +4857,9 @@ async fn trash_messages_have_no_runs_of_spaces() {
     fx.shutdown().await;
 }
 
-/// Review M-1 (PH-1): a document hold that names the asset folder through an alias counts as a
-/// use too: a trailing dot (Win32 strips it), the 8.3 form of the workspace's path, and a
-/// junction to the workspace. Each is resolved to the folder's final path before it is compared.
+/// A document hold that names the asset folder through an alias counts as a use too: a trailing
+/// dot (Win32 strips it), the 8.3 form of the workspace's path, and a junction to the workspace.
+/// Each is resolved to the folder's final path before it is compared.
 #[test] // spec: CORE-157
 fn holds_through_aliases_of_the_folder_count_as_in_use() {
     let env = TestEnv::new();
@@ -4913,13 +4906,13 @@ fn holds_through_aliases_of_the_folder_count_as_in_use() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 11, fix round 2 (re-review N-1, N-3).
+// A manifest that doesn't parse, and a hold that runs through the folder.
 // ---------------------------------------------------------------------------------------------
 
-/// Re-review N-3: a manifest that doesn't parse beside a good one blocks every trash in its
-/// asset folder (its locks can't be read) with its own message, the code
-/// `manifest.needs_repair` and `data: {path}`; but it never blocks the trash of itself (a
-/// manifest is never locked by its own list), so a stray broken manifest can be cleaned up.
+/// A manifest that doesn't parse beside a good one blocks every trash in its asset folder (its
+/// locks can't be read) with its own message, the code `manifest.needs_repair` and
+/// `data: {path}`; but it never blocks the trash of itself (a manifest is never locked by its own
+/// list), so a stray broken manifest can be cleaned up.
 #[tokio::test(start_paused = true)] // spec: CORE-035, ARCH-058
 async fn a_broken_manifest_blocks_its_folder_but_not_its_own_trash() {
     let ws = workspace();
@@ -4964,9 +4957,9 @@ async fn a_broken_manifest_blocks_its_folder_but_not_its_own_trash() {
         .expect("unblocked");
 }
 
-/// Re-review N-1: a hold whose path runs through the asset folder counts as a use even when a
-/// junction inside the folder leads outside the workspace (its final path is elsewhere): by its
-/// plain path, relative or absolute.
+/// A hold whose path runs through the asset folder counts as a use even when a junction inside
+/// the folder leads outside the workspace (its final path is elsewhere): by its plain path,
+/// relative or absolute.
 #[test] // spec: CORE-157
 fn a_hold_through_a_junction_out_of_the_folder_counts_as_in_use() {
     let env = TestEnv::new();
@@ -5018,7 +5011,7 @@ fn a_hold_through_a_junction_out_of_the_folder_counts_as_in_use() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 11, audit fix round 1 (M-1, L-1 to L-3; L-4 above, in the accept-move tests).
+// A cold index, a crash during a restore, and an earlier core run's confirmations.
 // ---------------------------------------------------------------------------------------------
 
 /// A probe that holds the index's walk of one folder (`prop_signal_lamp\prompts`) until
@@ -5085,9 +5078,9 @@ impl Probe for GatedIndexWalk {
     }
 }
 
-/// Audit M-1: `asset.trash`'s card waits for the index's first run before it reads the
-/// dependents (as every reader of index data does), so a card made during a cold rebuild never
-/// says "used by 0 assets" of a used asset.
+/// `asset.trash`'s card waits for the index's first run before it reads the dependents (as every
+/// reader of index data does), so a card made during a cold rebuild never says "used by 0 assets"
+/// of a used asset.
 #[tokio::test] // spec: CORE-157
 async fn the_card_waits_for_the_index_before_it_lists_dependents() {
     let gate = Arc::new(GatedIndexWalk::default());
@@ -5123,8 +5116,8 @@ async fn the_card_waits_for_the_index_before_it_lists_dependents() {
     fx.shutdown().await;
 }
 
-/// Audit M-1: an index whose first run failed refuses `asset.trash` with that error, never "no
-/// dependents"; nothing is asked and nothing moves.
+/// An index whose first run failed refuses `asset.trash` with that error, never "no dependents";
+/// nothing is asked and nothing moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-157
 async fn asset_trash_is_refused_while_the_index_cant_be_built() {
     let gate = Arc::new(GatedIndexWalk::default());
@@ -5188,10 +5181,10 @@ impl Probe for WatchReseal {
     }
 }
 
-/// Audit L-1: a whole asset's restore takes its entry out of the trash right after the move,
-/// before the re-seal (which hashes every listed sealed file, seconds for a large asset), so a
-/// crash during the re-seal never leaves a listed entry with no payload to block
-/// `asset.accept_move`. The re-seal still runs after.
+/// A whole asset's restore takes its entry out of the trash right after the move, before the
+/// re-seal (which hashes every listed sealed file, seconds for a large asset), so a crash during
+/// the re-seal never leaves a listed entry with no payload to block `asset.accept_move`. The
+/// re-seal still runs after.
 #[tokio::test(start_paused = true)] // spec: CORE-157, CORE-037, ARCH-058
 async fn a_restore_takes_its_entry_out_before_it_reseals() {
     let ws = workspace();
@@ -5226,9 +5219,9 @@ async fn a_restore_takes_its_entry_out_before_it_reseals() {
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
-/// Audit L-2 (ARCH-125): restoring a whole asset under a new id that is some redirect's `from`
-/// warns that old refs to that name will now reach the restored asset, as an import or an
-/// accepted move onto that name does; it never blocks.
+/// ARCH-125: restoring a whole asset under a new id that is some redirect's `from` warns that old
+/// refs to that name will now reach the restored asset, as an import or an accepted move onto
+/// that name does; it never blocks.
 #[tokio::test] // spec: ARCH-125, CORE-037
 async fn restore_to_a_redirected_name_warns() {
     let (fx, _fake) = AssetFx::faked(|ws| {
@@ -5266,10 +5259,10 @@ async fn restore_to_a_redirected_name_warns() {
     fx.shutdown().await;
 }
 
-/// Audit L-3: a core that starts finds the pending confirmations an app's sessions made in
-/// the previous core run (an `EveryCaller` question, a cap prompt) and cancels them: those
-/// sessions ended with that core, so no approvable question is left that would do nothing.
-/// An agent's question stays: the agent retries with its token.
+/// A core that starts finds the pending confirmations an app's sessions made in the previous core
+/// run (an `EveryCaller` question, a cap prompt) and cancels them: those sessions ended with that
+/// core, so no approvable question is left that would do nothing. An agent's question stays: the
+/// agent retries with its token.
 #[tokio::test] // spec: CORE-157, APP-044, ARCH-055
 async fn a_core_restart_cancels_the_apps_pending_questions() {
     let env = TestEnv::new();
@@ -5378,12 +5371,11 @@ async fn a_core_restart_cancels_the_apps_pending_questions() {
     states.close();
 }
 
-/// FR1 (the coordinator's ruling on audit L-2): a whole asset restored under a new id gets no
-/// redirect from its old id when old refs to that id already reach another live asset (another
-/// creation UUID): the crane moved to `chr_heron` (redirect crane → heron), then another asset
-/// trashed under the crane's name is restored as `chr_origami`. Refs to the crane still reach
-/// the heron, no crane → origami redirect is added, the restore goes through with its
-/// `asset_id` set, and a warning says so.
+/// A whole asset restored under a new id gets no redirect from its old id when old refs to that
+/// id already reach another live asset (another creation UUID): the crane moved to `chr_heron`
+/// (redirect crane → heron), then another asset trashed under the crane's name is restored as
+/// `chr_origami`. Refs to the crane still reach the heron, no crane → origami redirect is added,
+/// the restore goes through with its `asset_id` set, and a warning says so.
 #[tokio::test] // spec: ARCH-125, CORE-037, CORE-154
 async fn restore_to_never_takes_over_refs_that_reach_another_asset() {
     const HERON: &str = "chr_heron";
@@ -5462,13 +5454,13 @@ async fn restore_to_never_takes_over_refs_that_reach_another_asset() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 11, audit fix round 2 (re-check RL-1, RL-2).
+// Legacy assets, and app questions around a core's start.
 // ---------------------------------------------------------------------------------------------
 
-/// Re-check RL-2: FR1 also holds between two legacy assets (no `creation_uuid`): a live end at
-/// another folder counts as another asset unless both creation UUIDs are present and equal. A
-/// legacy asset restored under a new id gets no redirect from its old id when old refs to that
-/// id already reach another live legacy asset, and a warning says so.
+/// Two legacy assets (no `creation_uuid`) are told apart by their folders: a live end at another
+/// folder counts as another asset unless both creation UUIDs are present and equal. A legacy
+/// asset restored under a new id gets no redirect from its old id when old refs to that id
+/// already reach another live legacy asset, and a warning says so.
 #[tokio::test] // spec: ARCH-125, CORE-037, CORE-047
 async fn restore_to_between_legacy_assets_never_takes_over_refs() {
     const HERON: &str = "chr_heron";
@@ -5569,9 +5561,9 @@ fn ui_request(scope_ws: &str, key: &str) -> lil_core::confirm::ConfirmRequest {
     }
 }
 
-/// Re-check RL-1: an app's question made in a workspace the new core never `load`s (not the
-/// default) is cancelled the first time this core sees it: by a list, or by the app's retry
-/// with its key (`confirm.expired`, cancelled).
+/// An app's question made in a workspace the new core never `load`s (not the default) is
+/// cancelled the first time this core sees it: by a list, or by the app's retry with its key
+/// (`confirm.expired`, cancelled).
 #[tokio::test] // spec: CORE-157, APP-044
 async fn an_earlier_runs_app_question_in_another_workspace_ends_when_first_seen() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -5647,8 +5639,8 @@ async fn an_earlier_runs_app_question_in_another_workspace_ends_when_first_seen(
     fx.shutdown().await;
 }
 
-/// Re-check RL-1: a question an app makes while the core starts (its row written before the
-/// workspace's `load` reads the table, not yet tracked) is this run's, and `load` keeps it.
+/// A question an app makes while the core starts (its row written before the workspace's `load`
+/// reads the table, not yet tracked) is this run's, and `load` keeps it.
 #[tokio::test] // spec: CORE-157, APP-044
 async fn an_app_question_made_while_the_core_starts_survives_load() {
     let env = TestEnv::new();
@@ -5676,9 +5668,9 @@ async fn an_app_question_made_while_the_core_starts_survives_load() {
     states.close();
 }
 
-/// Re-check 2 RL2-1: a question an app makes in this run after the wall clock was moved back
-/// (so its creation time is before this core's start) is this run's: this core tracks it, so a
-/// list keeps it pending and it can be approved.
+/// A question an app makes in this run after the wall clock was moved back (so its creation time
+/// is before this core's start) is this run's: this core tracks it, so a list keeps it pending
+/// and it can be approved.
 #[tokio::test] // spec: CORE-157, APP-044
 async fn an_app_question_made_after_the_clock_moved_back_survives_a_list() {
     let env = TestEnv::new();
@@ -5842,8 +5834,8 @@ async fn to_is_refused_for_a_replaced_list() {
     fx.shutdown().await;
 }
 
-/// Review L-1: a sealed folder the manifest records nowhere (an unrecorded seal) is no version,
-/// so `asset.trash`'s confirmation leaves it out of `facts.versions`.
+/// A sealed folder the manifest records nowhere (an unrecorded seal) is no version, so
+/// `asset.trash`'s confirmation leaves it out of `facts.versions`.
 #[tokio::test] // spec: CORE-157, CORE-038
 async fn asset_trash_facts_leave_out_an_unrecorded_sealed_folder() {
     let (fx, _fake) = AssetFx::faked(lamp_uses_crane).await;

@@ -1036,7 +1036,7 @@ async fn a_stale_index_row_never_decides() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, CORE-047 (T8 I1, probe P8)
+#[tokio::test] // spec: CORE-154, CORE-047
 async fn a_copy_with_a_hand_edited_uuid_is_a_copy_of_its_live_original() {
     // Only the copy's manifest changes (its creation UUID, by hand): it is then alone with its
     // UUID, but the place its manifest names is a live folder, so it is no move (CORE-154:
@@ -1073,7 +1073,7 @@ async fn a_copy_with_a_hand_edited_uuid_is_a_copy_of_its_live_original() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 I1, probe P8b)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn an_original_that_leaves_never_sends_its_refs_to_a_copy() {
     let fx = Fx::with(crane_copied);
     hand_edit(&asset_dir(&fx.ws, COPY), |m| {
@@ -1102,7 +1102,7 @@ async fn an_original_that_leaves_never_sends_its_refs_to_a_copy() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 I1, probe P10)
+#[tokio::test] // spec: CORE-154
 async fn make_independent_refuses_the_original_of_a_clear_copy() {
     let fx = Fx::with(crane_copied);
     let crane_bytes = std::fs::read(manifest_in(&asset_dir(&fx.ws, CRANE))).unwrap();
@@ -1124,7 +1124,7 @@ async fn make_independent_refuses_the_original_of_a_clear_copy() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, CORE-038 (T8 I2, probe P13)
+#[tokio::test] // spec: CORE-154, CORE-038
 async fn an_accepted_move_leaves_no_ghost_across_reconciles_and_a_restart() {
     let fx = Fx::with(|_| {});
     fx.open().await.index.ready().await;
@@ -1149,7 +1149,7 @@ async fn an_accepted_move_leaves_no_ghost_across_reconciles_and_a_restart() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-038, CORE-154 (T8 I2)
+#[tokio::test] // spec: CORE-038, CORE-154
 async fn a_folder_gone_with_its_uuid_nowhere_stays_missing() {
     // No live folder holds the crane's creation UUID: it is lost, not moved, and stays listed
     // with its files `missing` and the advice to put it back.
@@ -1177,7 +1177,7 @@ async fn a_folder_gone_with_its_uuid_nowhere_stays_missing() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 M1, probe P5)
+#[tokio::test] // spec: CORE-154
 async fn a_move_into_a_project_folder_spelled_by_case_is_listed_there() {
     let fx = Fx::with(|ws| {
         write_file(
@@ -1201,7 +1201,7 @@ async fn a_move_into_a_project_folder_spelled_by_case_is_listed_there() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 M3, probe P14)
+#[tokio::test] // spec: CORE-154
 async fn concurrent_repairs_of_one_uuid_group_never_both_succeed() {
     // Both folders agree: either may be made independent, but only one of them.
     let fx = Fx::with(|ws| {
@@ -1233,7 +1233,7 @@ async fn concurrent_repairs_of_one_uuid_group_never_both_succeed() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 M5)
+#[tokio::test] // spec: CORE-154
 async fn accept_move_right_after_an_outside_rename_looks_at_the_disk() {
     // The folder is renamed while the core runs and the move accepted before any rescan saw it
     // (the watcher here never applies a change): the old folder's row still looks live in the
@@ -1274,7 +1274,7 @@ async fn the_index_judges_a_manifest_edited_alone_again() {
     index.reconcile(Scope::All).await.expect("a reconcile");
     let crane = index.asset(P, CRANE).await.unwrap().unwrap();
     assert!(crane.repair.is_none() && !crane.needs_repair, "{crane:?}");
-    // Alone with its UUID now, but naming the live crane: a copy of it (T8 I1).
+    // Alone with its UUID now, but naming the live crane: a copy of it.
     assert_eq!(
         kind(index.asset(P, COPY).await.unwrap()).as_deref(),
         Some("copy")
@@ -1286,7 +1286,7 @@ async fn the_index_judges_a_manifest_edited_alone_again() {
     }
 }
 
-#[tokio::test] // spec: CORE-154 (T8 M5)
+#[tokio::test] // spec: CORE-154
 async fn a_case_only_rename_beside_a_copy_adds_no_folder_to_the_index() {
     // The original renamed by case only (`invalid`), and a copy of it with a UUID of its own
     // (`copy` of the original's live folder). The original's manifest then changes while the
@@ -1339,15 +1339,15 @@ async fn a_redirects_file_that_doesnt_parse_stops_accept_move_before_any_write()
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 M5, R3)
+#[tokio::test] // spec: CORE-154
 async fn a_repair_looks_at_the_place_a_manifest_names_on_disk() {
     // A copy with a UUID of its own is a copy of the live crane. The crane then leaves the
     // workspace while the core runs, unseen (the watcher here never applies a change): the
     // index still has it live. The tool refuses either way (`repair.not_needed`: a copy, or
     // `invalid`), so this guards what the index shows after the call, not the tool's decision:
     // the repair reconciles the place the copy's manifest names, so afterwards the index shows
-    // the crane gone and the copy `invalid` (another asset held that place, T8 round 2), not
-    // still a `copy` of a folder that is no longer there. Nothing is written.
+    // the crane gone and the copy `invalid` (another asset held that place), not still a `copy`
+    // of a folder that is no longer there. Nothing is written.
     let fx = Fx::with_idle_watcher(|ws| {
         crane_copied(ws);
         hand_edit(&asset_dir(ws, COPY), |m| {
@@ -1362,7 +1362,7 @@ async fn a_repair_looks_at_the_place_a_manifest_names_on_disk() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 round 2 ruling)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn a_copy_whose_original_left_outside_is_invalid_not_moved() {
     // A copy with a UUID of its own; its original's folder then leaves the workspace outside
     // the suite. The index keeps the original as `missing` (its UUID lives nowhere), so it
@@ -1406,7 +1406,7 @@ async fn a_copy_whose_original_left_outside_is_invalid_not_moved() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 round 2 ruling: the genuine move is unchanged)
+#[tokio::test] // spec: CORE-154
 async fn a_genuine_move_seen_while_the_core_runs_is_still_moved() {
     // The old place's row is still indexed (missing) when the move is judged, and holds the
     // same UUID: it is a move.
@@ -1463,7 +1463,7 @@ impl Probe for DenyProbe {
     }
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 R1)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn an_unreadable_original_is_never_dropped_nor_its_copy_a_move() {
     // The crane beside a plain copy (same UUID). The crane's folder then can't be listed: the
     // index marks its files `missing`, but "can't read" is not "gone", so its rows stay, and
@@ -1484,7 +1484,7 @@ async fn an_unreadable_original_is_never_dropped_nor_its_copy_a_move() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 R1, part 2)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn accept_move_refuses_while_the_old_folder_is_on_disk_whatever_the_index_says() {
     // The index believes the crane gone (its folder can't be listed, so its files are
     // `missing`; the row is kept, with the copy's UUID): the copy reads `moved`. The crane's
@@ -1551,7 +1551,7 @@ impl Probe for PathDenyProbe {
     }
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 R2-1, M-a, M-b)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn accept_move_refuses_when_the_old_assets_folder_cant_be_listed() {
     // The crane copied into another project. The old project's `assets` folder and the
     // crane's own can't be listed: the index keeps the crane as a gone row with the copy's
@@ -1596,7 +1596,7 @@ async fn accept_move_refuses_when_the_old_assets_folder_cant_be_listed() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 M-b)
+#[tokio::test] // spec: CORE-154
 async fn accept_move_says_what_to_do_about_a_file_at_the_old_place() {
     // A genuine move, but a file now sits at the old folder's name: refused, naming the file
     // and what to do; once it is removed, the same call goes ahead.
@@ -1659,7 +1659,7 @@ async fn two_claimants_are_refused(fx: &Fx, a: &str, b: &str) {
     assert!(fx.redirects().is_none(), "no redirect from the crane");
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 A-H1, warm)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn two_folders_claiming_one_old_place_are_neither_moved_warm() {
     // The crane (its UUID) renamed to chr_origami; a new asset (another UUID) made at the
     // crane's name, then renamed too, to chr_xenon. Both name the crane's place: neither is a
@@ -1686,7 +1686,7 @@ async fn two_folders_claiming_one_old_place_are_neither_moved_warm() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 A-H1, cold)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn two_folders_claiming_one_old_place_are_neither_moved_cold() {
     // Both renames happened while no core ran: a cold rebuild has no gone row at all.
     let fx = Fx::with(|ws| {
@@ -1700,7 +1700,7 @@ async fn two_folders_claiming_one_old_place_are_neither_moved_cold() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 A-H1, part 3)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn accept_move_never_redirects_an_old_place_to_another_asset() {
     // The crane is renamed to chr_xenon and the move accepted (crane -> xenon). Then a folder
     // of another asset that names the crane's place appears (restored from a backup, say): the
@@ -1737,7 +1737,7 @@ async fn accept_move_never_redirects_an_old_place_to_another_asset() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 A-L2)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn accept_move_warns_when_the_folder_takes_a_redirected_name() {
     // crane -> origami accepted; the folder renamed back to the crane's name: accepting that
     // makes old refs to the crane reach it again, and the call says so (ARCH-125).
@@ -1795,7 +1795,7 @@ impl Probe for FlipProbe {
     }
 }
 
-#[tokio::test] // spec: CORE-154 (T8 A-L3)
+#[tokio::test] // spec: CORE-154
 async fn a_repair_never_decides_under_the_lock_of_a_uuid_the_folder_no_longer_has() {
     // The copy's creation UUID changes between every two looks (an outside editor that never
     // stops): the lock taken for the first look's UUID never covers the second look, so the
@@ -1816,7 +1816,7 @@ async fn a_repair_never_decides_under_the_lock_of_a_uuid_the_folder_no_longer_ha
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 A-H1, part 2)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn the_evidence_of_another_asset_at_an_old_place_is_kept() {
     // As in the warm case, then chr_xenon (the second asset that lived at the crane's name)
     // leaves the workspace. chr_origami is the only folder naming the crane's place now, but the
@@ -1864,7 +1864,7 @@ async fn claimant_is_refused(fx: &Fx, asset: &str, others: &[&str]) {
 const LAMP_OLD: &str = "prop_lamp_old";
 const LAMP_NEW: &str = "prop_lamp_new";
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 A-RM1, warm)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn a_new_asset_at_a_moved_and_copied_name_is_no_move_warm() {
     // The crane (its UUID) is copied and renamed outside: a duplicate pair, both naming the
     // crane. A new asset (another UUID) made at the crane's name is then renamed away too: it
@@ -1888,7 +1888,7 @@ async fn a_new_asset_at_a_moved_and_copied_name_is_no_move_warm() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125 (T8 A-RM1, cold)
+#[tokio::test] // spec: CORE-154, ARCH-125
 async fn a_new_asset_at_a_moved_and_copied_name_is_no_move_cold() {
     let fx = Fx::with(|ws| {
         outside_copy(&asset_dir(ws, CRANE), &asset_dir(ws, COPY));
@@ -1902,7 +1902,7 @@ async fn a_new_asset_at_a_moved_and_copied_name_is_no_move_cold() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, CORE-047, ARCH-125 (T8 A-RM1, warm)
+#[tokio::test] // spec: CORE-154, CORE-047, ARCH-125
 async fn a_new_asset_at_a_legacy_assets_old_name_is_no_move_warm() {
     // The lamp (a legacy manifest, no UUID) is renamed outside; a new asset (a UUID) made at
     // the lamp's name is renamed away too. The legacy folder still names that place: another
@@ -1925,7 +1925,7 @@ async fn a_new_asset_at_a_legacy_assets_old_name_is_no_move_warm() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, CORE-047, ARCH-125 (T8 A-RM1, cold)
+#[tokio::test] // spec: CORE-154, CORE-047, ARCH-125
 async fn a_new_asset_at_a_legacy_assets_old_name_is_no_move_cold() {
     let fx = Fx::with(|ws| {
         outside_rename(&asset_dir(ws, LAMP), &asset_dir(ws, LAMP_OLD));
@@ -1938,7 +1938,7 @@ async fn a_new_asset_at_a_legacy_assets_old_name_is_no_move_cold() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125, CORE-157 (T8 A-RM2)
+#[tokio::test] // spec: CORE-154, ARCH-125, CORE-157
 async fn accept_move_never_redirects_a_trashed_assets_old_name() {
     // crane -> xenon accepted, then xenon trashed: old refs to the crane answer `asset.trashed`.
     // A folder of another asset naming the crane then appears: accepting it would send those
@@ -1992,7 +1992,7 @@ async fn accept_move_never_redirects_a_trashed_assets_old_name() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154 (T8 A-RL1)
+#[tokio::test] // spec: CORE-154
 async fn the_claimants_refusal_reads_right_and_suggests_only_valid_names() {
     // Three claimants of the crane's place, one naming it by case only (`Chr_Paper_Crane`):
     // each refusal names the other two in a sentence that reads right for several, and never
@@ -2042,7 +2042,7 @@ async fn the_claimants_refusal_reads_right_and_suggests_only_valid_names() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, ARCH-125, CORE-157 (T8 A-R2M1)
+#[tokio::test] // spec: CORE-154, ARCH-125, CORE-157
 async fn accept_move_never_takes_over_a_name_trashed_with_no_redirect() {
     // The crane, never moved, is trashed through the suite: old refs to it answer
     // `asset.trashed`. A folder of another asset naming the crane then appears: no folder, row
@@ -2094,7 +2094,7 @@ async fn accept_move_never_takes_over_a_name_trashed_with_no_redirect() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-154, CORE-047, ARCH-125 (T8 A-R2L1)
+#[tokio::test] // spec: CORE-154, CORE-047, ARCH-125
 async fn a_claimant_whose_manifest_breaks_still_counts() {
     // chr_origami and chr_xenon (another asset) both name the crane: neither is a move. Then
     // xenon's manifest is broken by hand: the index keeps its last place and UUID, so it still
@@ -2144,7 +2144,7 @@ async fn both_orphans(fx: &Fx) -> (Vec<String>, Value) {
     (walked, fx.status().await["orphans"].clone())
 }
 
-#[tokio::test] // spec: CORE-038, CORE-154 (final review A I-1)
+#[tokio::test] // spec: CORE-038, CORE-154
 async fn a_renamed_folders_runs_and_versions_are_no_orphans() {
     // The folder keeps its manifest's name (`chr_paper_crane.manifest.json`), which records its
     // runs and its sealed `v1.0.0`: the store's walk finds that manifest as the index does.
@@ -2155,7 +2155,7 @@ async fn a_renamed_folders_runs_and_versions_are_no_orphans() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-038, CORE-154 (final review A I-1)
+#[tokio::test] // spec: CORE-038, CORE-154
 async fn a_copied_folders_runs_and_versions_are_no_orphans() {
     let fx = Fx::with(crane_copied);
     let (walked, status) = both_orphans(&fx).await;

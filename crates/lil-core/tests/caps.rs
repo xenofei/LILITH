@@ -1623,7 +1623,7 @@ async fn inline_settle_writes_the_line_before_settling() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")] // spec: CORE-088, QA1 I5
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-088
 async fn node_install_settles_its_reservation_once() {
     let fake = FakeComfy::start();
     let env = TestEnv::new();
@@ -1714,8 +1714,8 @@ async fn invalid_cap_fails_closed_and_is_reported() {
     );
 }
 
-/// Checkpoint A M4: caps are read at each use, so a hand edit that makes an invalid cap valid
-/// again counts at once, and `caps` says so with `{kind: "invalid", caps: []}`.
+/// Caps are read at each use, so a hand edit that makes an invalid cap valid again counts at
+/// once, and `caps` says so with `{kind: "invalid", caps: []}`.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-085, ARCH-056
 async fn a_hand_fixed_cap_says_the_invalid_caps_cleared() {
     let rig = Rig::new("[money]\ndisplay_currency = \"USD\"\n[caps]\nmonthly = \"ten\"\n");
@@ -2122,7 +2122,7 @@ fn ui_cap_prompt_is_cancelled_when_its_app_closes() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: allow-once is bound to what you saw (I1), and the review's Minors.
+// Allow-once is bound to what you saw, and the caps fail closed.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-091, CORE-087
@@ -2302,7 +2302,7 @@ async fn a_caps_that_is_not_a_table_fails_closed() {
 
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-081, CORE-085, CORE-086
 async fn a_month_keeps_its_spend_across_currencies() {
-    // M3: 9 USD settled, then the display currency becomes EUR with a monthly cap of 10.
+    // 9 USD settled, then the display currency becomes EUR with a monthly cap of 10.
     let rig = Rig::new(MONTHLY_10);
     let rv = rig.reserved("9", "c_usd").await;
     rig.caps.settle(&rv, None, true).await.unwrap();
@@ -2326,8 +2326,8 @@ async fn a_month_keeps_its_spend_across_currencies() {
     assert_eq!(rig.caps.check(&one).await.unwrap(), CapCheck::Within);
     assert_eq!(rig.row("monthly").await.settled, "8.1");
 
-    // M4: with caps off and no rate, a foreign-currency call is still reserved, in its own
-    // currency; a cap set later counts it, converted, or as exceeded without a rate.
+    // With caps off and no rate, a foreign-currency call is still reserved, in its own currency;
+    // a cap set later counts it, converted, or as exceeded without a rate.
     let off = Rig::new("");
     let eur = external("fakeprov", "4", "EUR", BillingBasis::Payg);
     let ReserveOutcome::Reserved(rv) = off
@@ -2604,7 +2604,7 @@ async fn caps_set_over_a_caps_that_is_not_a_table_is_a_clear_error() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ruling P3-R33: cap repair fails closed (final review I3, M5).
+// Ruling P3-R33: cap repair fails closed.
 // ---------------------------------------------------------------------------------------------
 
 impl Rig {

@@ -1018,7 +1018,7 @@ async fn network_nodes_are_not_refused() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1 (task-13-review.md): I1, I2, M1-M4.
+// Outside prompts, the model inventory and the command line at their edges.
 // ---------------------------------------------------------------------------------------------
 
 /// A graph with one partner node, and object info that marks it.
@@ -1302,7 +1302,7 @@ fn secret_looking_command_line_values_are_blanked() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 2 (task-13-rereview.md): T1, N1.
+// Outside prompts ComfyUI doesn't know, forgets, or gives an unsafe id.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-057, CORE-093
@@ -2018,8 +2018,7 @@ async fn quiet_restarts_keep_the_rollback_capture() {
     assert_eq!(changes[0].from.as_deref(), Some("1.0.0"));
 
     // A capture taken before the first GPU reading has no driver: the first known driver is
-    // stored as a new row, so a driver update after it is recorded (plan 4a ruling, fix
-    // round 2).
+    // stored as a new row, so a driver update after it is recorded (plan 4a ruling).
     let engine = "driver-test";
     let at = |driver: Value, free: i64| capture("1.1.0", driver, free);
     let unknown = at(Value::Null, 100);

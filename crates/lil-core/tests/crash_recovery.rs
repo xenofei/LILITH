@@ -614,7 +614,7 @@ fn missing(pipe: &mut RawPipe) -> Vec<String> {
         .collect()
 }
 
-#[test] // spec: ARCH-079, CORE-038, CORE-005 (ruling Q25)
+#[test] // spec: ARCH-079, CORE-038, CORE-005
 fn files_gone_while_no_core_ran_are_missing_after_a_cold_rebuild() {
     let env = TestEnv::with_label("Ünïcödé space");
     let ws = default_workspace(&env, "cold missing");
@@ -707,7 +707,7 @@ fn outside_remove_tree(path: &Path) {
     std::fs::remove_dir_all(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
-#[test] // spec: CORE-032, ARCH-079, CORE-038 (ruling Q28)
+#[test] // spec: CORE-032, ARCH-079, CORE-038
 fn a_fresh_clone_without_candidates_has_nothing_missing() {
     let env = TestEnv::with_label("Ünïcödé space");
     let ws = default_workspace(&env, "fresh clone");
@@ -895,7 +895,7 @@ fn legacy_conflict_copies_are_left_alone_and_not_indexed() {
 /// A real core killed right after an engine job's `submitting` is persisted (fail point
 /// `jobs.after_submitting`, CORE-120): the next core marks the job `interrupted`, or
 /// `interrupted_unknown` when it has external side effects, and its handler never runs again
-/// (ARCH-022, QA-007, M8 of the Task 8 review).
+/// (ARCH-022, QA-007).
 #[test] // spec: ARCH-022, QA-007, QA-055, CORE-120
 fn crash_after_submitting_interrupts_the_job_and_never_reruns_it() {
     for (external, status, substatus) in [

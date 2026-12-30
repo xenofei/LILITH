@@ -1062,10 +1062,10 @@ async fn shareable_bundle_holds_no_profile_path_confirmation_or_event_log() {
     );
 }
 
-/// The re-review's path cases (the shared path rule's), and the later "cut when unsure" ones,
-/// in neutral words of the same shape: a name in any folder of a path, or after a path's end
-/// where it can't be told, is gone from the shareable bundle, from every source a test can
-/// write. Each case names the words that must be gone.
+/// The shared path rule's cases, and the later "cut when unsure" ones, in neutral words of the same
+/// shape: a name in any folder of a path, or after a path's end where it can't be told, is gone
+/// from the shareable bundle, from every source a test can write. Each case names the words that
+/// must be gone.
 #[tokio::test] // spec: ARCH-121, QA-084
 async fn shareable_bundle_holds_no_folder_or_user_name_of_any_path() {
     let t = TestEnv::new();
@@ -1077,7 +1077,7 @@ async fn shareable_bundle_holds_no_folder_or_user_name_of_any_path() {
         // The stale git lock's outside paths.
         (UNC_LOCK, &["someone"]),
         (DRIVE_LOCK, &["Secret"]),
-        // The re-review's six.
+        // Names within a path, however the path meets the words around it.
         (
             r"cannot open D:\Clients\Sample.Folder Bravo\x.png now",
             &["Sample.Folder", "Bravo"],

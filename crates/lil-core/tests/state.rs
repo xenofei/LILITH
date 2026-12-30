@@ -51,7 +51,7 @@ fn known() -> i64 {
     i64::try_from(SUITE_MIGRATIONS.len()).expect("fits i64")
 }
 
-/// Opens `path` read-only, outside the core (ruling P8).
+/// Opens `path` read-only, outside the core.
 fn read_only(path: &Path) -> Connection {
     Connection::open_with_flags(
         path,

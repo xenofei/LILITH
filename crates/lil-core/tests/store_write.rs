@@ -154,7 +154,7 @@ fn conflict_without_backup(result: Result<impl std::fmt::Debug, StoreError>, rel
     }
 }
 
-/// The conflict of a cloud-only placeholder (ruling Q11).
+/// The conflict of a cloud-only placeholder.
 fn cloud_only_conflict(result: Result<impl std::fmt::Debug, StoreError>, rel: &str) {
     let Err(e) = result else {
         panic!("expected a cloud-only conflict, got {result:?}");
@@ -1317,7 +1317,7 @@ async fn invalid_manifest_is_needs_repair_and_untouched() {
     );
     assert_eq!(ws.read(rel), b"{ not json");
 
-    // A push onto a value that isn't a list (ruling Q5) is needs-repair too, and not written.
+    // A push onto a value that isn't a list is needs-repair too, and not written.
     let text = b"{\n  \"asset_id\": \"a\",\n  \"human_edits\": \"oops\"\n}\n";
     write_file(&ws.file(rel), text);
     let result = store
@@ -1339,8 +1339,7 @@ async fn invalid_manifest_is_needs_repair_and_untouched() {
 }
 
 /// An edit of a manifest that isn't there (a folder just trashed), which leaves it empty,
-/// writes nothing and makes no folder; a first write of a new manifest still writes it (final
-/// review A M-2).
+/// writes nothing and makes no folder; a first write of a new manifest still writes it.
 #[tokio::test(start_paused = true)] // spec: ARCH-074, CORE-047
 async fn an_edit_that_leaves_a_missing_manifest_empty_writes_nothing() {
     let ws = workspace();
@@ -1841,7 +1840,7 @@ fn idempotency_prune_uses_its_index() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Review fixes (Task 6 fix round 1).
+// Swaps that stop midway, short names, and other spellings of a path.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)] // spec: ARCH-074
@@ -2171,7 +2170,7 @@ async fn unchecked_backup_is_named_and_left_for_recovery() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Review fixes (Task 6 fix round 2, ruling Q14).
+// Links, junctions, read-only targets and spellings by case at a write's target.
 // ---------------------------------------------------------------------------------------------
 
 /// A file symbolic link at `link` to `target`, or `None` where this account may not create one
@@ -2595,9 +2594,8 @@ async fn recovery_never_deletes_a_backup_that_changed_after_its_hash() {
 
 #[tokio::test(start_paused = true)] // spec: ARCH-002, CORE-040
 async fn a_linked_folder_above_the_target_is_refused_for_every_write() {
-    // Minor 3 of the plan-2b review: plain writes, edits and manifest edits check every
-    // folder on the way, as imports and sign-offs do, so a junction under the workspace never
-    // lets a write land outside it.
+    // Plain writes, edits and manifest edits check every folder on the way, as imports and
+    // sign-offs do, so a junction under the workspace never lets a write land outside it.
     let ws = workspace();
     let outside = ws.root.parent().unwrap().join("outside-target");
     write_file(&outside.join("progress.md"), b"# Progress\n\n## Done\n");
@@ -2731,9 +2729,9 @@ async fn writes_resolve_short_alias_lock_entries() {
         .unwrap();
 }
 
-/// Task 21 fix 1 (M-1): a `locks` entry whose component ends in a dot or a space locks what
-/// Win32 opens by that name (the name without them), as a file entry and as a folder entry
-/// above a new file. An unlocked sibling is written as before.
+/// A `locks` entry whose component ends in a dot or a space locks what Win32 opens by that name
+/// (the name without them), as a file entry and as a folder entry above a new file. An unlocked
+/// sibling is written as before.
 #[tokio::test(start_paused = true)] // spec: CORE-035
 async fn a_lock_with_a_trailing_dot_or_space_still_locks() {
     use serde_json::json;
@@ -2789,8 +2787,8 @@ async fn a_lock_with_a_trailing_dot_or_space_still_locks() {
     assert_eq!(ws.read(&sibling), b"other");
 }
 
-/// Final review A (Task 21 M-4): a `locks` entry written with `\` or with `.` components locks
-/// the file it names; one with a `..` component stays skipped.
+/// A `locks` entry written with `\` or with `.` components locks the file it names; one with a
+/// `..` component stays skipped.
 #[tokio::test(start_paused = true)] // spec: CORE-035
 async fn a_lock_with_backslashes_or_dot_components_still_locks() {
     use serde_json::json;
@@ -3422,7 +3420,7 @@ async fn doctor_still_writes_its_settings_file() {
 
 /// The real probe, except that the long form of a path maps the made-up 8.3 short names
 /// `INSTR~1.MD` to `CLAUDE.md` and `INSTR~1` to `.claude` in any component, as Windows would
-/// for the short names of an existing `CLAUDE.md` and `.claude` (I-3).
+/// for the short names of an existing `CLAUDE.md` and `.claude`.
 #[derive(Debug)]
 struct InstructionShortProbe;
 
@@ -3452,13 +3450,13 @@ impl Probe for InstructionShortProbe {
     }
 }
 
-/// The store with [`InstructionShortProbe`] over `ws` (I-3).
+/// The store with [`InstructionShortProbe`] over `ws`.
 fn short_store(ws: &Ws) -> Arc<Store> {
     ws.store_with_probe(FailPoints::none(), Arc::new(InstructionShortProbe))
 }
 
-// Each writer's long-form check (I-3): a short name whose long form is an instruction name is
-// refused for `Writer::Other`, naming the path as given, though the name itself passes.
+// Each writer's long-form check: a short name whose long form is an instruction name is refused
+// for `Writer::Other`, naming the path as given, though the name itself passes.
 
 #[tokio::test(start_paused = true)] // spec: CORE-040
 async fn write_refuses_a_short_name_of_an_instruction_folder() {
@@ -3565,8 +3563,8 @@ async fn stage_copy_refuses_a_short_name_of_an_instruction_file() {
     assert!(!handle.dir.join("INSTR~1.MD").exists());
 }
 
-// The store's own working names (audit H-1): a temp, backup or conflict-copy name whose target
-// is an instruction name counts as one, and recovery never restores a backup onto one.
+// The store's own working names: a temp, backup or conflict-copy name whose target is an
+// instruction name counts as one, and recovery never restores a backup onto one.
 
 /// Store-shaped names standing for an instruction name: the backup recovery restores, the
 /// legacy backup, a temp, a conflict copy, and a backup of a backup.
@@ -3667,8 +3665,8 @@ async fn recover_sets_aside_a_loose_backup_under_a_short_name_of_an_instruction_
     );
 }
 
-/// Backup names whose target ends in a space or a dot, which Win32 opens without them (audit
-/// H-2): `CLAUDE.md `, `AGENTS.md.`, `.mcp.json. `, and a backup of such a backup.
+/// Backup names whose target ends in a space or a dot, which Win32 opens without them:
+/// `CLAUDE.md `, `AGENTS.md.`, `.mcp.json. `, and a backup of such a backup.
 const TRAILING_SHAPED: [(&str, &str); 4] = [
     (".CLAUDE.md .lil-bak-1-1", "CLAUDE.md "),
     (".AGENTS.md..lil-bak-1-2", "AGENTS.md."),
@@ -3693,9 +3691,9 @@ async fn agent_writes_of_store_names_for_trailing_spellings_are_refused() {
     }
 }
 
-/// Recovery restores a loose backup only onto a target the store would write (audit H-2):
-/// one whose target ends in a space or a dot is set aside, never restored or deleted, whether
-/// it names an instruction file or `kite.png `; an ordinary one is restored.
+/// Recovery restores a loose backup only onto a target the store would write: one whose target
+/// ends in a space or a dot is set aside, never restored or deleted, whether it names an
+/// instruction file or `kite.png `; an ordinary one is restored.
 #[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
 async fn recover_sets_aside_a_loose_backup_whose_target_the_store_would_not_write() {
     let ws = workspace();
@@ -3744,7 +3742,7 @@ async fn recover_sets_aside_a_loose_backup_whose_target_the_store_would_not_writ
 }
 
 // ---------------------------------------------------------------------------------------------
-// suite.toml (plan 2b carry, final review 91).
+// suite.toml.
 // ---------------------------------------------------------------------------------------------
 
 /// The first `suite.toml` is created with `move_new`, and the fail point `store.replace` comes

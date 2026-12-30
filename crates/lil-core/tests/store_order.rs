@@ -390,8 +390,8 @@ async fn a_failed_signoff_commit_still_lists_the_sealed_version() {
 
 #[tokio::test(start_paused = true)] // spec: ARCH-075, CORE-020
 async fn failures_after_the_manifest_edit_are_warnings_and_every_step_still_runs() {
-    // Ruling Q31: once the manifest records the operation, the jobs line, `progress.md`, the
-    // index and the fail points between them are best-effort.
+    // Ruling P2b-R31: once the manifest records the operation, the jobs line, `progress.md`,
+    // the index and the fail points between them are best-effort.
     for point in [
         "store.after_manifest",
         "store.after_jobs_log",

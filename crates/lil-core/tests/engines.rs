@@ -1114,7 +1114,7 @@ fn client_refuses_non_loopback_urls() {
 }
 
 /// A "ComfyUI" on 127.0.0.1 that answers every request with a 307 to a listener on
-/// 127.0.0.2: the client must not follow it (I1), so nothing reaches the second listener.
+/// 127.0.0.2: the client must not follow it, so nothing reaches the second listener.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-068
 async fn client_never_follows_a_redirect() {
     use std::io::{Read as _, Write as _};
@@ -1745,7 +1745,7 @@ async fn a_cancelled_install_records_cancelled_usage() {
 }
 
 /// An attached ComfyUI that a new process serves was restarted: `restart_needed` clears. A
-/// failed request on the way clears nothing (ruling on N2 of the Task 11 re-review).
+/// failed request on the way clears nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-131, ARCH-064
 async fn restart_needed_clears_when_another_process_serves_the_attached_engine() {
     let env = TestEnv::new();
@@ -1791,7 +1791,7 @@ async fn restart_needed_clears_when_another_process_serves_the_attached_engine()
 }
 
 /// The jobs hold the GPU scheduler, which holds the engines; the engines hold the jobs only
-/// weakly, so dropping the core's handles ends an owned engine (review M4).
+/// weakly, so dropping the core's handles ends an owned engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-064
 async fn engines_and_jobs_form_no_cycle() {
     let env = TestEnv::new();
@@ -1988,8 +1988,7 @@ async fn an_unload_that_never_answers_ends_as_failed() {
     }
 }
 
-/// The Task 9 carry: ComfyUI's models folder is measured with the workspace, and both sizes
-/// appear together.
+/// ComfyUI's models folder is measured with the workspace, and both sizes appear together.
 #[test] // spec: CORE-059, CORE-061
 fn models_folder_size_reaches_the_snapshot() {
     let env = TestEnv::new();
@@ -2054,9 +2053,9 @@ async fn a_hanging_start(name: &str) -> (Rig, Arc<Engines>, PathBuf, u32, Start)
     (rig, engines, root, pid, start)
 }
 
-/// QA1 M12: `engines.stop` during an owned start that hangs cancels the start instead of
-/// waiting up to its 600 s timeout. The start fails with `comfyui.start_failed`, its process
-/// is gone, and the engine is stopped.
+/// `engines.stop` during an owned start that hangs cancels the start instead of waiting up to
+/// its 600 s timeout. The start fails with `comfyui.start_failed`, its process is gone, and the
+/// engine is stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-064
 async fn stop_cancels_a_start_in_progress() {
     let (_rig, engines, _root, pid, start) = a_hanging_start("comfy-hang-stop").await;
@@ -2078,8 +2077,8 @@ async fn stop_cancels_a_start_in_progress() {
     assert!(engines.engine_pids(EngineKind::ComfyUi).is_empty());
 }
 
-/// QA1 M12 for `engines.restart`: it cancels a start that hangs, then starts the engine again
-/// (here one that answers), without waiting for the first start's timeout.
+/// `engines.restart` cancels a start that hangs, then starts the engine again (here one that
+/// answers), without waiting for the first start's timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-064
 async fn restart_cancels_a_start_in_progress() {
     let (_rig, engines, root, pid, start) = a_hanging_start("comfy-hang-restart").await;
@@ -2102,9 +2101,9 @@ async fn restart_cancels_a_start_in_progress() {
     engines.stop(EngineKind::ComfyUi).await.unwrap();
 }
 
-/// Checkpoint A I5: `job.cancel` of a `comfy.prompt` job whose attempt waits for an owned
-/// autostart that hangs ends the job `cancelled` at once, instead of after the start's 600 s
-/// timeout. The start is the engine's and goes on; `engines.stop` then ends it.
+/// `job.cancel` of a `comfy.prompt` job whose attempt waits for an owned autostart that hangs
+/// ends the job `cancelled` at once, instead of after the start's 600 s timeout. The start is
+/// the engine's and goes on; `engines.stop` then ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-146, ARCH-064
 async fn a_cancel_during_an_owned_autostart_ends_the_job_at_once() {
     let env = TestEnv::new();
@@ -2160,7 +2159,7 @@ async fn a_cancel_during_an_owned_autostart_ends_the_job_at_once() {
 }
 
 /// Only a 404, or a JSON answer without `assets`, ends the probing; another 4xx or an answer
-/// that can't be read is probed again like a 5xx (plan 4a ruling, 2026-10-24, fix round 2).
+/// that can't be read is probed again like a 5xx (plan 4a ruling, 2026-10-24).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-065
 async fn other_4xx_and_unreadable_answers_are_probed_again() {
     for (status, text) in [

@@ -541,9 +541,8 @@ fn listed_paths(detail: &str) -> Vec<&str> {
 
 #[test] // spec: CORE-038, ARCH-125
 fn doctor_lists_what_project_status_lists_beside_the_index() {
-    // Final review A M-1: a redirect loop that no trash entry explains, a `project.yaml` that
-    // doesn't parse and a redirects file that can't be read are listed as `project.status`
-    // lists them.
+    // A redirect loop that no trash entry explains, a `project.yaml` that doesn't parse and a
+    // redirects file that can't be read are listed as `project.status` lists them.
     let env = TestEnv::with_label("Ünïcödé space");
     let ws = env.copy_fixture_workspace("listed-status");
     env.register_workspace(&ws, true);
@@ -1158,7 +1157,7 @@ fn junction(link: &Path, target: &Path) {
 
 /// A workspace registered earlier at a folder with an instruction-named component is still
 /// served, and `instruction.workspace_folder` is a `problem` naming the folder; the listing of
-/// instruction files stays `info` (C-1; fix round 2, I-1).
+/// instruction files stays `info`.
 #[test] // spec: CORE-040
 fn doctor_warns_about_a_workspace_folder_under_an_instruction_name() {
     let env = TestEnv::new();
@@ -1184,9 +1183,9 @@ fn doctor_warns_about_a_workspace_folder_under_an_instruction_name() {
     assert!(detail.contains(long), "the folder isn't named: {detail}");
 }
 
-/// The store's own name for an instruction file is listed as one; another file's isn't (audit
-/// H-1, follow-up). A backup planted before the open is set aside by recovery as a conflict
-/// copy, which is listed; one planted while the workspace is open is listed as it is.
+/// The store's own name for an instruction file is listed as one; another file's isn't. A backup
+/// planted before the open is set aside by recovery as a conflict copy, which is listed; one
+/// planted while the workspace is open is listed as it is.
 #[test] // spec: CORE-040
 fn doctor_lists_a_store_name_for_an_instruction_file() {
     let env = TestEnv::new();

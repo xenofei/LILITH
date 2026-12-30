@@ -524,8 +524,8 @@ async fn signoff_holds_the_version_lock_through_record() {
         other => panic!("{other:?}"),
     }
     // The second read the manifest only after the first's edit: its kept run is signable on
-    // the approved asset (ruling Q23) and, with no bump, takes 1.0.0 bumped by minor (ruling
-    // Q22). Had it read before, it would have tried v1.0.0 again (`version.exists`).
+    // the approved asset and, with no bump, takes 1.0.0 bumped by minor. Had it read before, it
+    // would have tried v1.0.0 again (`version.exists`).
     let two = tokio::time::timeout(DEADLINE, two).await.unwrap().unwrap();
     match two {
         Outcome::Ok(out) => assert_eq!(out.structured["version"], "1.1.0", "{out:?}"),
@@ -841,7 +841,7 @@ async fn signoff_after_outside_edit(edit: fn(&mut Value)) -> (ErrorBody, Fx) {
     (e, fx)
 }
 
-#[tokio::test] // spec: CORE-026, I5 (ruling Q17)
+#[tokio::test] // spec: CORE-026, I5
 async fn a_chosen_hash_that_disagrees_with_the_seal_is_a_conflict() {
     let (e, fx) = signoff_after_outside_edit(|m| {
         m["candidate_runs"][0]["files"][0]["sha256"] = json!("0".repeat(64));
@@ -853,7 +853,7 @@ async fn a_chosen_hash_that_disagrees_with_the_seal_is_a_conflict() {
     assert!(m["hashes"].get("v1.0.0/a.png").is_none(), "{m}");
 }
 
-#[tokio::test] // spec: CORE-026, I5 (ruling Q17)
+#[tokio::test] // spec: CORE-026, I5
 async fn a_stray_hash_key_in_the_sealed_version_is_a_conflict() {
     let (e, fx) = signoff_after_outside_edit(|m| {
         m["hashes"]["v1.0.0/stray.png"] = json!(format!("sha256:{}", "1".repeat(64)));
@@ -940,8 +940,8 @@ async fn a_candidate_edited_during_the_seal_is_put_back_and_refused() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ruling Q31: a Record failure after the seal is retryable, and what follows the manifest edit
-// is best-effort.
+// Ruling P2b-R31: a Record failure after the seal is retryable, and what follows the manifest
+// edit is best-effort.
 // ---------------------------------------------------------------------------------------------
 
 /// Fail points whose `point` fails once (with a plain I/O error) after `arm` is set.
@@ -1230,7 +1230,7 @@ async fn a_cloud_only_progress_md_is_a_warning_and_the_operation_is_recorded() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-026, CORE-051 (ruling Q34)
+#[tokio::test] // spec: CORE-026, CORE-051
 async fn an_adopted_signoff_keeps_the_snapshots_date() {
     let fp = FailPoints::none();
     let arm = Arc::new(AtomicBool::new(false));
@@ -1715,9 +1715,8 @@ async fn by_owner_is_refused() {
     fx.shutdown().await;
 }
 
-/// No tool argument signs off as `auto` (ruling 4): `asset.signoff` has no `by`. The sign-off
-/// path with `auto` is `pipeline::signoff`'s unit test
-/// `auto_approve_signoff_is_by_auto_with_via_rule`.
+/// No tool argument signs off as `auto`: `asset.signoff` has no `by`. The sign-off path with
+/// `auto` is `pipeline::signoff`'s unit test `auto_approve_signoff_is_by_auto_with_via_rule`.
 #[tokio::test] // spec: CORE-051
 async fn no_tool_argument_signs_off_as_auto() {
     let fx = Fx::plain();
@@ -1771,7 +1770,7 @@ async fn ai_edit_relabels_one_entry_from_the_app_only() {
         .ai_edit(&app, params(&one), "t_ai_edit")
         .await
         .unwrap();
-    // Fix round 1, M1: the asset's views hear that its manifest changed.
+    // The asset's views hear that its manifest changed.
     let manifest_event =
         |e: &Value| e["topic"] == topic.as_str() && e["data"] == json!({"kind": "manifest"});
     let deadline = tokio::time::Instant::now() + DEADLINE;
@@ -1829,15 +1828,14 @@ async fn ai_edit_relabels_one_entry_from_the_app_only() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 15, audit fix round 1: a report attributes only the files it names (M1); `by` never
-// names the core, and its ids are capped (L3).
+// A report attributes only the files it names; `by` never names the core, and its ids are
+// capped.
 // ---------------------------------------------------------------------------------------------
 
 const KITE_FOLDER: &str = "projects/sketchbook/assets/prop_kite";
 
-/// M1 (the audit's probe 1a): your hand edit, reported an hour later by an agent that names
-/// only the asset's folder, stays a human edit: a folder report reconciles its subtree but
-/// attributes nothing.
+/// Your hand edit, reported an hour later by an agent that names only the asset's folder, stays
+/// a human edit: a folder report reconciles its subtree but attributes nothing.
 #[tokio::test] // spec: CORE-034, ARCH-103
 async fn a_folder_report_never_attributes_a_hand_edit() {
     let fx = unwatched();
@@ -1851,8 +1849,8 @@ async fn a_folder_report_never_attributes_a_hand_edit() {
     fx.shutdown().await;
 }
 
-/// M1 (the audit's probe 1b): an app's report of the asset's folder doesn't make Claude Code's
-/// write yours, and the hook's report of the file, which comes next, still claims it.
+/// An app's report of the asset's folder doesn't make Claude Code's write yours, and the hook's
+/// report of the file, which comes next, still claims it.
 #[tokio::test] // spec: CORE-034, ARCH-103
 async fn a_folder_report_leaves_the_claim_to_the_files_reporter() {
     let fx = unwatched();
@@ -1870,8 +1868,8 @@ async fn a_folder_report_leaves_the_claim_to_the_files_reporter() {
     fx.shutdown().await;
 }
 
-/// M1: a report that names the file still attributes its change, also when it names the
-/// file's folder too.
+/// A report that names the file still attributes its change, also when it names the file's
+/// folder too.
 #[tokio::test] // spec: CORE-034, ARCH-103
 async fn an_exact_file_report_still_attributes() {
     let fx = unwatched();
@@ -1888,8 +1886,8 @@ async fn an_exact_file_report_still_attributes() {
     fx.shutdown().await;
 }
 
-/// L3: `by` never names the core, from any caller, and records nothing; each of its ids is
-/// at most 200 characters.
+/// `by` never names the core, from any caller, and records nothing; each of its ids is at most
+/// 200 characters.
 #[tokio::test] // spec: CORE-034
 async fn by_core_is_refused_and_by_ids_are_capped() {
     let fx = unwatched();

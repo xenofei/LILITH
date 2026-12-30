@@ -1350,7 +1350,7 @@ async fn a_fence_written_before_the_watch_is_armed_is_handled() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ruling Q32: files added to a sealed version.
+// Ruling P2b-R32: files added to a sealed version.
 // ---------------------------------------------------------------------------------------------
 
 /// The crane's v1.0.0 ref, as `asset.get` gives it.
@@ -1499,9 +1499,9 @@ async fn a_metadata_only_change_keeps_the_verifications_result() {
 
 #[tokio::test(flavor = "multi_thread")] // spec: ARCH-083
 async fn a_gitdir_file_points_the_git_watch_at_the_real_git_folder() {
-    // Minor 1 of the plan-2b review: in a linked worktree (or a submodule, or
-    // `--separate-git-dir`) `.git` is a `gitdir:` file, and git's `index.lock` and `HEAD` are
-    // in the folder it names, outside the workspace's own watch.
+    // In a linked worktree (or a submodule, or `--separate-git-dir`) `.git` is a `gitdir:`
+    // file, and git's `index.lock` and `HEAD` are in the folder it names, outside the
+    // workspace's own watch.
     let env = TestEnv::with_label("Ünïcödé space");
     let ws = env.copy_fixture_workspace("worktree");
     let real = canonical(&env.root().join("ws-worktree"))
@@ -1584,7 +1584,7 @@ async fn an_agent_edit_is_never_overwritten() {
     let claimed = only(&core.detail(CRANE).await);
     assert_eq!(claimed["actor"], agent.to_value(), "{claimed}");
     assert!(claimed.get("relabelled").is_none(), "{claimed}");
-    // Fix round 1, M1: the claim tells the asset's views that its manifest changed.
+    // The claim tells the asset's views that its manifest changed.
     let asset_events = core.published(&core.asset_topic(CRANE)).await;
     assert!(
         kinds(&asset_events).contains(&"manifest".to_string()),
@@ -1622,7 +1622,7 @@ async fn an_agent_edit_is_never_overwritten() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 15, fix round 1: a report's actor survives every deferral (I1); a claim is bounded (I2).
+// A report's actor survives every deferral; a claim is bounded.
 // ---------------------------------------------------------------------------------------------
 
 /// The candidate's path inside the crane's folder, as `human_edits` names it.
@@ -1649,8 +1649,8 @@ fn agent() -> lil_schema::Actor {
     actor(lil_schema::ActorKind::ClaudeCode, Some("s-agent"))
 }
 
-/// I1: an agent's report made while git works (its path deferred to the post-git rescan, as
-/// the watcher's own batch is) is recorded with the agent's actor once the pause ends.
+/// An agent's report made while git works (its path deferred to the post-git rescan, as the
+/// watcher's own batch is) is recorded with the agent's actor once the pause ends.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-083, ARCH-103
 async fn a_reported_actor_survives_the_git_pause() {
     let core = Core::fixture(fast()).await;
@@ -1676,8 +1676,8 @@ async fn a_reported_actor_survives_the_git_pause() {
     assert_eq!(edits[0]["actor"], agent().to_value(), "{edits:?}");
 }
 
-/// I1: an agent's report of a path under a held version lock (a sign-off between its seal and
-/// its Record stage) is decided after the lock, with the agent's actor.
+/// An agent's report of a path under a held version lock (a sign-off between its seal and its
+/// Record stage) is decided after the lock, with the agent's actor.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-079, ARCH-103
 async fn a_reported_actor_survives_a_held_version_lock() {
     let core = Core::fixture(fast()).await;
@@ -1702,8 +1702,8 @@ async fn a_reported_actor_survives_a_held_version_lock() {
     assert_eq!(edits[0]["actor"], agent().to_value(), "{edits:?}");
 }
 
-/// I1: an agent's report of a file still locked by its writer parks the read; the decision
-/// once the file is free (by a later batch, with no report) records the agent's actor.
+/// An agent's report of a file still locked by its writer parks the read; the decision once the
+/// file is free (by a later batch, with no report) records the agent's actor.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-079, ARCH-103
 async fn a_reported_actor_survives_a_parked_read() {
     // A long batch window, so the handle is surely taken before a batch reads the file.
@@ -1727,8 +1727,8 @@ async fn a_reported_actor_survives_a_parked_read() {
     assert_eq!(edits[0]["actor"], agent().to_value(), "{edits:?}");
 }
 
-/// I2 (the review's probe 3): your edit of a sealed file, recorded by the watcher, stays yours
-/// when an agent reports the path after the claim window; only your click relabels it.
+/// Your edit of a sealed file, recorded by the watcher, stays yours when an agent reports the
+/// path after the claim window; only your click relabels it.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-103
 async fn a_late_agent_report_leaves_a_hand_edit_human() {
     let core = Core::fixture(fast()).await;
@@ -1749,7 +1749,7 @@ async fn a_late_agent_report_leaves_a_hand_edit_human() {
     assert!(edits[0].get("actor").is_none(), "still yours: {edits:?}");
 }
 
-/// I2: an agent's report inside the claim window claims the edit the watcher recorded first.
+/// An agent's report inside the claim window claims the edit the watcher recorded first.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-103
 async fn an_agent_report_inside_the_window_claims_the_edit() {
     let core = Core::fixture(fast()).await;
@@ -1857,8 +1857,8 @@ async fn an_outside_edit_that_cant_be_recorded_is_reported() {
     assert_eq!(records.take("watch.record_author").0, ["ran"]);
 }
 
-/// I2: a claim needs the entry's hash to be the file's current one: an earlier edit of the file
-/// is never claimed by a report of its newer content.
+/// A claim needs the entry's hash to be the file's current one: an earlier edit of the file is
+/// never claimed by a report of its newer content.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-103
 async fn a_claim_needs_the_current_hash() {
     let core = Core::fixture(fast()).await;
@@ -1883,8 +1883,8 @@ async fn a_claim_needs_the_current_hash() {
     assert_eq!(edits[1]["actor"], agent().to_value(), "{edits:?}");
 }
 
-/// I2, M4: a `cli` or app report never claims an entry; inside the window the first agent claim
-/// wins, and a later one doesn't change it.
+/// A `cli` or app report never claims an entry; inside the window the first agent claim wins,
+/// and a later one doesn't change it.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-103
 async fn cli_and_app_reports_never_claim() {
     use lil_schema::ActorKind;
@@ -1911,13 +1911,13 @@ async fn cli_and_app_reports_never_claim() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 15, fix round 2: a deferred claim's window counts to the report (N1); a read parked
-// inside a deferred reconcile keeps its reporter (N2).
+// A deferred claim's window counts to the report; a read parked inside a deferred reconcile
+// keeps its reporter.
 // ---------------------------------------------------------------------------------------------
 
-/// N1 (the re-review's probe 4): the watcher records an agent's write; git starts; the agent's
-/// report comes 1 s later and is deferred; the pause lasts past the window. The claim is
-/// measured at the report, so the edit becomes the agent's once the pause ends.
+/// The watcher records an agent's write; git starts; the agent's report comes 1 s later and is
+/// deferred; the pause lasts past the window. The claim is measured at the report, so the edit
+/// becomes the agent's once the pause ends.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-083, ARCH-103
 async fn a_deferred_claim_counts_the_window_to_the_report() {
     let core = Core::fixture(fast()).await;
@@ -1944,9 +1944,9 @@ async fn a_deferred_claim_counts_the_window_to_the_report() {
     assert_eq!(edits[0]["actor"], agent().to_value(), "{edits:?}");
 }
 
-/// N2: an agent's report waits for a held version lock; when the lock goes, the deferred
-/// reconcile finds the file still held by its writer and parks the read. The decision once the
-/// file is free still records the agent's actor.
+/// An agent's report waits for a held version lock; when the lock goes, the deferred reconcile
+/// finds the file still held by its writer and parks the read. The decision once the file is
+/// free still records the agent's actor.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-079, ARCH-103
 async fn a_read_parked_in_a_deferred_reconcile_keeps_its_reporter() {
     let core = Core::fixture(WatchConfig {
@@ -1979,15 +1979,15 @@ async fn a_read_parked_in_a_deferred_reconcile_keeps_its_reporter() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 15, audit fix round 1: only a file's own report attributes it (M1, L2); a parked read
-// the index gives up on loses its reporter (L1).
+// Only a file's own report attributes it; a parked read the index gives up on loses its
+// reporter.
 // ---------------------------------------------------------------------------------------------
 
 /// The crane's asset folder.
 const CRANE_FOLDER: &str = "projects/sketchbook/assets/chr_paper_crane";
 
-/// M1, L2 (the audit's probe 3): while git works, the agent reports its file and `lil` reports
-/// the asset's folder; after the pause only the file's own reporter counts.
+/// While git works, the agent reports its file and `lil` reports the asset's folder; after the
+/// pause only the file's own reporter counts.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-083, ARCH-103
 async fn after_a_deferral_only_the_files_own_reporter_counts() {
     use lil_schema::ActorKind;
@@ -2013,7 +2013,7 @@ async fn after_a_deferral_only_the_files_own_reporter_counts() {
     assert_eq!(edits[0]["actor"], agent().to_value(), "{edits:?}");
 }
 
-/// M1: a folder report deferred by git attributes nothing in the folder once the pause ends.
+/// A folder report deferred by git attributes nothing in the folder once the pause ends.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-083, ARCH-103
 async fn a_git_deferred_folder_report_attributes_nothing() {
     let core = Core::fixture(fast()).await;
@@ -2038,9 +2038,9 @@ async fn a_git_deferred_folder_report_attributes_nothing() {
     assert!(edits[0].get("actor").is_none(), "still yours: {edits:?}");
 }
 
-/// L1 (the audit's probe 2): an agent's report parks a read the writer still holds; the index
-/// gives up on it after its re-checks; then you edit the file. Your edit stays yours: the
-/// reporter went with the given-up read.
+/// An agent's report parks a read the writer still holds; the index gives up on it after its
+/// re-checks; then you edit the file. Your edit stays yours: the reporter went with the
+/// given-up read.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-034, ARCH-079
 async fn a_given_up_parked_read_drops_its_reporter() {
     // A batch window longer than the test: only the reports below reconcile anything.
@@ -2154,7 +2154,7 @@ async fn the_watcher_reports_an_outside_change_to_one() {
 /// A store write the index hasn't heard of yet (here a store without the index as its sink,
 /// as after a restart that recovered a write the index never saw) reaches the watcher's
 /// reconcile as a change; the hash the store accepts as its own keeps it from being announced
-/// as an instruction-file change (M-3).
+/// as an instruction-file change.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-040
 async fn an_own_write_the_index_has_not_seen_is_not_announced() {
     let core = Core::fixture(fast()).await;

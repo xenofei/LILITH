@@ -536,8 +536,8 @@ async fn fresh_index_is_wal_and_versioned() {
     assert!(!again.needs_rebuild());
 }
 
-/// Checkpoint A store M5: `projects.list`'s counts come from one grouped count, which agrees
-/// with each project's assets; a project without assets isn't in it.
+/// `projects.list`'s counts come from one grouped count, which agrees with each project's assets;
+/// a project without assets isn't in it.
 #[tokio::test] // spec: APP-111, ARCH-089
 async fn asset_counts_agree_with_each_projects_assets() {
     let fx = fx();
@@ -1025,9 +1025,9 @@ fn open_notes_query() -> AssetQuery {
     }
 }
 
-/// Task 8's audit M1: a manifest the index can't read again right after a store write isn't
-/// recorded as indexed; the write's own scoped rescan parks it, and once the read works, the
-/// retry of the parked paths parses it (no full reconcile).
+/// A manifest the index can't read again right after a store write isn't recorded as indexed; the
+/// write's own scoped rescan parks it, and once the read works, the retry of the parked paths
+/// parses it (no full reconcile).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
 async fn a_manifest_the_index_cannot_reread_after_a_write_is_parsed_once_it_can() {
     let fx = fx();
@@ -1063,9 +1063,8 @@ async fn a_manifest_the_index_cannot_reread_stays_parked() {
     assert_eq!(report.parked, [p(HELD)], "{report:?}");
 }
 
-/// Audit M-1: the workspace's background tick re-checks parked paths, so a manifest held at
-/// the write is parsed once the hold ends with no further file event, no watcher and no full
-/// reconcile.
+/// The workspace's background tick re-checks parked paths, so a manifest held at the write is
+/// parsed once the hold ends with no further file event, no watcher and no full reconcile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
 async fn the_background_tick_retries_a_parked_manifest() {
     let fx = fx();
@@ -1104,10 +1103,9 @@ async fn held_open_notes(index: &Index) -> u32 {
     index.asset("p", "held").await.unwrap().unwrap().open_notes
 }
 
-/// Audit M-1 (ruling): the tick re-checks a parked path when due, 1, 2, 4, 8 and 16 s apart,
-/// and a batch's re-check costs nothing of that budget and doesn't move the due time. A
-/// manifest held through four tick re-checks (and many batch re-checks) and released before
-/// the fifth is read by the fifth.
+/// The tick re-checks a parked path when due, 1, 2, 4, 8 and 16 s apart, and a batch's re-check
+/// costs nothing of that budget and doesn't move the due time. A manifest held through four tick
+/// re-checks (and many batch re-checks) and released before the fifth is read by the fifth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
 async fn a_parked_manifest_held_through_four_tick_rechecks_is_read_by_the_fifth() {
     let fx = fx();
@@ -1140,8 +1138,8 @@ async fn a_parked_manifest_held_through_four_tick_rechecks_is_read_by_the_fifth(
     assert_eq!(held_open_notes(&index).await, 1);
 }
 
-/// Audit M-1 (ruling): a path still held at the fifth tick re-check leaves the list (no later
-/// tick or batch reads it), and a full reconcile then reads it by its changed identity.
+/// A path still held at the fifth tick re-check leaves the list (no later tick or batch reads it),
+/// and a full reconcile then reads it by its changed identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
 async fn a_parked_manifest_held_past_the_fifth_tick_recheck_is_left_for_the_rescan() {
     let fx = fx();
@@ -1293,8 +1291,8 @@ async fn removed_recorded_files_are_missing_and_recover() {
     );
 }
 
-/// Audit L-3: a run with no `status` is open, so a file removed from it is still expected:
-/// `missing`, with its last SHA-256, not deleted from the index; a trashed one's is deleted.
+/// A run with no `status` is open, so a file removed from it is still expected: `missing`, with
+/// its last SHA-256, not deleted from the index; a trashed one's is deleted.
 #[tokio::test] // spec: ARCH-079, CORE-038, CORE-180
 async fn a_removed_file_of_a_run_with_no_status_is_missing() {
     let fx = fx();
@@ -1362,11 +1360,11 @@ async fn rebuilt_missing(index: &Index) -> Vec<String> {
     missing
 }
 
-/// Ruling Q28 finds a run's folder from its files' paths: the `candidates` segment of the asset's
-/// own layout, the last one before the run (`projects/<p>/assets/<a>/candidates/<run>`), not the
-/// first in the path. With a project and an asset both called `candidates`, the first one is
-/// `projects/candidates/`, so the "folder" was `projects/candidates/assets`, which is there: the
-/// files of a run that was never on this machine were called `missing`.
+/// Ruling P2b-R28 finds a run's folder from its files' paths: the `candidates` segment of the
+/// asset's own layout, the last one before the run (`projects/<p>/assets/<a>/candidates/<run>`),
+/// not the first in the path. With a project and an asset both called `candidates`, the first one
+/// is `projects/candidates/`, so the "folder" was `projects/candidates/assets`, which is there:
+/// the files of a run that was never on this machine were called `missing`.
 #[tokio::test] // spec: CORE-038, ARCH-079
 async fn run_folder_uses_the_last_candidates_segment() {
     let fx = fx();
@@ -1393,7 +1391,7 @@ async fn run_folder_uses_the_last_candidates_segment() {
     );
 }
 
-/// Ruling Q28's exemption needs the run's folder to be confirmed absent (`NotFound`). A run
+/// Ruling P2b-R28's exemption needs the run's folder to be confirmed absent (`NotFound`). A run
 /// folder that can't be looked at (any other error taking its identity: access denied, …) gets
 /// no exemption: its expected files the walk didn't find are listed as `missing`, as anywhere
 /// else, instead of being left out of the index.
@@ -3321,7 +3319,7 @@ fn cursor_round_trips_and_is_bound_to_the_query() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1: concurrent store changes, closed-core edits, failed first reconciles.
+// Concurrent store changes, closed-core edits, failed first reconciles.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-089, ARCH-075

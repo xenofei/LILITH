@@ -318,11 +318,7 @@ async fn rates_follow_core_061() {
     assert_eq!(first.disks.len(), 1);
     rig.telemetry.tick(299).await;
     assert_eq!(reads(), (300, 300, 60, 1));
-    assert_eq!(
-        disk_reads.load(Ordering::SeqCst),
-        1,
-        "not every second (Task 9 review M4)"
-    );
+    assert_eq!(disk_reads.load(Ordering::SeqCst), 1, "not every second");
     assert_eq!(rig.telemetry.snapshot().sizes.workspace_mib, Some(1));
     let at_300 = rig.telemetry.tick(1).await;
     assert_eq!(reads(), (301, 301, 61, 2));
@@ -591,7 +587,7 @@ async fn a_gpu_that_never_reads_is_unknown_not_estimated() {
 
 /// One GPU field that returns NotSupported (the power reading on some GPUs) must not fail the
 /// whole sample: the other fields stay measured, and power is the instantaneous reading, else
-/// the energy counter's rate (estimated), else unknown (Task 5 review M4).
+/// the energy counter's rate (estimated), else unknown.
 #[tokio::test] // spec: CORE-059
 async fn a_gpu_without_a_power_reading_still_samples() {
     let no_power = |energy: Option<u64>| {
@@ -1668,7 +1664,7 @@ async fn vram_and_the_sample_hook_serve_the_scheduler() {
 
 /// A real-mode telemetry samples on its own, once a second, and stops when told to. The test
 /// runs on tokio's paused clock and the `FakeClock`: the sampler's timer jumps ahead while the
-/// test waits, so it takes no wall time (Task 9 review M8).
+/// test waits, so it takes no wall time.
 #[tokio::test(start_paused = true)] // spec: CORE-061
 async fn the_real_sampler_runs_on_its_own_and_stops() {
     let dir = tempfile::tempdir().unwrap();
@@ -1894,7 +1890,7 @@ async fn the_topic_snapshot_is_the_snapshot() {
 }
 
 /// A window is open at its start: two windows that meet at a sample count it once, and the
-/// sample at exactly the start belongs to the window before (Task 9 review M5).
+/// sample at exactly the start belongs to the window before.
 #[tokio::test] // spec: CORE-065
 async fn windows_that_meet_count_their_shared_sample_once() {
     let rig = Rig::new(&script(
@@ -1914,13 +1910,13 @@ async fn windows_that_meet_count_their_shared_sample_once() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fixes of Task 9's review.
+// Missing readings, a lost GPU, a damaged database and a wrong clock.
 // ---------------------------------------------------------------------------------------------
 
 /// A GPU that answers NotSupported for one field (the NVML source turns that into an unknown
 /// field: power `None`, temperature, clocks and throttle reasons 0, no per-process shares) is not
 /// a lost GPU: the sample stays the device's own, the VRAM view stays, and no alert follows from
-/// a 0 (I1). The same GPU with each field missing in turn.
+/// a 0. The same GPU with each field missing in turn.
 #[tokio::test] // spec: CORE-059, ARCH-071
 async fn a_gpu_missing_any_one_optional_field_is_never_read_as_lost() {
     for missing in [
@@ -1953,7 +1949,7 @@ async fn a_gpu_missing_any_one_optional_field_is_never_read_as_lost() {
 }
 
 /// A damaged database's side files are set aside with their bytes: the check reads the file
-/// read-only, so the old `-wal` is not checkpointed into it and deleted (I2).
+/// read-only, so the old `-wal` is not checkpointed into it and deleted.
 #[tokio::test] // spec: CORE-004
 async fn a_damaged_databases_wal_is_set_aside_with_its_bytes() {
     let source = tempfile::tempdir().unwrap();
@@ -2009,7 +2005,7 @@ async fn a_damaged_databases_wal_is_set_aside_with_its_bytes() {
 }
 
 /// A sample that misses the energy counter between two that have it does not count its
-/// interval twice: the next delta carries the whole interval, measured (I3).
+/// interval twice: the next delta carries the whole interval, measured.
 #[tokio::test] // spec: CORE-063
 async fn a_missed_counter_reading_does_not_count_its_interval_twice() {
     let mut missed = gpu(100_000, 0);
@@ -2032,7 +2028,7 @@ async fn a_missed_counter_reading_does_not_count_its_interval_twice() {
 }
 
 /// The default resolution never promises more than the point limit, and does not pick a
-/// resolution whose rows are gone (M1).
+/// resolution whose rows are gone.
 #[tokio::test] // spec: CORE-062
 async fn the_default_resolution_fits_the_limit_and_the_retention() {
     let rig = Rig::new(&script(vec![gpu(1, 1)], vec![sys(0)]));
@@ -2073,7 +2069,7 @@ async fn the_default_resolution_fits_the_limit_and_the_retention() {
     );
 }
 
-/// Samples taken at once are stored and published in the order they were taken (M2).
+/// Samples taken at once are stored and published in the order they were taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: CORE-066
 async fn concurrent_samples_are_published_in_order() {
     let rig = Rig::new(&script(vec![gpu(100_000, 1000)], vec![sys(100)]));
@@ -2099,7 +2095,7 @@ async fn concurrent_samples_are_published_in_order() {
 }
 
 /// A lost GPU that stays lost is not opened again every second: the attempts back off, 3, 6, 12,
-/// 24 … steps apart (M6).
+/// 24 … steps apart.
 #[tokio::test] // spec: CORE-059
 async fn reopening_a_lost_gpu_backs_off() {
     let lost = json!({"error": "NVML: the driver was unloaded"});
@@ -2116,7 +2112,7 @@ async fn reopening_a_lost_gpu_backs_off() {
 }
 
 /// A database that already holds samples from a run whose clock was ahead does not make this
-/// run's samples collide with them (M7).
+/// run's samples collide with them.
 #[tokio::test] // spec: CORE-062
 async fn a_clock_set_back_between_runs_does_not_lose_samples() {
     let hw = script(vec![gpu(100_000, 1000)], vec![sys(100)]);
@@ -2134,8 +2130,8 @@ async fn a_clock_set_back_between_runs_does_not_lose_samples() {
 }
 
 /// The folder-size probe never blocks the sampler: it answers nothing at first, walks on a
-/// thread of its own, and then answers with the size (M9); and the sampler asks again at every
-/// step until the first answer, then every 5 minutes.
+/// thread of its own, and then answers with the size; and the sampler asks again at every step
+/// until the first answer, then every 5 minutes.
 #[tokio::test] // spec: CORE-059
 async fn folder_sizes_are_measured_off_the_sampler_thread() {
     let dir = tempfile::tempdir().unwrap();
@@ -2183,7 +2179,7 @@ async fn folder_sizes_are_measured_off_the_sampler_thread() {
 }
 
 /// A source that opens again but whose reads keep failing is backed off too, not reopened every
-/// second (re-review N1): the same 5 attempts in 61 steps as one that cannot be opened.
+/// second: the same 5 attempts in 61 steps as one that cannot be opened.
 #[tokio::test] // spec: CORE-059
 async fn a_source_that_opens_but_cannot_be_read_is_backed_off() {
     let lost = json!({"error": "NVML: the driver was unloaded"});
@@ -2204,8 +2200,8 @@ async fn a_source_that_opens_but_cannot_be_read_is_backed_off() {
 }
 
 /// A run that stored sample times far in the future (a wrong clock that was corrected) is not
-/// followed: the next run stamps its samples with the clock (re-review N2). A clock only a little
-/// behind is still followed (see the test above).
+/// followed: the next run stamps its samples with the clock. A clock only a little behind is
+/// still followed (see the test above).
 #[tokio::test] // spec: CORE-062
 async fn a_forward_clock_jump_does_not_stick_across_restarts() {
     let hw = script(vec![gpu(100_000, 1000)], vec![sys(100)]);
@@ -2537,7 +2533,7 @@ async fn energy_keeps_an_estimate_marked_in_the_minute_and_hourly_rows() {
 }
 
 /// An app's close untracks its pid only while the pid is still tracked as the app: an engine
-/// process that took the pid over stays tracked (M6).
+/// process that took the pid over stays tracked.
 #[tokio::test] // spec: APP-127
 async fn untracking_an_app_never_untracks_an_engine() {
     let rig = Rig::new(&script(vec![gpu(1, 1)], vec![sys(0)]));
@@ -2802,7 +2798,7 @@ async fn unreadable_counters_send_null_and_no_spill_alert() {
     );
 
     // A raised alert is held while the counters can't be read, and clears after 30 s of it
-    // (audit L1; the per-process path is review N1's).
+    // (the per-process path has a test of its own).
     let mut hw = spill_script(&[200, 5000]);
     let mut adapter = vec![json!({"dedicated_mib": 1, "shared_mib": 1}); 12];
     adapter.push(Value::Null);
@@ -3172,11 +3168,11 @@ async fn energy_reports_samples_and_partly_measured() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 19 fix round 1 (review M1, M2, M3, M5).
+// The spill alert over lost readings, retries and jobs, and an old range's energy.
 // ---------------------------------------------------------------------------------------------
 
 /// Per-process memory that stops reading leaves the engine's figure unknown: a single high
-/// reading never becomes a spill alert (review M1).
+/// reading never becomes a spill alert.
 #[tokio::test] // spec: APP-132, CORE-059
 async fn a_lost_process_reading_leaves_the_spill_figure_unknown() {
     let lost = json!({"error": "PDH: the counter set went away"});
@@ -3189,11 +3185,11 @@ async fn a_lost_process_reading_leaves_the_spill_figure_unknown() {
     assert!(spill_alert(&snap).is_none(), "{:?}", snap.alerts);
     rig.telemetry.job_ended("j_stale");
     // A raised alert across a lost reading is held: see
-    // `a_raised_spill_survives_one_unknown_reading_and_clears_after_30_s` (review N1).
+    // `a_raised_spill_survives_one_unknown_reading_and_clears_after_30_s`.
 }
 
 /// A retry after the engine restarted takes the new session's idle level, not its first
-/// attempt's (review M2); a retry in the same session keeps the first attempt's.
+/// attempt's; a retry in the same session keeps the first attempt's.
 #[tokio::test] // spec: ARCH-071, APP-132
 async fn a_retry_after_an_engine_restart_takes_the_new_sessions_level() {
     // Session 1 at 1000 MiB; after the restart 100 MiB, then the retry rises to 1000.
@@ -3241,7 +3237,7 @@ async fn a_retry_after_an_engine_restart_takes_the_new_sessions_level() {
 }
 
 /// The spill alert's 10 s belong to one job: job B, started right after job A was 8 s above
-/// the margin, raises only after its own 10 s (review M3).
+/// the margin, raises only after its own 10 s.
 #[tokio::test] // spec: APP-132
 async fn the_spill_timers_start_again_for_each_job() {
     let rig = engine_rig(&spill_script(&[200, 800]));
@@ -3268,7 +3264,7 @@ async fn the_spill_timers_start_again_for_each_job() {
 
 /// A range old enough to come from the quarter-hour rows gives the whole system's energy those
 /// rows stored, as it was measured with that day's `[power]` settings, not recomputed with
-/// today's (Appendix H; review M5).
+/// today's (Appendix H).
 #[tokio::test] // spec: APP-131, CORE-062, CORE-064
 async fn energy_reads_the_stored_system_energy_of_old_ranges() {
     let then = PowerSettings {
@@ -3307,7 +3303,7 @@ async fn energy_reads_the_stored_system_energy_of_old_ranges() {
 
 /// A raised `gpu_spill` is held while one per-process reading fails, so a spill that never
 /// stopped doesn't flap; it clears only after 30 s with the figure unknown, as when the
-/// counters can't be read (Appendix H; review N1).
+/// counters can't be read (Appendix H).
 #[tokio::test] // spec: APP-132
 async fn a_raised_spill_survives_one_unknown_reading_and_clears_after_30_s() {
     let lost = json!({"error": "PDH: the counter set went away"});
@@ -3349,11 +3345,11 @@ async fn a_raised_spill_survives_one_unknown_reading_and_clears_after_30_s() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Task 19 audit fix round 1 (L1, L4).
+// Alerts while readings fail.
 // ---------------------------------------------------------------------------------------------
 
 /// One adapter-counter reading that fails holds a raised `gpu_spill` like an unknown
-/// per-process reading: no flap; 30 s unreadable clears it (audit L1).
+/// per-process reading: no flap; 30 s unreadable clears it.
 #[tokio::test] // spec: APP-132, CORE-059
 async fn a_raised_spill_survives_one_unreadable_adapter_reading() {
     // Seconds 1-11 at 900 raise it; second 12 the adapter can't be read; 13-17 it can;
@@ -3407,7 +3403,7 @@ async fn a_raised_spill_survives_one_unreadable_adapter_reading() {
 }
 
 /// LT-04's 30 s at <= 82 °C count only time the GPU was read: after 40 s without a reading,
-/// one calm reading doesn't clear the temperature alert; 30 s of them do (audit L4).
+/// one calm reading doesn't clear the temperature alert; 30 s of them do.
 #[tokio::test] // spec: APP-132, CORE-066
 async fn lt04_clears_count_only_time_with_a_reading() {
     let at = |temp: u64| {

@@ -477,8 +477,8 @@ async fn a_retry_with_changed_facts_asks_again() {
     assert_eq!(ok(&ran)["count"], 1, "{ran:?}");
 }
 
-/// P4b-R9 (review I1): facts that appear after a confirmation whose tool had none ask again at
-/// the approved retry: "none" is facts too, and its hash is stored.
+/// P4b-R9: facts that appear after a confirmation whose tool had none ask again at the approved
+/// retry: "none" is facts too, and its hash is stored.
 #[tokio::test] // spec: CORE-157, CORE-091
 async fn a_retry_whose_facts_appear_asks_again() {
     let fx = fixture(McpConfirmation::Core);
@@ -520,9 +520,9 @@ async fn a_retry_whose_facts_vanish_asks_again() {
     assert_eq!(ok(&ran)["count"], 1, "{ran:?}");
 }
 
-/// Review M1: the hash covers `versions` sorted (Appendix H: "the full sorted dependents list
-/// and versions"), so the same versions in another order don't ask again; the card keeps the
-/// tool's order.
+/// The hash covers `versions` sorted (Appendix H: "the full sorted dependents list and
+/// versions"), so the same versions in another order don't ask again; the card keeps the tool's
+/// order.
 #[tokio::test] // spec: CORE-157, CORE-091
 async fn a_retry_with_reordered_versions_runs_once() {
     let fx = fixture(McpConfirmation::Core);
@@ -549,10 +549,10 @@ async fn a_retry_with_reordered_versions_runs_once() {
     assert_eq!(ok(&ran)["count"], 1, "{ran:?}");
 }
 
-/// Review M3: the cap-only prompt after an approved call (`ConfirmStage::cap_needed`) reads the
-/// facts again; when they differ from the approval's hash, it covers the safety confirmation as
-/// well as the cap, so approving the cap alone can't let unconfirmed facts through. Driven at
-/// the stage, since no gate changes the facts between the dispatcher's two reads.
+/// The cap-only prompt after an approved call (`ConfirmStage::cap_needed`) reads the facts again;
+/// when they differ from the approval's hash, it covers the safety confirmation as well as the
+/// cap, so approving the cap alone can't let unconfirmed facts through. Driven at the stage,
+/// since no gate changes the facts between the dispatcher's two reads.
 #[tokio::test] // spec: CORE-157, CORE-091, APP-045
 async fn a_cap_prompt_after_changed_facts_covers_confirm_too() {
     use lil_core::tools::{
@@ -729,8 +729,8 @@ async fn non_interactive_never_gets_pending() {
     assert!(fx.history().await.is_empty());
     assert_eq!(fx.destructive_runs().await, 0);
 
-    // I2: a non-interactive retry of an interactive call's pending token gets the error too,
-    // and the key stays for the interactive retry.
+    // A non-interactive retry of an interactive call's pending token gets the error too, and the
+    // key stays for the interactive retry.
     let k = next_key();
     let p = pending(&fx.call(&cli(), "test.destructive", json!({}), &k).await);
     let script = session(CallerKind::Cli, "s_script", true);
@@ -981,8 +981,8 @@ async fn an_approval_expires_at_its_original_expires_at() {
     );
 }
 
-/// N1: moving the wall clock back never stretches an approval: an answer dated after now
-/// counts as expired.
+/// Moving the wall clock back never stretches an approval: an answer dated after now counts as
+/// expired.
 #[tokio::test] // spec: CORE-115, CORE-012
 async fn a_clock_moved_back_expires_an_approval() {
     let fx = fixture(McpConfirmation::Core);
@@ -996,8 +996,8 @@ async fn a_clock_moved_back_expires_an_approval() {
     assert_eq!(fx.destructive_runs().await, 0, "it never ran");
 }
 
-/// M6: answered, expired and cancelled confirmations go with the idempotency rows after 30
-/// days; pending and recent ones stay.
+/// Answered, expired and cancelled confirmations go with the idempotency rows after 30 days;
+/// pending and recent ones stay.
 #[tokio::test] // spec: CORE-016, APP-046
 async fn old_confirmations_are_pruned() {
     let fx = fixture(McpConfirmation::Core);
@@ -1016,9 +1016,9 @@ async fn old_confirmations_are_pruned() {
     assert_eq!(pending_now, [waiting.confirmation_id]);
 }
 
-/// M5, M2: in a workspace (the usual case) the confirmation lives in the workspace's
-/// `state.db`, and the approval is for the call's resolved project: one that now resolves to
-/// another project asks again.
+/// In a workspace (the usual case) the confirmation lives in the workspace's `state.db`, and the
+/// approval is for the call's resolved project: one that now resolves to another project asks
+/// again.
 #[tokio::test] // spec: ARCH-099, ARCH-088, CORE-091
 async fn workspace_confirmations_live_there_and_bind_the_project() {
     let fx = fixture(McpConfirmation::Core);
@@ -1219,7 +1219,7 @@ async fn mcp_sessions_get_no_marker_and_core_confirmations() {
     assert_eq!(view.state, "approved");
     assert_eq!(view.confirmed_via.as_deref(), Some("claude_code"));
     assert_eq!(view.caller_kind, "mcp");
-    // A non-interactive mcp call (no person saw a prompt) fails closed (M1).
+    // A non-interactive mcp call (no person saw a prompt) fails closed.
     let script = session(CallerKind::Mcp, "s_mcp_script", true);
     let out = cc
         .call(&script, "test.destructive", json!({}), &next_key())
@@ -1608,8 +1608,8 @@ fn pending_survives_core_restart_and_runs_once() {
     assert!(!core.core().confirm().busy());
 }
 
-/// Review I1: the marker the core sets (`annotations["_meta"]`) reaches the top level of the
-/// MCP `_meta` that Claude Code reads, never a nested `_meta`.
+/// The marker the core sets (`annotations["_meta"]`) reaches the top level of the MCP `_meta`
+/// that Claude Code reads, never a nested `_meta`.
 #[tokio::test] // spec: ARCH-054, CORE-112, AI-111
 async fn claude_code_marker_lowers_to_the_top_level_of_mcp_meta() {
     const MARKER: &str = "anthropic/requiresUserInteraction";
@@ -2045,7 +2045,7 @@ async fn an_earlier_runs_drain_and_fix_confirmations_expire_at_start() {
     assert_ne!(again.confirmation_id, fix.confirmation_id);
 }
 
-/// I2: a reconcile posts a toast for each pending confirmation that has none, and removes a
+/// A reconcile posts a toast for each pending confirmation that has none, and removes a
 /// confirmation toast left in the notification centre whose confirmation isn't pending.
 #[tokio::test] // spec: APP-146, APP-022, ARCH-055
 async fn a_reconcile_posts_the_missing_toasts_and_clears_stale_ones() {
@@ -2137,8 +2137,8 @@ async fn a_reconcile_posts_the_missing_toasts_and_clears_stale_ones() {
     );
 }
 
-/// N6: a re-post the reconcile can't make (here the category is off) leaves no earlier run's
-/// toast behind with its dead Deny.
+/// A re-post the reconcile can't make (here the category is off) leaves no earlier run's toast
+/// behind with its dead Deny.
 #[tokio::test] // spec: APP-146, APP-022
 async fn a_refused_re_post_removes_the_earlier_runs_toast() {
     use lil_platform::desktop::{Desktop as _, Toast};
