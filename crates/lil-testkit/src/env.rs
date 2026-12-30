@@ -58,7 +58,7 @@ use crate::bins::ensure_built;
 /// The Git and Git LFS versions every child of a test env gives the diagnostics check
 /// `git_floor` (`LIL_TEST_GIT_VERSIONS`): both at or above the floor (OPS-006), so no test
 /// depends on the machine's Git. A test that needs others replaces the variable.
-pub const PASSING_GIT_VERSIONS: &str = "2.47.1.windows.1|3.8.0";
+pub const PASSING_GIT_VERSIONS: &str = "2.56.1.windows.1|3.8.1";
 use crate::core::DrainCounts;
 use crate::gitops::LEAKY_GIT_VARS;
 

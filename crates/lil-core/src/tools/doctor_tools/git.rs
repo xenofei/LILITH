@@ -87,8 +87,8 @@ pub(super) async fn git_checks(
             PROBLEM,
             format!(
                 "git can't read this repository, so nothing of it was checked — repair what git \
-                 names, then run lil doctor again (Git {}.{} or later is needed): {said}",
-                GIT_FLOOR.0, GIT_FLOOR.1
+                 names, then run lil doctor again (Git {}.{}.{} or later is needed): {said}",
+                GIT_FLOOR.0, GIT_FLOOR.1, GIT_FLOOR.2
             ),
         ),
         Ok(_) => DoctorCheck::new("git.repository", OK, "the workspace is a git repository"),

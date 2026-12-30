@@ -39,8 +39,8 @@
 //!    on a stale lock `unlock` and `snapshots` once more): when `suite.toml` lists a backup drive
 //!    ([`lists_backup_drives`], which touches no drive), [`backup_checks_line`] goes to stderr
 //!    before every call, an offer's included, so a wait there is explained.
-//!    Beside `workspace.doctor`'s checks, the diagnostics check `git_floor` (OPS-006: Git 2.38
-//!    and Git LFS 3.8 or later) runs over the same connection as `--check git_floor` runs it,
+//!    Beside `workspace.doctor`'s checks, the diagnostics check `git_floor` (OPS-006: Git 2.56.1
+//!    and Git LFS 3.8.1 or later) runs over the same connection as `--check git_floor` runs it,
 //!    printing `<state>: <detail>`; it only reports.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at

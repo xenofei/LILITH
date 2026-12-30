@@ -1106,8 +1106,8 @@ async fn a_pass_drops_its_reads_when_the_doctor_reported_in_between() {
 }
 
 /// What Git for Windows and git-lfs print, at or above the floor.
-const GIT_PRINTS: &str = "git version 2.47.1.windows.1\n";
-const LFS_PRINTS: &str = "git-lfs/3.8.0 (GitHub; windows amd64; go 1.24.4)\n";
+const GIT_PRINTS: &str = "git version 2.56.1.windows.1\n";
+const LFS_PRINTS: &str = "git-lfs/3.8.1 (GitHub; windows amd64; go 1.24.4)\n";
 
 /// A check of `id` whose run gives `result`.
 fn giving(id: &'static str, result: (CheckState, String)) -> Check {
@@ -1119,17 +1119,21 @@ fn giving(id: &'static str, result: (CheckState, String)) -> Check {
 }
 
 #[tokio::test] // spec: OPS-006, QA-108
-async fn git_below_2_38_fails_the_floor() {
-    let (state, detail) = git_floor_of(Ok("git version 2.37.3.windows.1\n"), Some(Ok(LFS_PRINTS)));
-    assert_eq!(state, CheckState::Problem, "{detail}");
-    assert!(
-        detail.contains("Git 2.37.3.windows.1 is older than 2.38"),
-        "{detail}"
-    );
+async fn git_below_the_floor_is_a_problem() {
+    // The first one differs from the floor in the third number only.
+    for git in ["2.56.0.windows.3", "2.37.3.windows.1"] {
+        let printed = format!("git version {git}\n");
+        let (state, detail) = git_floor_of(Ok(&printed), Some(Ok(LFS_PRINTS)));
+        assert_eq!(state, CheckState::Problem, "{git}: {detail}");
+        assert!(
+            detail.contains(&format!("Git {git} is older than 2.56.1")),
+            "{detail}"
+        );
+    }
     // At the floor, and above it: a pass.
     for git in [
-        "git version 2.38.0.windows.1\n",
         GIT_PRINTS,
+        "git version 2.57.0.windows.1\n",
         "git version 3.0.0\n",
     ] {
         let (state, detail) = git_floor_of(Ok(git), Some(Ok(LFS_PRINTS)));
@@ -1140,8 +1144,8 @@ async fn git_below_2_38_fails_the_floor() {
     let (state, detail) = git_floor_of(Err("Git isn't installed (no git on PATH)"), None);
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert_eq!(detail.matches("Git isn't installed").count(), 1, "{detail}");
-    assert!(detail.contains("Git 2.38 or later is needed"), "{detail}");
-    assert!(!detail.contains("Git LFS 3.8 or later"), "{detail}");
+    assert!(detail.contains("Git 2.56.1 or later is needed"), "{detail}");
+    assert!(!detail.contains("Git LFS 3.8.1 or later"), "{detail}");
     let (state, _) = git_floor_of(Ok("something else\n"), Some(Ok(LFS_PRINTS)));
     assert_eq!(state, CheckState::Skipped);
 
@@ -1160,16 +1164,17 @@ async fn git_below_2_38_fails_the_floor() {
 }
 
 #[test] // spec: OPS-006, QA-108
-fn git_lfs_below_3_8_fails_the_floor() {
-    let (state, detail) = git_floor_of(
-        Ok(GIT_PRINTS),
-        Some(Ok("git-lfs/3.6.1 (GitHub; windows amd64; go 1.23.3)\n")),
-    );
-    assert_eq!(state, CheckState::Problem, "{detail}");
-    assert!(
-        detail.contains("Git LFS 3.6.1 is older than 3.8"),
-        "{detail}"
-    );
+fn git_lfs_below_the_floor_is_a_problem() {
+    // The first one differs from the floor in the third number only.
+    for lfs in ["3.8.0", "3.6.1"] {
+        let printed = format!("git-lfs/{lfs} (GitHub; windows amd64; go 1.23.3)\n");
+        let (state, detail) = git_floor_of(Ok(GIT_PRINTS), Some(Ok(&printed)));
+        assert_eq!(state, CheckState::Problem, "{lfs}: {detail}");
+        assert!(
+            detail.contains(&format!("Git LFS {lfs} is older than 3.8.1")),
+            "{detail}"
+        );
+    }
     let (state, detail) = git_floor_of(
         Ok(GIT_PRINTS),
         Some(Ok(
@@ -1208,7 +1213,7 @@ fn git_lfs_below_3_8_fails_the_floor() {
     );
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert!(
-        detail.contains("Git LFS 3.8 or later is needed"),
+        detail.contains("Git LFS 3.8.1 or later is needed"),
         "{detail}"
     );
 }
@@ -1401,21 +1406,21 @@ async fn cuda_13_build_passes() {
 #[allow(clippy::disallowed_methods)] // the test makes git's trace folder
 fn fixed_git_versions_stand_in_for_git_on_a_test_channel() {
     // The test channel's versions are judged as printed ones are.
-    let (state, detail) = fixed_git_floor("2.47.1.windows.1|3.8.0");
+    let (state, detail) = fixed_git_floor("2.56.1.windows.1|3.8.1");
     assert_eq!(state, CheckState::Ok, "{detail}");
-    let (state, detail) = fixed_git_floor("2.47.1.windows.1|3.6.1");
+    let (state, detail) = fixed_git_floor("2.56.1.windows.1|3.6.1");
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert!(
-        detail.contains("Git LFS 3.6.1 is older than 3.8"),
+        detail.contains("Git LFS 3.6.1 is older than 3.8.1"),
         "{detail}"
     );
-    let (state, detail) = fixed_git_floor("2.47.1.windows.1|missing");
+    let (state, detail) = fixed_git_floor("2.56.1.windows.1|missing");
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert!(
-        detail.contains("Git LFS 3.8 or later is needed"),
+        detail.contains("Git LFS 3.8.1 or later is needed"),
         "{detail}"
     );
-    assert_eq!(fixed_git_floor("2.47.1").0, CheckState::Skipped);
+    assert_eq!(fixed_git_floor("2.56.1").0, CheckState::Skipped);
 
     // "missing" through a core's override: a problem naming Git once, and no git runs.
     let env = TestEnv::new();
@@ -1441,7 +1446,7 @@ fn fixed_git_versions_stand_in_for_git_on_a_test_channel() {
     assert_eq!(ran["check"]["state"], "problem", "{ran}");
     let detail = ran["check"]["detail"].as_str().expect("a detail");
     assert_eq!(detail.matches("Git isn't installed").count(), 1, "{detail}");
-    assert!(!detail.contains("Git LFS 3.8 or later"), "{detail}");
+    assert!(!detail.contains("Git LFS 3.8.1 or later"), "{detail}");
     assert_eq!(ran["finding"]["code"], "check.git_floor", "{ran}");
     assert!(
         git_runs(&trace).is_empty(),

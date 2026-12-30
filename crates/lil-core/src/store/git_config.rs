@@ -31,8 +31,8 @@ use lil_platform::timing;
 
 use super::write::{Store, blocking};
 
-/// The Git floor (OPS-006): 2.38 or later.
-pub const GIT_FLOOR: (u32, u32) = (2, 38);
+/// The Git floor (OPS-006), a security floor: 2.56.1 or later.
+pub const GIT_FLOOR: (u64, u64, u64) = (2, 56, 1);
 /// How long one `git` run may take before it is killed.
 pub const GIT_RUN_LIMIT: Duration = Duration::from_secs(30);
 

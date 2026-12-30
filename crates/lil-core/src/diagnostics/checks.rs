@@ -77,7 +77,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::envrecord::NOT_INSTALLED;
 use super::store::{HeartbeatRow, Row, ms};
-use super::{Component, DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, lock};
+use super::{Component, DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, known, lock};
 use crate::engines::comfyui::client::TorchBuild;
 use crate::events::EventBus;
 use crate::events::span::Span;
@@ -799,8 +799,8 @@ impl Diagnostics {
     }
 }
 
-/// The git-lfs floor (OPS-006): 3.8 or later.
-pub const GIT_LFS_FLOOR: (u32, u32) = (3, 8);
+/// The git-lfs floor (OPS-006), a security floor: 3.8.1 or later.
+pub const GIT_LFS_FLOOR: (u64, u64, u64) = (3, 8, 1);
 /// The CUDA floor of ComfyUI's PyTorch build (IMG-116, IMG-111): 13 or later.
 pub const CUDA_FLOOR: u32 = 13;
 /// What one `git` run printed: `Ok(stdout)` when it exited 0, `Err(why)` when `git` is missing,
@@ -905,20 +905,6 @@ async fn git_says(args: &[&str], env: &[(OsString, OsString)], limit: Duration) 
     })
 }
 
-/// The leading `major.minor` of `version` (`2.47.1.windows.1` → 2.47).
-fn major_minor(version: &str) -> Option<(u32, u32)> {
-    let mut parts = version.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts
-        .next()?
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    Some((major, minor))
-}
-
 /// Git's and Git LFS's versions, each `None` when it isn't known, or [`NOT_INSTALLED`].
 pub(super) type GitVersions = (Option<String>, Option<String>);
 
@@ -983,12 +969,12 @@ pub fn git_floor_of(
     git: Result<&str, &str>,
     lfs: Option<Result<&str, &str>>,
 ) -> (CheckState, String) {
-    let floor = |(major, minor): (u32, u32)| format!("{major}.{minor}");
+    let floor = |(major, minor, patch): (u64, u64, u64)| format!("{major}.{minor}.{patch}");
     // `Err(Some(why))`: below the floor or missing; `Err(None)`: the version can't be read.
     let read = |said: Result<&str, &str>,
                 prefix: &str,
                 name: &str,
-                at_least: (u32, u32)|
+                at_least: (u64, u64, u64)|
      -> Result<String, Option<String>> {
         let printed = match said {
             Ok(printed) => printed,
@@ -1001,8 +987,9 @@ pub fn git_floor_of(
             }
         };
         let version = version_after(printed, prefix).ok_or(None)?;
-        let found = major_minor(version).ok_or(None)?;
-        if found < at_least {
+        let found = known::version(version).ok_or(None)?;
+        let (major, minor, patch) = at_least;
+        if known::compare(&found, &[major, minor, patch]).is_lt() {
             Err(Some(format!(
                 "{name} {version} is older than {}",
                 floor(at_least)
@@ -1177,7 +1164,7 @@ mod tests {
             detail.contains("2.37.3") && detail.contains(why),
             "{detail}"
         );
-        let (state, detail) = lfs_silent(Ok("git version 2.47.1.windows.1\n"), why);
+        let (state, detail) = lfs_silent(Ok("git version 2.56.1.windows.1\n"), why);
         assert_eq!(state, CheckState::Skipped, "{detail}");
     }
 }
