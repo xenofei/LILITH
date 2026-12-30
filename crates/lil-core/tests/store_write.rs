@@ -3149,7 +3149,7 @@ async fn claude_notes_txt_and_agents_md_bak_are_allowed() {
 async fn an_unscoped_core_write_of_claude_md_is_refused() {
     // `Writer::Other`, the writer the core's own writes pass, is refused at a manifest edit, a
     // text edit and a commit's manifest: the store has no scope that lets it through. (Job
-    // completions are covered in `tests/jobs.rs`.)
+    // completions are covered in `tests/jobs/tools.rs`.)
     let ws = workspace();
     let store = ws.plain();
     let got = store
