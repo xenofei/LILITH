@@ -60,41 +60,51 @@ fn a_run_is_a_job_and_the_status_follows_it() {
     fx.stop();
 }
 
-/// Two drives used in turn. A run with no drive named leaves out the one that isn't connected:
-/// the job succeeds with the other's row, nothing is recorded of the one left out and the
-/// status is `ok`. Naming it still fails, and that failure makes the status `failed` only until
-/// the other drive has a later backup. With neither connected the job fails and the status says
-/// so. A copy of a drive on another volume is no drive in a drawer: it isn't left out, and its
-/// part fails.
-#[test] // spec: OPS-078, OPS-085, APP-134
-fn a_run_leaves_out_a_drive_that_isnt_connected_while_another_is() {
-    let mut fx = Fx::new();
-    let mut app = fx.app();
-    let first = add_drive(&mut app)["destination"]["id"].clone();
-    // Its own repository id, as restic gives every repository: with the first's it would be a
-    // copy of that drive.
+/// Two drives added, the second with its own repository id, as restic gives every repository
+/// (with the first's it would be a copy of that drive): their ids.
+fn add_two_drives(fx: &Fx, app: &mut TestApp) -> (Value, Value) {
+    let first = add_drive(app)["destination"]["id"].clone();
     let made = json!({"message_type": "initialized", "id": "5f1e00bb", "repository": "x"});
     fx.drive.script(&[row(&["init"], &[made.to_string()], 0)]);
     let (added, _) = approved(
-        &mut app,
+        app,
         "backup.destination_add",
         json!({"kind": "drive", "volume_guid": GUID2}),
     );
     assert_eq!(added["status"], "ok", "{added}");
-    let second = added["structured"]["destination"]["id"].clone();
-    let rows = |job: &Value| -> Vec<(Value, Value)> {
-        job["result"]["structured"]["results"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{job}"))
-            .iter()
-            .map(|r| (r["destination"].clone(), r["code"].clone()))
-            .collect()
-    };
+    (first, added["structured"]["destination"]["id"].clone())
+}
+
+#[allow(clippy::disallowed_methods)] // a folder of the test's own drive
+fn renamed(from: &Path, to: &Path) {
+    std::fs::rename(from, to).unwrap();
+}
+
+/// Each destination of a run's `job` with its error code.
+fn run_rows(job: &Value) -> Vec<(Value, Value)> {
+    job["result"]["structured"]["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{job}"))
+        .iter()
+        .map(|r| (r["destination"].clone(), r["code"].clone()))
+        .collect()
+}
+
+/// Two drives used in turn. A run with no drive named leaves out the one that isn't connected:
+/// the job succeeds with the other's row, nothing is recorded of the one left out and the
+/// status is `ok`. Naming it still fails, and that failure makes the status `failed` only until
+/// the other drive has a later backup. With neither connected the job fails and the status says
+/// so.
+#[test] // spec: OPS-078, OPS-085, APP-134
+fn a_run_leaves_out_a_drive_that_isnt_connected_while_another_is() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let (first, second) = add_two_drives(&fx, &mut app);
     let missing = json!("backup.destination_missing");
     let failed = "Last backup failed: open the Backups panel to see why";
     let job = run_backup(&mut app);
     assert_eq!(
-        rows(&job),
+        run_rows(&job),
         [(first.clone(), Value::Null), (second.clone(), Value::Null)]
     );
     let before = status(&mut app)["destinations"][0]["last_run"].clone();
@@ -103,7 +113,7 @@ fn a_run_leaves_out_a_drive_that_isnt_connected_while_another_is() {
     fx.clock.advance(Duration::from_secs(3_600));
     let job = run_backup(&mut app);
     assert_eq!(job["status"], "succeeded", "{job}");
-    assert_eq!(rows(&job), [(second.clone(), Value::Null)]);
+    assert_eq!(run_rows(&job), [(second.clone(), Value::Null)]);
     let s = status(&mut app);
     assert_eq!(
         (&s["state"], &s["line"]),
@@ -134,13 +144,80 @@ fn a_run_leaves_out_a_drive_that_isnt_connected_while_another_is() {
     for d in s["destinations"].as_array().unwrap() {
         assert_eq!(d["last_run"]["code"], missing, "none is left out: {s}");
     }
+    drop(app);
+    fx.stop();
+}
 
-    fx.drive.mounted2.store(true, Ordering::SeqCst);
-    fx.drive.mounted.store(true, Ordering::SeqCst);
-    fx.drive.swapped.store(true, Ordering::SeqCst);
-    let job = run_backup(&mut app);
-    assert_eq!(job["status"], "succeeded", "{job}");
-    assert_eq!(rows(&job), [(first, missing), (second, Value::Null)]);
+/// The five ways a drive can be found, each with another drive here: whether the status calls it
+/// `seen` or merely `away`, whether a run with no drive named leaves it out, and whether its
+/// failure still makes the status `failed` once the other has a later backup. Only an unplugged
+/// drive is left out and forgiven. One that is plugged in with its backup folder gone or
+/// another's marker, and a copy of it on another volume, are faults: kept, and still seen to fail.
+#[test] // spec: OPS-051, OPS-078, OPS-085, APP-134
+fn only_an_unplugged_drive_is_left_out_and_forgiven() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let (first, second) = add_two_drives(&fx, &mut app);
+    let missing = json!("backup.destination_missing");
+    let folder = fx.drive.root.join(BACKUPS_FOLDER);
+    let aside = fx.drive.root.join("aside");
+    let marker = folder.join(REPO_ID).join(MARKER_FILE);
+    let own = std::fs::read(&marker).unwrap();
+    let anothers =
+        json!({"id": "dst_77770000", "repo_id": "5f1e00cc", "created": "2026-12-01T10:00:00Z"});
+    for (case, seen, away) in [
+        ("here", true, false),
+        ("unplugged", false, true),
+        ("folder gone", false, false),
+        ("marker of another", false, false),
+        ("copy elsewhere", false, false),
+    ] {
+        fx.drive
+            .mounted
+            .store(case != "unplugged", Ordering::SeqCst);
+        fx.drive
+            .swapped
+            .store(case == "copy elsewhere", Ordering::SeqCst);
+        if case == "folder gone" {
+            renamed(&folder, &aside);
+        }
+        if case == "marker of another" {
+            write_file(&marker, anothers.to_string().as_bytes());
+        }
+
+        // Named, it is tried whatever became of it.
+        fx.clock.advance(Duration::from_secs(3_600));
+        let job = run_backup_with(&mut app, json!({"destination": first}));
+        let ended = if seen { Value::Null } else { missing.clone() };
+        assert_eq!(job["error"]["code"], ended, "{case}: {job}");
+        // With none named.
+        fx.clock.advance(Duration::from_secs(60));
+        let job = run_backup(&mut app);
+        assert_eq!(job["status"], "succeeded", "{case}: {job}");
+        let mut rows = vec![(first.clone(), ended), (second.clone(), Value::Null)];
+        if away {
+            rows.remove(0);
+        }
+        assert_eq!(run_rows(&job), rows, "{case}");
+        // The other drive's later backup.
+        fx.clock.advance(Duration::from_secs(60));
+        let job = run_backup_with(&mut app, json!({"destination": second}));
+        assert_eq!(job["status"], "succeeded", "{case}: {job}");
+        let s = status(&mut app);
+        let d = &s["destinations"][0];
+        assert_eq!(
+            (&d["seen"], &d["away"]),
+            (&json!(seen), &json!(away)),
+            "{case}: {s}"
+        );
+        let state = if seen || away { "ok" } else { "failed" };
+        assert_eq!(s["state"], state, "{case}: {s}");
+
+        if case == "folder gone" {
+            renamed(&aside, &folder);
+        }
+        write_file(&marker, &own);
+    }
     drop(app);
     fx.stop();
 }

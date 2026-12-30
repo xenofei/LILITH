@@ -1115,6 +1115,7 @@ fn every_warning_status_line_is_appendix_ls() {
             ..Learned::default()
         },
         seen: true,
+        away: false,
         checking: false,
         workspace_ok: Some(NOW - ago),
     };
@@ -1127,6 +1128,7 @@ fn every_warning_status_line_is_appendix_ls() {
     unseen.seen = false;
     let mut in_turn = unseen.clone();
     in_turn.learned.last_seen = Some(NOW - 30 * DAY);
+    in_turn.away = true;
     let mut other = known("Red", DAY);
     other.record.id = "dst_bbbbbbbb".into();
     let old = known("Blue", 9 * DAY);

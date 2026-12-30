@@ -121,7 +121,7 @@ function newestElsewhere(destinations, id) {
 
 // The panel's lines for one destination of `backup.status`, in order: [{text, tone}], `tone` ""
 // or "warning". The label in a card's title is the card's own. `elsewhereOk` is newestElsewhere():
-// while that is under 7 days old, this drive is used in turn with another and may be away for 30 days.
+// while that is under 7 days old, a drive merely `away` is used in turn with another and has 30 days.
 function destinationLines(core, d, nowMs, elsewhereOk) {
     const out = []
     const add = (text, tone) => out.push({text: text, tone: tone || ""})
@@ -137,7 +137,7 @@ function destinationLines(core, d, nowMs, elsewhereOk) {
         add("Protection: a drive at this PC")
     if (!d.seen)
         add("Not connected", "warning")
-    const awayDays = elsewhereOk && nowMs - Date.parse(elsewhereOk) < 7 * dayMs ? 30 : 7
+    const awayDays = d.away && elsewhereOk && nowMs - Date.parse(elsewhereOk) < 7 * dayMs ? 30 : 7
     if (d.last_ok && !d.seen && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= awayDays * dayMs))
         add("Backup drive not seen for " + awayDays + " days", "warning")
     if (run && run.outcome === "failed")

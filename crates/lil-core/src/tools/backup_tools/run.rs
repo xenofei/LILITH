@@ -123,27 +123,29 @@ impl Backups {
     }
 
     /// The destinations a run with none named backs up to (Appendix L `backup.run`): `records`
-    /// without those whose drive is absent, as long as another's is here. With none here it is
-    /// all of them, so the run fails and says why. A drive whose marker is another's is no
-    /// drive in a drawer: it stays, and its part fails.
+    /// without those merely away ([`drive::away`]), as long as another's drive is here. With none
+    /// here it is all of them, so the run fails and says why. A drive at fault stays, and its part
+    /// fails.
     async fn to_back_up(&self, records: Vec<Record>) -> Vec<String> {
         let volumes = self.volumes().await;
-        let found: Vec<(String, Found)> = blocking(move || {
-            let find = |r: Record| {
-                let found = drive::find(&r.drive(), &volumes);
-                (r.id, found)
-            };
-            records.into_iter().map(find).collect()
+        let (one_is_here, found) = blocking(move || {
+            let mut one_is_here = false;
+            let mut found = Vec::with_capacity(records.len());
+            for r in records {
+                let at = drive::find(&r.drive(), &volumes);
+                one_is_here |= matches!(at, Found::Here(_));
+                found.push((drive::away(&r.drive(), &at, &volumes), r.id));
+            }
+            (one_is_here, found)
         })
         .await;
-        let one_is_here = found.iter().any(|(_, f)| matches!(f, Found::Here(_)));
-        let (away, wanted): (Vec<_>, Vec<_>) = found
+        let (left_out, wanted): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .partition(|(_, f)| one_is_here && *f == Found::Absent);
-        for (id, _) in away {
+            .partition(|(away, _)| one_is_here && *away);
+        for (_, id) in left_out {
             tracing::info!(destination = %id, "a backup drive isn't connected, so the run leaves it out");
         }
-        wanted.into_iter().map(|(id, _)| id).collect()
+        wanted.into_iter().map(|(_, id)| id).collect()
     }
 
     pub(super) async fn run_tool(

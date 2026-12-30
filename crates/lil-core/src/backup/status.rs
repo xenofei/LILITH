@@ -42,7 +42,7 @@ use super::run::{Phase, end_line, partial_message, plain};
 /// Seven days: a drive not seen, or no backup, for this long is a warning.
 pub const WARN_AFTER_SECS: i64 = 7 * 86_400;
 
-/// Thirty days: a drive used in turn with another whose last backup is under
+/// Thirty days: a drive merely away, used in turn with another whose last backup is under
 /// [`WARN_AFTER_SECS`] old warns when it isn't seen for this long.
 pub const ROTATED_WARN_AFTER_SECS: i64 = 30 * 86_400;
 
@@ -111,6 +111,8 @@ pub struct DestinationStatus {
     pub kind: String,
     pub label: String,
     pub seen: bool,
+    /// It is merely away ([`super::drive::away`]); with `seen` false too, it is at fault.
+    pub away: bool,
     pub last_seen: Option<String>,
     pub last_ok: Option<String>,
     pub last_run: Option<LastRunStatus>,
@@ -139,6 +141,8 @@ pub struct Known {
     pub learned: Learned,
     /// Its drive is here now (`drive::find`).
     pub seen: bool,
+    /// [`DestinationStatus::away`].
+    pub away: bool,
     /// [`DestinationStatus::checking`].
     pub checking: bool,
     /// When the newest backup of the workspace asked about to it was saved; with no workspace
@@ -224,15 +228,17 @@ fn others_ok<'a>(k: &'a Known, known: &'a [Known]) -> impl Iterator<Item = i64> 
 }
 
 /// Whether `k`'s newest run failed, so that the state is `failed`. One that failed only because
-/// the drive wasn't there doesn't count once another drive has a later backup.
+/// the drive wasn't there doesn't count once another drive has a later backup, unless the drive is
+/// at fault now: neither here nor merely away.
 fn failed(k: &Known, known: &[Known]) -> bool {
     let Some(run) = &k.learned.last_run else {
         return false;
     };
-    let away = run.code.as_deref() == Some(codes::BACKUP_DESTINATION_MISSING.code);
+    let was_away =
+        run.code.as_deref() == Some(codes::BACKUP_DESTINATION_MISSING.code) && (k.seen || k.away);
     // Both times are RFC 3339 in UTC to the second, so their order is the texts'.
     let later = |ok: i64| lil_schema::time::rfc3339(ok) > run.at;
-    run.outcome == RunOutcome::Failed && !(away && others_ok(k, known).any(later))
+    run.outcome == RunOutcome::Failed && !(was_away && others_ok(k, known).any(later))
 }
 
 fn failed_step(k: &Known) -> Option<Step> {
@@ -269,7 +275,7 @@ fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
         }
     }
     let unseen_for = |k: &Known| {
-        let in_turn = others_ok(k, known).any(|ok| now - ok < WARN_AFTER_SECS);
+        let in_turn = k.away && others_ok(k, known).any(|ok| now - ok < WARN_AFTER_SECS);
         let after = if in_turn {
             ROTATED_WARN_AFTER_SECS
         } else {
@@ -335,6 +341,7 @@ fn destination(k: &Known, paths: bool) -> DestinationStatus {
         kind: KIND_DRIVE.to_string(),
         label: k.record.label.clone(),
         seen: k.seen,
+        away: k.away,
         last_seen: rfc3339(k.learned.last_seen),
         last_ok: rfc3339(k.learned.last_ok),
         last_run: k.learned.last_run.as_ref().map(|r| {
@@ -387,6 +394,7 @@ mod tests {
             },
             learned: Learned::default(),
             seen: true,
+            away: false,
             checking: false,
             workspace_ok: None,
         }
@@ -583,6 +591,7 @@ mod tests {
         let away = |days: i64| {
             let mut k = backed_up("dst_aaaaaaaa", "Blue", days * DAY);
             k.seen = false;
+            k.away = true;
             k
         };
         let other = |ago: i64| backed_up("dst_bbbbbbbb", "Red", ago);
@@ -597,14 +606,23 @@ mod tests {
             line(&[away(8), other(7 * DAY)]),
             warns("Backup drive not seen for 7 days")
         );
+        // One at fault, not merely away, has 7 days whatever the other holds.
+        let mut fault = away(8);
+        fault.away = false;
+        assert_eq!(
+            line(&[fault, other(DAY)]),
+            warns("Backup drive not seen for 7 days")
+        );
     }
 
     /// A run that found no drive leaves the state `failed` until another drive has a later
-    /// backup; any other failure stays `failed` whatever another drive got.
+    /// backup; one of a drive at fault now, and any other failure, stay `failed` whatever another
+    /// drive got.
     #[test] // spec: APP-134, OPS-085
     fn a_drive_that_was_away_is_no_failure_once_another_has_a_later_backup() {
         let mut away = backed_up("dst_aaaaaaaa", "Blue", 3 * DAY);
         away.seen = false;
+        away.away = true;
         away.learned.last_run = Some(LastRun {
             at: lil_schema::time::rfc3339(NOW - DAY),
             code: Some("backup.destination_missing".into()),
@@ -617,6 +635,13 @@ mod tests {
             line(&[away.clone(), other(DAY - 1)]),
             (State::Ok, "Backed up 23 hours ago".to_string())
         );
+        // Plugged in again, its own, and not backed up yet.
+        let mut back = away.clone();
+        (back.seen, back.away) = (true, false);
+        assert_eq!(line(&[back, other(60)]).0, State::Ok);
+        let mut fault = away.clone();
+        fault.away = false;
+        assert_eq!(line(&[fault, other(60)]).0, State::Failed);
         away.learned.last_run.as_mut().unwrap().code = Some("backup.tool".into());
         assert_eq!(line(&[away, other(60)]).0, State::Failed);
     }

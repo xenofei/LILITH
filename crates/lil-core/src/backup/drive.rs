@@ -125,6 +125,16 @@ pub fn find(record: &DriveRecord, volumes: &[Volume]) -> Found {
     }
 }
 
+/// Whether `record`, `found` so among the mounted `volumes`, is merely away: absent, and no volume
+/// with its GUID is mounted. A drive that is plugged in but whose folder or marker is gone, and an
+/// imposter, are faults (Appendix L "Marker file").
+pub fn away(record: &DriveRecord, found: &Found, volumes: &[Volume]) -> bool {
+    *found == Found::Absent
+        && !volumes
+            .iter()
+            .any(|v| v.guid.eq_ignore_ascii_case(&record.volume_guid))
+}
+
 /// [`repositories`] of `volume`, or none when it can't hold backups
 /// ([`WhyNot::NotFixedOrRemovable`]: a network, optical or RAM drive, never read for them): the
 /// one read both `backup.destinations`' `has_backups` and `lil backup reconnect`'s offer use.

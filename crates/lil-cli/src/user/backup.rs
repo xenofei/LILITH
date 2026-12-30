@@ -10,11 +10,12 @@
 //! **`run [--destination <id>]`** needs a running core and starts none: with none it says so
 //! on stderr and exits 2. It reads the destinations from `backup.status` (`suite.toml`'s
 //! order) and backs up to each in turn, or to the one named, with one `backup.run` job each. With
-//! none named, while at least one drive is connected, each one that isn't is left out: "<label>:
-//! not connected, so it was skipped." Every line names its destination: `<label>: <phase>` at
-//! each phase of the job (its `phase` on `job:<id>`; "Getting ready" while it runs with none
-//! yet), then "Backed up to <label>: <size> added.", "Partial backup to <label>: <n> files could not be read:" and the files
-//! (`backup.status`'s `files_unread`, the only paths it prints), or "<label>: <the error's
+//! none named, while at least one drive is here, each one that is merely away is left out:
+//! "<label>: not connected, so it was skipped." Every line names its destination: `<label>:
+//! <phase>` at each phase of the job (its `phase` on `job:<id>`; "Getting ready" while it runs
+//! with none yet), then "Backed up to <label>: <size> added.", "Partial backup to <label>: <n>
+//! files could not be read:" and the files (`backup.status`'s `files_unread`, the only paths it
+//! prints), or "<label>: <the error's
 //! message>". Ctrl+C asks the core to cancel the job that runs (`job.cancel`; a refusal is said on
 //! stderr, and the job is followed to its end), and a second
 //! Ctrl+C ends `lil` at once. After a cancel, whether the job ended cancelled or kept the backup
@@ -699,10 +700,10 @@ pub(crate) fn run_backups(
         .filter(|d| d["checking"] != true)
         .filter(|d| destination.is_none_or(|named| d["id"] == named))
         .collect();
-    // With none named, one that isn't connected is skipped while another is.
+    // With none named, one that is merely away is skipped while another is here.
     let skip = destination.is_none() && listed.iter().any(|d| d["seen"] == true);
     let (away, wanted): (Vec<&Value>, Vec<&Value>) =
-        listed.into_iter().partition(|d| skip && d["seen"] == false);
+        listed.into_iter().partition(|d| skip && d["away"] == true);
     for d in away {
         let label = text(&d["label"]);
         say(out, &format!("{label}: not connected, so it was skipped."));

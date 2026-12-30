@@ -763,7 +763,7 @@ struct ListArgs {
 #[serde(deny_unknown_fields)]
 struct RunArgs {
     /// One destination; when absent, every destination in `suite.toml`'s order, without those
-    /// whose drive is absent while another is here.
+    /// whose drive is unplugged while another is here.
     #[serde(default)]
     destination: Option<String>,
     /// `manual`, the default (the only tag a run takes).
@@ -956,7 +956,9 @@ impl Backups {
         let now = self.now();
         let mut known = Vec::with_capacity(records.len());
         for (record, checking) in records {
-            let seen = matches!(drive::find(&record.drive(), &volumes), Found::Here(_));
+            let found = drive::find(&record.drive(), &volumes);
+            let seen = matches!(found, Found::Here(_));
+            let away = drive::away(&record.drive(), &found, &volumes);
             if seen {
                 if let Err(e) = records::set_seen(db, &record.id, now).await {
                     tracing::warn!(destination = %record.id, kind = e.kind(), "the backup drive's last sighting can't be recorded");
@@ -987,6 +989,7 @@ impl Backups {
                 record,
                 learned,
                 seen,
+                away,
                 checking,
                 workspace_ok,
             });

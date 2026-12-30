@@ -367,7 +367,7 @@ TestCase {
         const second = "The second pass was cancelled; the backup from the first pass is kept."
         const destinations = [
             backedUp("dst_00000001", "Blue drive"),
-            Shapes.backupDestination("dst_00000002", "Green drive", {seen: false, last_ok: old, last_seen: isoAgo(30 * day),
+            Shapes.backupDestination("dst_00000002", "Green drive", {seen: false, away: true, last_ok: old, last_seen: isoAgo(30 * day),
                                                                      size_bytes: 1024}),
             Shapes.backupDestination("dst_00000003", "Red drive", {
                 last_run: Shapes.backupLastRun(isoAgo(hour), "failed", {code: "backup.destination_missing",
@@ -421,10 +421,13 @@ TestCase {
     }
 
     // A drive away for a while warns after 7 days, or after 30 while another drive's last backup is
-    // under 7 days old (two drives used in turn).
+    // under 7 days old (two drives used in turn). One at fault, not merely away, has 7 days always.
     function test_a_drive_used_in_turn_may_be_away_for_30_days() { // spec: OPS-085, APP-133
-        const away = days => backedUp("dst_00000001", "Blue drive", {seen: false, last_ok: isoAgo(days * day),
-                                                                     last_seen: isoAgo(days * day)})
+        const gone = (days, away) => backedUp("dst_00000001", "Blue drive", {seen: false, away: away,
+                                                                             last_ok: isoAgo(days * day),
+                                                                             last_seen: isoAgo(days * day)})
+        const away = days => gone(days, true)
+        const atFault = days => gone(days, false)
         const other = days => backedUp("dst_00000002", "Red drive", {last_ok: isoAgo(days * day)})
         const never = Shapes.backupDestination("dst_00000003", "Green drive")
         for (const [destinations, line] of [
@@ -432,7 +435,8 @@ TestCase {
                  [[away(8), never], "Backup drive not seen for 7 days"],
                  [[away(8), other(8)], "Backup drive not seen for 7 days"],
                  [[away(8), other(6)], "Not connected"],
-                 [[away(31), other(6)], "Backup drive not seen for 30 days"]]) {
+                 [[away(31), other(6)], "Backup drive not seen for 30 days"],
+                 [[atFault(8), other(6)], "Backup drive not seen for 7 days"]]) {
             // A new core numbers its calls from the start again.
             answered = {}
             const panel = loaded(makeCore(), destinations).panel

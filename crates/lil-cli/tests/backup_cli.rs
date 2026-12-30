@@ -591,6 +591,45 @@ fn run_skips_a_drive_that_isnt_connected_while_another_is() {
     );
 }
 
+/// Only an unplugged drive is skipped. One that is plugged in but whose backup folder is gone or
+/// holds another's marker, or that a copy on another volume stands for, is tried and says why it
+/// failed, and the other drive is still backed up: exit 1.
+#[test] // spec: OPS-051, OPS-078
+fn run_never_skips_a_drive_at_fault() {
+    let d = Drives::new(&["BLUE", "RED"], &[]);
+    let root = d.env.root().join("drives").join("BLUE");
+    let (folder, aside) = (root.join("LILITH-Backups"), root.join("aside"));
+    let marker = folder.join("5f1e00aa").join(".lilith-destination.json");
+    let own = std::fs::read(&marker).unwrap();
+    let anothers =
+        json!({"id": "dst_77770000", "repo_id": "5f1e00cc", "created": "2026-12-01T10:00:00Z"});
+    for case in ["folder gone", "marker of another", "copy elsewhere"] {
+        match case {
+            "folder gone" => std::fs::rename(&folder, &aside).unwrap(),
+            "marker of another" => write_file(&marker, anothers.to_string().as_bytes()),
+            _ => {
+                let red = d.env.root().join("drives").join("RED");
+                let rows = json!([volume(3, "BLUE", &root), volume(2, "RED", &red)]);
+                write_file(&d.volumes, rows.to_string().as_bytes());
+            }
+        }
+        let out = d.env.lil(&["backup", "run"]);
+        assert_eq!(out.code, 1, "{case}: {out:?}");
+        assert_eq!(
+            outcome_lines(&out.stdout),
+            [
+                "BLUE: The backup drive BLUE isn't connected. Connect it, then back up again.",
+                "Backed up to RED: 1.5 KiB added."
+            ],
+            "{case}: {out:?}"
+        );
+        if case == "folder gone" {
+            std::fs::rename(&aside, &folder).unwrap();
+        }
+        write_file(&marker, &own);
+    }
+}
+
 /// `list` prints a drive's backups newest first, one line each; an id that isn't a destination,
 /// or a drive that isn't connected, is the core's refusal on stderr, exit 1.
 #[test] // spec: OPS-078
