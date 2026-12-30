@@ -2206,6 +2206,8 @@ async fn an_accepted_move_never_flips_a_dependent_flag() {
     let open = fx.open().await;
     assert!(derived_stale(&open, LAMP).await);
     assert!(!derived_stale(&open, SPARE).await);
+    // Windows refuses the rename while the index reads a file in the folder (see above).
+    open.index.verify_pending(usize::MAX).await.unwrap();
 
     // Moved outside the suite: until the move is accepted no redirect exists, and the old name
     // resolves nowhere, on disk too, so it makes nothing stale.
