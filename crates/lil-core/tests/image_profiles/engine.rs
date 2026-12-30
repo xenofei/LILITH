@@ -58,6 +58,7 @@ async fn an_engine_whose_lists_lack_the_files_ends_the_job() {
 
 /// The configured ComfyUI under another spelling of its path, and through a link, is itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-130
+#[allow(clippy::disallowed_methods, reason = "a test's own link")]
 async fn the_configured_engine_is_known_by_any_path() {
     let fake = fitting_comfy();
     let links = tempfile::tempdir().unwrap();

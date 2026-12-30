@@ -7,6 +7,7 @@
 //! anything is sent when the engine isn't the one with these files.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -338,11 +339,11 @@ pub async fn check(
             return Err(cancelled(job));
         }
         let (class, input) = want.loader;
-        if !lists.contains_key(&want.loader) {
-            let list = listed(client, class, input).await.map_err(stopped)?;
-            lists.insert(want.loader, list);
-        }
-        match lists[&want.loader].iter().find(|l| same_name(l, name)) {
+        let list = match lists.entry(want.loader) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(listed(client, class, input).await.map_err(stopped)?),
+        };
+        match list.iter().find(|l| same_name(l, name)) {
             Some(theirs) => name.clone_from(theirs),
             None => unlisted.push(name.clone()),
         }

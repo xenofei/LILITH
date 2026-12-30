@@ -4,7 +4,7 @@
 //! - [`profiles`]: which model profile a picture is made with ([`choose`]).
 //! - [`files`]: whether that profile's files are there, as far as that is known without reading
 //!   one ([`state`]), and for certain, asked of the engine that will draw ([`check`]).
-//! - [`tools`]: `image.profiles`.
+//! - [`tools`] has `image.profiles`.
 //!
 //! The engines answer in files, folders and names; which file has which role, and what a person
 //! is told, is this module's. Like the other product modules it is registered by `server`, and
