@@ -34,14 +34,15 @@ pub(crate) type GuardedFiles = BTreeMap<(NoteId, &'static str), Guarded>;
 
 impl Store {
     /// The guarded files of the notes `ids`. Those that can't be read at first are all read again
-    /// together until `wait` says to stop ([`crate::store::wait_out_replace`]), so the files most
-    /// notes don't have cost one short wait in all.
+    /// together until `wait`, given the time of the first look's end, says to stop
+    /// ([`crate::store::wait_out_replace`]), so the files most notes don't have cost one short wait
+    /// in all.
     pub(crate) fn guarded_files<'a>(
         &self,
         ids: impl Iterator<Item = &'a NoteId>,
         wait: &dyn Fn(Instant) -> bool,
     ) -> GuardedFiles {
-        let start = Instant::now();
+        let mut start = None;
         let mut files = GuardedFiles::new();
         let mut unread: Vec<(NoteId, &'static str)> = ids
             .flat_map(|id| NOTE_FILES.map(|file| (id.clone(), file)))
@@ -56,7 +57,7 @@ impl Store {
                     Err(e) => failed.push((key, e)),
                 }
             }
-            if failed.is_empty() || !wait(start) {
+            if failed.is_empty() || !wait(*start.get_or_insert_with(Instant::now)) {
                 files.extend(
                     failed
                         .into_iter()
@@ -77,4 +78,28 @@ fn read_guarded(path: &Path) -> io::Result<Guarded> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(Guarded::Read(bytes, read_only))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// However long the first look takes, the time for more looks starts after it.
+    #[test] // spec: QA-094
+    fn the_wait_starts_after_the_first_look() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("dev-notes"));
+        let id = NoteId::new();
+        let looking = Cell::new(None);
+        let ids = std::iter::once(&id).inspect(|_| looking.set(Some(Instant::now())));
+        let waits = Cell::new(0);
+        store.guarded_files(ids, &|start| {
+            assert!(start > looking.get().unwrap());
+            waits.set(waits.get() + 1);
+            false
+        });
+        assert_eq!(waits.get(), 1);
+    }
 }
