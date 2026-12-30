@@ -2,14 +2,15 @@
 //!
 //! Windows records which process created another, and `taskkill /T` ends a program with
 //! everything below it. A detached child, in a process group of its own and out of the job
-//! ([`spawn_detached`]), is still below its creator. So the start takes two steps: a short-lived
-//! *launcher* starts the program and ends, and the program's recorded parent is then a process
-//! that is gone.
+//! ([`process::spawn_detached`]), is still below its creator. So the start takes two steps: a
+//! short-lived *launcher* starts the program and ends, and the program's recorded parent is then a
+//! process that is gone.
 //!
 //! The two halves talk over the launcher's stdin and stdout:
 //!
-//! 1. [`run_launcher`], in the launcher, starts the program with [`spawn_detached`] and writes one
-//!    line: `pid <n>`, or `error <Windows error code>`.
+//! 1. [`run_launcher`], in the launcher, starts the program, with [`process::spawn_detached`] or
+//!    [`process::spawn_no_activate`], and writes one line: `pid <n>`, or
+//!    `error <Windows error code>`.
 //! 2. It keeps its own handle to the program. While that is open Windows can't give the process id
 //!    to another process, and a program that has already ended can still be opened.
 //! 3. [`spawn_orphan`], in the program that wants the start, opens the process id and closes the
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_GEN_FAILURE, HANDLE};
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
 
-use crate::process::{self, ProcessHandle, SpawnRequest, spawn_detached};
+use crate::process::{self, ProcessHandle, SpawnRequest};
 
 /// The argument that makes a program act as a launcher ([`run_launcher`]).
 pub const LAUNCH_ARG: &str = "--launch";
@@ -40,11 +41,12 @@ const LINE_MAX: u64 = 64;
 /// program it started, whose recorded parent has then ended. Blocks for at most `within`.
 ///
 /// A launcher that ends without a line never ran (a missing library, say): what is returned is
-/// then its own handle, so the caller reads that exit code as it reads the program's.
+/// then its own handle, once it has ended, so the caller reads that exit code as it reads the
+/// program's.
 ///
 /// # Errors
 /// - The Windows error of the start that failed, the launcher's or the program's own, as
-///   [`spawn_detached`] gives it.
+///   [`process::spawn_detached`] gives it.
 /// - [`io::ErrorKind::TimedOut`], with no Windows error code, when `within` runs out. The launcher
 ///   isn't stopped, so the program may still start.
 pub fn spawn_orphan(req: &SpawnRequest, within: Duration) -> io::Result<ProcessHandle> {
@@ -61,6 +63,7 @@ pub fn spawn_orphan(req: &SpawnRequest, within: Duration) -> io::Result<ProcessH
     });
     let line = rx.recv_timeout(left()).map_err(|_| timed_out())??;
     if line.is_empty() {
+        wait_end(&launcher, left());
         let pid = launcher.id();
         return Ok(ProcessHandle::from_owned(OwnedHandle::from(launcher), pid));
     }
@@ -74,10 +77,11 @@ pub fn spawn_orphan(req: &SpawnRequest, within: Duration) -> io::Result<ProcessH
     Ok(program)
 }
 
-/// The launcher's half (module docs): starts `program`, says so on stdout and holds it until
-/// stdin closes, for [`HOLD`] at most. The caller then ends the process.
-pub fn run_launcher(program: &SpawnRequest) {
-    let started = spawn_detached(program);
+/// The launcher's half (module docs): runs `start`, which starts the program detached, says so on
+/// stdout and holds the program until stdin closes, for [`HOLD`] at most. The caller then ends the
+/// process.
+pub fn run_launcher(start: impl FnOnce() -> io::Result<ProcessHandle>) {
+    let started = start();
     let line = match &started {
         Ok(handle) => format!("pid {}\n", handle.pid()),
         Err(e) => {
@@ -101,8 +105,8 @@ pub fn run_launcher(program: &SpawnRequest) {
     drop(started);
 }
 
-/// Starts `req` with its stdin and stdout piped, in the exe's folder as [`spawn_detached`] does,
-/// so it never keeps the caller's folder in use.
+/// Starts `req` with its stdin and stdout piped, in the exe's folder as
+/// [`process::spawn_detached`] does, so it never keeps the caller's folder in use.
 fn start_launcher(req: &SpawnRequest) -> io::Result<Child> {
     let mut command = Command::new(&req.exe);
     command
@@ -155,6 +159,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::process::spawn_detached;
 
     /// A failure deadline only, never a measurement (QA-031).
     const DEADLINE: Duration = Duration::from_secs(30);

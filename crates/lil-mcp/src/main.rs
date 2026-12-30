@@ -5,6 +5,9 @@
 //! really is `mcp` (ARCH-047). For an `mcp` session it also starts a stopped suite app without
 //! focus after an `open_in` or `ui.show` (ARCH-015, [`launch`]). It logs as every process does
 //! (ARCH-117). It ends as soon as its input closes, whatever calls are in flight (ARCH-022).
+//!
+//! `lil-mcp --launch <exe> <arguments>` does none of this: it is the launcher that starts that app
+//! and ends, so that the app isn't a session's child ([`launch::run_as_launcher`]).
 
 mod core_link;
 mod launch;
@@ -16,6 +19,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use lil_platform::launch::LAUNCH_ARG;
 use rmcp::ServiceExt as _;
 use tokio::io::{AsyncRead, ReadBuf, Stdin};
 use tokio::sync::oneshot;
@@ -47,6 +51,10 @@ impl AsyncRead for Input {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == LAUNCH_ARG) {
+        return launch::run_as_launcher(args);
+    }
     // The shared log setup (ARCH-117, P4a-R20): `lil-mcp.<YYYY-MM-DD>.log` in the channel's
     // logs folder, never stdout, which is the MCP session's. A log that can't start stops
     // nothing.

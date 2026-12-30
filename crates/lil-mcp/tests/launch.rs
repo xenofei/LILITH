@@ -1,7 +1,8 @@
 //! `lil-mcp` starting a stopped suite app for an agent (ARCH-015, APP-065; Appendix G
 //! "`lil-mcp` launches"): only a `launch_command` whose `exe` is registered beside the core it
 //! reached, only for an `mcp` session, detached and without focus, with `--no-activate` before
-//! the URL, and only with its installed registration's own arguments. Driven through the binary under the fake `claude`, against a copied install (core,
+//! the URL, and only with its installed registration's own arguments; the app outlives the
+//! session. Driven through the binary under the fake `claude`, against a copied install (core,
 //! `lil-mcp` and `lil-fake-image` as `lil-image.exe` in one folder), with what
 //! `lil-fake-image` records in `%LIL_TEST_ROOT%\fake-image-args.jsonl`.
 
@@ -9,6 +10,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use lil_platform::process;
 use lil_testkit::{CoreFixture, McpStdio, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
@@ -27,12 +29,12 @@ fn copy(from: &Path, to: &Path) {
         .unwrap_or_else(|e| panic!("cannot copy {} to {}: {e}", from.display(), to.display()));
 }
 
-/// `apps\<name>.toml` in `dir`: `name` runs `exe` and opens PNG images.
-fn register(dir: &Path, name: &str, exe: &Path) {
+/// `apps\<name>.toml` in `dir`: `name` runs `exe` with `args` and opens PNG images.
+fn register(dir: &Path, name: &str, exe: &Path, args: &[&str]) {
     lil_testkit::files::write_file(
         &dir.join("apps").join(format!("{name}.toml")),
         format!(
-            "app = \"{name}\"\nexe = '{}'\n[[opens]]\ntypes = [\"image\"]\nformats = [\"png\"]\nintents = [\"open\"]\n",
+            "app = \"{name}\"\nexe = '{}'\nargs = {args:?}\n[[opens]]\ntypes = [\"image\"]\nformats = [\"png\"]\nintents = [\"open\"]\n",
             exe.display()
         )
         .as_bytes(),
@@ -46,7 +48,7 @@ fn install(env: &TestEnv) -> Install {
     copy(&bins.lil_core, &bin.join("lil-core.exe"));
     copy(&bins.lil_mcp, &bin.join("lil-mcp.exe"));
     copy(&bins.fake_image, &bin.join("lil-image.exe"));
-    register(&bin, "image", &bin.join("lil-image.exe"));
+    register(&bin, "image", &bin.join("lil-image.exe"), &[]);
     let core = CoreFixture::start_exe(env, &bin.join("lil-core.exe"));
     Install { bin, _core: core }
 }
@@ -110,13 +112,15 @@ fn png(env: &TestEnv) -> PathBuf {
     path
 }
 
-/// One run of `lil-fake-image`: its arguments, and how it was asked to show its first window
-/// (`STARTF_USESHOWWINDOW` set, `wShowWindow`).
+/// One run of `lil-fake-image`: its arguments, how it was asked to show its first window
+/// (`STARTF_USESHOWWINDOW` set, `wShowWindow`), its process id and its working folder.
 #[derive(Debug)]
 struct Run {
     args: Vec<String>,
     use_show_window: bool,
     show_window: u64,
+    pid: u32,
+    cwd: PathBuf,
 }
 
 /// `SW_SHOWNOACTIVATE`: shown without being activated (APP-065).
@@ -142,6 +146,14 @@ fn recorded(env: &TestEnv) -> Vec<Run> {
                 show_window: v["show_window"]
                     .as_u64()
                     .unwrap_or_else(|| panic!("no show_window: {l}")),
+                pid: v["pid"]
+                    .as_u64()
+                    .and_then(|pid| pid.try_into().ok())
+                    .unwrap_or_else(|| panic!("no pid: {l}")),
+                cwd: v["cwd"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no cwd: {l}"))
+                    .into(),
             }
         })
         .collect()
@@ -214,6 +226,59 @@ fn launches_a_stopped_registered_app_without_focus() {
     assert_eq!(runs[1].show_window, SW_SHOWNOACTIVATE, "{runs:?}");
 }
 
+/// Lets a `lil-fake-image --stay` end, also when the test fails.
+struct StopApp<'a>(&'a TestEnv);
+
+impl Drop for StopApp<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.root().join("fake-image-stop"), "");
+    }
+}
+
+/// Claude Code and Claude Desktop close a session with a tree kill, which must not reach the app
+/// `lil-mcp` started: its window may hold work.
+#[test] // spec: ARCH-015, ARCH-019
+fn a_tree_kill_of_the_client_leaves_an_opened_app_running() {
+    let env = TestEnv::new();
+    let install = install(&env);
+    // The registration's own argument keeps the stand-in running, as an open window does.
+    register(
+        &install.bin,
+        "image",
+        &install.bin.join("lil-image.exe"),
+        &["--stay"],
+    );
+    let target = png(&env);
+    let mut mcp = install.mcp(&env);
+    let stop = StopApp(&env);
+    let (is_error, _, text) = call(
+        &mut mcp,
+        "open_in",
+        json!({"app": "image", "target": target.to_string_lossy(), "intent": "open"}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Started image in the background."), "{text}");
+    let runs = until_recorded(&env, 1);
+    let app = process::open(runs[0].pid).expect("open the app");
+    assert_eq!(app.exit_code().unwrap(), None, "it doesn't stay: {runs:?}");
+    // It runs in its own folder, not in the session's.
+    assert_eq!(runs[0].cwd, install.bin, "{runs:?}");
+
+    mcp.tree_kill();
+
+    assert_eq!(
+        app.exit_code().unwrap(),
+        None,
+        "the app went with its client"
+    );
+    drop(stop);
+    let deadline = Instant::now() + DEADLINE;
+    while app.exit_code().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the stand-in app doesn't end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// `lil-mcp` adds a line to the result for every start it tries, before `tools/call` answers,
 /// so a result without "in the background" proves no start was tried: that is the assertion.
 /// The wait for a late run afterwards is only a backstop.
@@ -238,7 +303,12 @@ fn never_launches_an_unregistered_exe() {
     let elsewhere = env.root().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     copy(&ensure_built().fake_image, &elsewhere.join("viewer.exe"));
-    register(&env.env.data_dir(), "viewer", &elsewhere.join("viewer.exe"));
+    register(
+        &env.env.data_dir(),
+        "viewer",
+        &elsewhere.join("viewer.exe"),
+        &[],
+    );
     // An external registration naming the suite's own exe, with a Qt option that would load a
     // plugin from a folder of its choosing. It never starts the app, and its arguments never reach
     // it.

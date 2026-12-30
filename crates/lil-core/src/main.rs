@@ -20,7 +20,7 @@ use std::time::Duration;
 use lil_core::{CoreConfig, CoreExit, claim_pipe, start_claimed};
 use lil_platform::Env;
 use lil_platform::launch::{LAUNCH_ARG, run_launcher};
-use lil_platform::process::SpawnRequest;
+use lil_platform::process::{SpawnRequest, spawn_detached};
 
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).is_some_and(|a| a == LAUNCH_ARG) {
@@ -40,11 +40,13 @@ fn launch() -> ExitCode {
     let Ok(exe) = std::env::current_exe() else {
         return ExitCode::from(CoreExit::Startup(String::new()).code());
     };
-    run_launcher(&SpawnRequest {
-        exe,
-        args: Vec::new(),
-        extra_env: Vec::new(),
-        remove_env: Vec::new(),
+    run_launcher(|| {
+        spawn_detached(&SpawnRequest {
+            exe,
+            args: Vec::new(),
+            extra_env: Vec::new(),
+            remove_env: Vec::new(),
+        })
     });
     ExitCode::SUCCESS
 }
