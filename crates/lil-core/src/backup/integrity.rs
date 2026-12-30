@@ -31,7 +31,9 @@
 //! is never opened, so never downloaded: it is counted as skipped, and its finding, if it has
 //! one, stays; an online-only manifest is counted apart (`skipped_manifests`), and its files'
 //! findings stay. A file, manifest or database that can't be read now (locked, denied, not
-//! parsed) is no finding either way: a finding it has stays.
+//! parsed) is no finding either way: a finding it has stays. A file is `missing` only while its
+//! manifest is still there: when the drive or the asset's folder went away after the manifest was
+//! read, neither is found, and the file counts as one that can't be read now.
 //!
 //! **Findings** are raised once: a later cycle that finds one again keeps it as it is (its
 //! `found_at` too), a check that finds the file or database matching again drops it, and a
@@ -1146,6 +1148,8 @@ fn walk(
                         return w;
                     }
                     Checked::Unread => Seen::Kept,
+                    // The drive or the asset's folder went away: nothing says the file is gone.
+                    Checked::Missing if !is_there(probe, &files.root, manifest) => Seen::Kept,
                     Checked::Skipped => {
                         w.skipped += 1;
                         Seen::Kept
@@ -1238,6 +1242,11 @@ fn sealed_files(probe: &dyn Probe, root: &Path, manifest: &str) -> Listed {
         Ok((parsed, _)) => Listed::Files(parsed.view().hashes.into_iter().collect()),
         Err(_) => Listed::Unread,
     }
+}
+
+/// Whether the manifest at `manifest` (workspace-relative) can still be found.
+fn is_there(probe: &dyn Probe, root: &Path, manifest: &str) -> bool {
+    relative(manifest).is_ok_and(|rel| probe.identity(&root.join(rel)).is_ok())
 }
 
 /// The ref of the sealed version `inner` (a path in the asset folder) is in: its version folder
@@ -1592,16 +1601,29 @@ mod tests {
     use super::*;
 
     /// A probe that says the files named are online-only and panics when one is opened, and
-    /// fails to open those `unreadable` names.
+    /// fails to open those `unreadable` names. The folder `goes_away` can't be reached any more
+    /// once a file in it was `opened`.
     #[derive(Debug, Default)]
     struct Cloud {
         placeholders: Vec<PathBuf>,
         unreadable: Mutex<Vec<PathBuf>>,
         opened: Mutex<Vec<PathBuf>>,
+        goes_away: Mutex<Option<PathBuf>>,
     }
 
     impl Probe for Cloud {
         fn identity(&self, path: &Path) -> io::Result<FileIdentity> {
+            if let Some(folder) = &*self.goes_away.lock().unwrap()
+                && path.starts_with(folder)
+                && self
+                    .opened
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.starts_with(folder))
+            {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
             let mut id = SystemProbe.identity(path)?;
             if self.placeholders.iter().any(|p| p == path) {
                 id.attributes |= lil_platform::fs::PLACEHOLDER_ATTRIBUTES;
@@ -1815,6 +1837,8 @@ mod tests {
             start = Start::Continue;
             total.checked_files += r.checked_files;
             total.found.extend(r.found);
+            total.mismatched.extend(r.mismatched);
+            total.clean = r.clean;
             total.skipped += r.skipped;
             total.skipped_manifests += r.skipped_manifests;
             if r.cycle_done || r.idle {
@@ -2266,6 +2290,64 @@ mod tests {
         probe.unreadable.lock().unwrap().clear();
         let r = run_cycle(&pass, &t, Start::Begin).await;
         assert_eq!((r.checked_files, r.found.len()), (1, 0), "{r:?}");
+        fx.states.close();
+    }
+
+    /// The files of an asset whose folder goes away after its manifest was read aren't missing:
+    /// none is found, a finding one has stays as it is, so the cycle isn't clean, and the cycle
+    /// goes on with the next asset and ends, however the steps fall. (A file gone beside its
+    /// manifest is `missing`: [`each_mismatch_is_found_once_and_nothing_is_repaired`].)
+    #[tokio::test] // spec: OPS-109
+    async fn a_folder_that_goes_away_during_a_check_has_no_missing_files() {
+        let fx = fx();
+        let ws = workspace(&[
+            ("a", "v1.0.0/x.png", b"before"),
+            ("a", "v1.0.0/y.png", b"fine"),
+            ("b", "v1.0.0/z.png", b"fine too"),
+        ]);
+        let folder = ws.root.join("projects").join("p").join("assets").join("a");
+        let changed = folder.join("v1.0.0").join("x.png");
+        put(&changed, b"after");
+        let t = target(&ws, Vec::new());
+        let probe = Arc::new(Cloud::default());
+        let pass = fx.pass(probe.clone());
+        assert_eq!(
+            run_cycle(&pass, &t, Start::Begin).await.found,
+            [Kind::Changed]
+        );
+        *probe.goes_away.lock().unwrap() = Some(folder);
+        for step_files in [Timing::default().step_files, 1] {
+            probe.opened.lock().unwrap().clear();
+            let timing = Timing {
+                step_files,
+                ..Timing::default()
+            };
+            let (mut start, mut checked, mut steps) = (Start::Begin, 0, 0);
+            let last = loop {
+                let r = pass.step(&t, start, timing, never()).await.unwrap();
+                start = Start::Continue;
+                checked += r.checked_files;
+                steps += 1;
+                assert!(r.found.is_empty() && r.mismatched.is_empty(), "{r:?}");
+                assert!(steps < 10, "the cycle doesn't end: {r:?}");
+                if r.cycle_done {
+                    break r;
+                }
+            };
+            assert!(!last.clean, "x.png's finding stays: {last:?}");
+            assert_eq!(checked, 1, "only the other asset's file was checked");
+            let status = pass
+                .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
+                .await
+                .unwrap();
+            let kinds: Vec<Kind> = status.findings.iter().map(|f| f.kind).collect();
+            assert_eq!(kinds, [Kind::Changed]);
+        }
+        *probe.goes_away.lock().unwrap() = None;
+        put(&changed, b"before");
+        let r = run_cycle(&pass, &t, Start::Begin).await;
+        assert!(r.clean, "{r:?}");
+        assert_eq!(r.checked_files, 3, "{r:?}");
         fx.states.close();
     }
 
