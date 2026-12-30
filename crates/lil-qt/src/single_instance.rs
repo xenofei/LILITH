@@ -72,21 +72,21 @@ pub const BUDGET: Duration = Duration::from_secs(2);
 pub const DENY_BOUND: Duration = Duration::from_secs(10);
 /// How long a launch waits for a closing instance to go before it starts without the pipe:
 /// longer than the instance's end may take (its denies in flight, then its last exchange), so
-/// a launch never gives up just before the pipe goes (review M-13).
+/// a launch never gives up just before the pipe goes.
 pub const CLOSING_WAIT: Duration = Duration::from_secs(15);
-/// What the shell's banner says when another program holds the pipe (review I-2, M-10).
+/// What the shell's banner says when another program holds the pipe.
 pub const NOTICE_HELD: &str = "Another program, or a LILITH this launch couldn't check, holds \
                                LILITH's launch channel, so this launch opened a window of its own.";
-/// What it says when LILITH's own instance never answered (review M-14).
+/// What it says when LILITH's own instance never answered.
 pub const NOTICE_BUSY: &str =
     "The running LILITH didn't answer in time, so this launch opened a window of its own.";
-/// What it says when LILITH's own instance refused this launch (review M-21).
+/// What it says when LILITH's own instance refused this launch.
 pub const NOTICE_NOT_ACCEPTED: &str =
     "The running LILITH didn't accept this launch, so it opened a window of its own.";
-/// What it says when this start can't tell who it is, so trusts no instance (review M-21).
+/// What it says when this start can't tell who it is, so trusts no instance.
 pub const NOTICE_SELF_UNKNOWN: &str = "LILITH couldn't check which program it is, so this \
                                        launch opened a window of its own.";
-/// What it says when LILITH's own instance was still closing after [`CLOSING_WAIT`] (M-13).
+/// What it says when LILITH's own instance was still closing after [`CLOSING_WAIT`].
 pub const NOTICE_CLOSING: &str =
     "The running LILITH was still closing, so this launch opened a window of its own.";
 /// What it says when whatever holds the pipe started the exchange and never finished it.
@@ -123,9 +123,9 @@ pub enum ForwardError {
     /// Every instance of the pipe stayed busy for the whole budget: nothing served it.
     Busy,
     /// LILITH's own instance (this exe, this user, checked) didn't accept this launch: it can't
-    /// tell who it is, or it runs at a higher integrity level (review M-21).
+    /// tell who it is, or it runs at a higher integrity level.
     NotAccepted,
-    /// This process can't tell who it is, so it trusts no peer (review M-21).
+    /// This process can't tell who it is, so it trusts no peer.
     SelfUnknown,
     /// The running instance is closing: it took nothing.
     Closing,
@@ -322,7 +322,7 @@ impl InstanceServer {
     }
 
     /// Closes the pipe and joins its thread, keeping what was taken: once this returns, nothing
-    /// more is taken, and [`InstanceServer::next`] has every launch that was (review M-12).
+    /// more is taken, and [`InstanceServer::next`] has every launch that was.
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.stop.notify_one();
@@ -473,8 +473,8 @@ impl Drop for RefusalLog {
 
 /// The server's side of one exchange: the arguments, once answered `{"ok": true}`, or `None`
 /// once answered "closing". A client that isn't this exe, run as this user at this process's
-/// integrity level or above, is answered `{"untrusted": true}` and nothing more (review M-16,
-/// I-6): a second launch always is.
+/// integrity level or above, is answered `{"untrusted": true}` and nothing more: a second launch
+/// always is.
 async fn exchange(
     mut client: NamedPipeServer,
     app: &str,
@@ -602,9 +602,8 @@ impl Identity {
 
 /// ARCH-027 for the app's pipe, either way: the peer is this exe, run as this user, at an
 /// integrity level no lower than this process's, with a token that is neither restricted nor
-/// an AppContainer's (review I-1, I-6, M-20). A lower-integrity or restricted copy of the same
-/// exe (a sandboxed helper's child, say) is no peer to hand a launch or a deny token to, nor to
-/// take one from.
+/// an AppContainer's. A lower-integrity or restricted copy of the same exe (a sandboxed helper's
+/// child, say) is no peer to hand a launch or a deny token to, nor to take one from.
 pub fn peer_is_trusted(peer: &PeerInfo, me: &Identity) -> bool {
     peer.token.integrity >= me.integrity
         && !peer.token.restricted
@@ -645,8 +644,8 @@ fn server_refusal(peer: &PeerInfo, me: &Identity, opened_at: u64) -> Option<Stri
     identity_refusal(peer, me)
 }
 
-/// Process `pid`, inspected now through one handle (review M-19), judged by `refusal`: why it
-/// can't be trusted, which includes that it can't be inspected.
+/// Process `pid`, inspected now through one handle, judged by `refusal`: why it can't be trusted,
+/// which includes that it can't be inspected.
 fn judged(
     pid: u32,
     me: &Identity,
@@ -668,7 +667,7 @@ pub fn forward(env: &Env, app: &str, confirm: bool, args: &[String]) -> Result<u
     forward_granting(env, app, confirm, args, true)
 }
 
-/// [`forward`], allowing the instance the foreground only with `grant_foreground` (review M-3).
+/// [`forward`], allowing the instance the foreground only with `grant_foreground`.
 fn forward_granting(
     env: &Env,
     app: &str,
@@ -724,7 +723,7 @@ fn forward_as(
                     }
                     Err(ConnectError::Busy) => tokio::time::sleep(BUSY_RETRY).await,
                     // Held by a pipe whose DACL, or whose integrity label, leaves this launch
-                    // out (review I-2).
+                    // out.
                     Err(ConnectError::Io(e)) => {
                         tracing::warn!(answered = true, error = %e, "the app's pipe can't be opened");
                         return Err(ForwardError::Untrusted);
@@ -733,7 +732,7 @@ fn forward_as(
             };
             let opened_at = now();
             let pid = server_pid(&client).map_err(|_| ForwardError::Untrusted)?;
-            // Before a byte is written (I-1, I-6).
+            // Before a byte is written.
             if let Some(why) = judged(pid, me, |peer, me| server_refusal(peer, me, opened_at)) {
                 tracing::warn!(
                     answered = true,
@@ -747,7 +746,7 @@ fn forward_as(
             let mut reader = BufReader::new(reader);
             let hello = read_line(&mut reader).await.map_err(after_trust)?;
             if hello["untrusted"] == true {
-                // LILITH's own instance, checked above, refused this launch (review M-21).
+                // LILITH's own instance, checked above, refused this launch.
                 tracing::warn!(answered = true, pid, "the running LILITH didn't accept this launch");
                 return Err(ForwardError::NotAccepted);
             }
@@ -1057,7 +1056,7 @@ fn instance(plan: &mut BootPlan, env: &Env, confirm: bool, grant: bool) -> Start
 }
 
 /// Starts again, each as a launch of its own, the forwarded launches `open` the window never
-/// took before the instance's end (review I-3, M-15): `spawn(exe, args)` is
+/// took before the instance's end: `spawn(exe, args)` is
 /// `lil_platform::process::spawn_no_activate_verbatim` in the app, whose command line
 /// (`"<exe>" <arg> …`, nothing escaped) reads back through `plan_boot` to the same arguments.
 /// How many started.
@@ -1215,18 +1214,18 @@ mod tests {
             &peer(own.clone(), &sid.to_lowercase(), MEDIUM),
             &me
         ));
-        // A peer above this process (elevated) is no risk to it; one below is (review I-6).
+        // A peer above this process (elevated) is no risk to it; one below is.
         assert!(peer_is_trusted(&peer(own.clone(), sid, HIGH), &me));
         assert!(!peer_is_trusted(&peer(own.clone(), sid, LOW), &me));
         assert!(!peer_is_trusted(&peer(own.clone(), sid, 0), &me));
-        // A restricted or AppContainer token, at Medium all the same (review M-20).
+        // A restricted or AppContainer token, at Medium all the same.
         let mut restricted = peer(own.clone(), sid, MEDIUM);
         restricted.token.restricted = true;
         assert!(!peer_is_trusted(&restricted, &me));
         let mut contained = peer(own.clone(), sid, MEDIUM);
         contained.token.app_container = true;
         assert!(!peer_is_trusted(&contained, &me));
-        // An elevated instance takes nothing from a Medium launch (review M-16).
+        // An elevated instance takes nothing from a Medium launch.
         let elevated = Identity {
             integrity: HIGH,
             ..me.clone()
@@ -1513,7 +1512,7 @@ mod tests {
             "S-1-5-21-1-2-3-1001".to_string(),
         );
         // Each restart's command line reads back to the same arguments: the trailing backslash
-        // of a quoted folder stays one (review M-15).
+        // of a quoted folder stays one.
         let lines = lines.into_inner().unwrap();
         for (line, args) in lines.iter().zip(&open) {
             let plan = crate::args::plan_boot(line, &env);

@@ -2,7 +2,7 @@
 //!
 //! Everything outside [`qt`] is Qt-free, so it builds and tests with default features and no Qt
 //! installed. [`plan_boot`] settles a start before Qt does: `apps/lil-image/main.cpp` calls it
-//! first, and Qt sees only what the plan hands it (Checkpoint A I-3):
+//! first, and Qt sees only what the plan hands it:
 //! - **argv:** [`BootPlan::qt_args`] is the program name alone, whatever the command line says, so
 //!   Qt never parses an option such as `-platformpluginpath` from a crafted link. LILITH's own
 //!   arguments come only from the raw command line (P4a-R3).
@@ -152,12 +152,12 @@ const CLEAR_EXACT: [&str; 6] = [
     "TZ",
 ];
 
-/// The environment variables to remove before Qt is initialised (Checkpoint A I-3, as ruled at
-/// review): every name starting with `QT_`, `QML_`, `QML2_`, `QSG_`, `QV4_`, `QTWEBENGINE` or
-/// `VK_LOADER_`, and `VK_INSTANCE_LAYERS`, `VK_LAYER_PATH`, `VK_ADD_LAYER_PATH`,
-/// `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`, and `TZ`, from `names` (the process's variable
-/// names), keeping each name as it was spelled. `TZ` is there because the C runtime gives QML's
-/// local time from it, and the core's and the bridge's calendar come from Windows (CORE-012).
+/// The environment variables to remove before Qt is initialised: every name starting with `QT_`,
+/// `QML_`, `QML2_`, `QSG_`, `QV4_`, `QTWEBENGINE` or `VK_LOADER_`, and `VK_INSTANCE_LAYERS`,
+/// `VK_LAYER_PATH`, `VK_ADD_LAYER_PATH`, `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`, and `TZ`,
+/// from `names` (the process's variable names), keeping each name as it was spelled. `TZ` is
+/// there because the C runtime gives QML's local time from it, and the core's and the bridge's
+/// calendar come from Windows (CORE-012).
 pub fn qt_env_to_clear<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     names
         .into_iter()

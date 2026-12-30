@@ -158,7 +158,7 @@ const EVENTS_CAPACITY: usize = 1024;
 const BACKLOG_MAX: usize = CLIENT_QUEUE;
 /// The bytes (topic and data, as JSON) of the events the session keeps itself, past which it
 /// drops them for one `resync_required` per topic too: 1,024 preview frames of about 1.4 MB
-/// each fit the count, not this (jobs M-4 carry).
+/// each fit the count, not this.
 const BACKLOG_BYTES_MAX: usize = 64 * 1024 * 1024;
 
 /// Where the session stands (APP-034, APP-036, ARCH-100).
@@ -1645,7 +1645,7 @@ mod tests {
     }
 
     /// A backlog whose events pass [`BACKLOG_BYTES_MAX`] gives way as a full one does, however
-    /// few the events: one `resync_required` per topic at its newest seq (jobs M-4 carry).
+    /// few the events: one `resync_required` per topic at its newest seq.
     #[test] // spec: ARCH-032
     fn a_backlog_past_its_byte_bound_becomes_one_resync_per_topic() {
         let (tx, mut rx) = mpsc::channel(1);

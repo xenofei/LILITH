@@ -720,7 +720,7 @@ impl Detail {
     pub fn from_value(result: Value) -> Detail {
         if let Some(error) = result.get("error").filter(|e| e.is_object()) {
             return match error.get("code").and_then(Value::as_str) {
-                // A name whose redirect chain ends nowhere is gone too (fix round 2, m3).
+                // A name whose redirect chain ends nowhere is gone too.
                 Some("asset.unknown" | "ref.redirect_broken") => {
                     Detail::gone_as(GoneReason::Unknown)
                 }
@@ -914,7 +914,7 @@ impl Detail {
         // Stable: runs with the same `created` (or none) keep the manifest's order. `created`
         // compares as text: the core writes one fixed form, `YYYY-MM-DDTHH:MM:SSZ`
         // (`lil_schema::time::rfc3339`), which sorts as text in time order; `lil_schema::time`
-        // has no parser, so a hand-written fraction or offset sorts by its text (L2).
+        // has no parser, so a hand-written fraction or offset sorts by its text.
         order.sort_by(|&a, &b| {
             let (a, b) = (&self.runs[a].created, &self.runs[b].created);
             match (a, b) {
@@ -940,7 +940,7 @@ impl Detail {
             let open = run.is_open();
             let qa = self.qa.get(&run.run_id).unwrap_or(&no_qa);
             // Each take's files by name, for its preview (two subfolders may hold one name: the
-            // first wins). The primary is the one the grouping chose, by its index (L3).
+            // first wins). The primary is the one the grouping chose, by its index.
             let mut files: HashMap<(u32, &str), &CandidateFile> = HashMap::new();
             for (f, take) in run.files.iter().zip(file_takes(run)) {
                 if let Some(take) = take {
@@ -1579,12 +1579,12 @@ mod tests {
             json!({}),
         );
         let d = Detail::from_get(&get(json!({"notes": [on_file]})));
-        // Listed on the later version with its file (fix round 1, I3).
+        // Listed on the later version with its file.
         assert_eq!(
             shown(&d, "1.1.0"),
             [("open".to_string(), Some("1.0.0".to_string()))]
         );
-        // It names 1.0.0's file, so on 1.1.0 it is pinned on no file (fix round 2, N2).
+        // It names 1.0.0's file, so on 1.1.0 it is pinned on no file.
         let target = Target::Version {
             version: "1.1.0".parse().unwrap(),
             file: Some("A_CUT.png".into()),
@@ -1713,7 +1713,7 @@ mod tests {
     }
 
     /// A read that answers `ref.redirect_broken` is gone, its reason unknown, as
-    /// `asset.unknown` is: the name's redirect chain ends nowhere (fix round 2, m3).
+    /// `asset.unknown` is: the name's redirect chain ends nowhere.
     #[test]
     fn a_read_that_answers_redirect_broken_is_gone_as_unknown() {
         let broken = json!({"error": {"code": "ref.redirect_broken", "message": "m",
@@ -1739,14 +1739,14 @@ mod tests {
         assert_eq!(failed.gone(), None);
         assert_eq!(failed.failed().unwrap()["code"], json!("store.io"));
         assert_eq!(Detail::from_get(&get(json!({}))).gone(), None);
-        // Anything but an asset's detail is a failed read (fix round 1, I1).
+        // Anything but an asset's detail is a failed read.
         for bad in [
             json!([1, 2]),
             Value::Null,
             json!("x"),
             json!({}),
             json!({"error": "text"}),
-            // An empty `asset_id`, alone or in an otherwise whole detail (fix round 3, R13).
+            // An empty `asset_id`, alone or in an otherwise whole detail.
             json!({"asset_id": ""}),
             get(json!({"asset_id": ""})),
         ] {
@@ -2084,14 +2084,14 @@ mod tests {
             ]
         );
         // One file: only the notes pinned on it, compared without regard to case. 1.0.0's note
-        // on `a_cut.png` names 1.0.0's file: listed above, pinned on no file of 1.1.0 (N2).
+        // on `a_cut.png` names 1.0.0's file: listed above, pinned on no file of 1.1.0.
         assert_eq!(
             shown(json!({"version": "1.1.0", "file": "B_MASK.png"})),
             [row("n_00000003", "b_mask.png", None, false)]
         );
         assert!(shown(json!({"version": "1.1.0", "file": "A_CUT.png"})).is_empty());
-        // The display file, by its name or as "" (N3): its own display-file notes and the
-        // carried ones (the pins on the picture).
+        // The display file, by its name or as "": its own display-file notes and the carried ones
+        // (the pins on the picture).
         for display in ["b.png", ""] {
             assert_eq!(
                 shown(json!({"version": "1.1.0", "file": display})),
@@ -2125,9 +2125,8 @@ mod tests {
         );
     }
 
-    /// Plan 4c follow-up review M-2 (row 34): a stored target whose `file` isn't text (`null`
-    /// included) is no target here either, as the core reads it: no pin on the version's
-    /// display file, none carried to a later version.
+    /// A stored target whose `file` isn't text (`null` included) is no target here either, as
+    /// the core reads it: no pin on the version's display file, none carried to a later version.
     #[test] // spec: CORE-180, APP-165
     fn a_note_whose_file_isnt_text_is_pinned_nowhere() {
         for file in [json!(5), json!(null)] {
@@ -2210,7 +2209,7 @@ mod tests {
         let takes = Detail::from_get(&result).take_rows();
         let y = takes.iter().find(|t| t.file == "y.png").unwrap();
         assert_eq!(y.qa, json!({"size": "pass"}));
-        // The other way: a lower-case entry for an upper-case file (N5).
+        // The other way: a lower-case entry for an upper-case file.
         let mut result = get(json!({}));
         result["candidate_runs"][1]["files"][2]["path"] = json!("candidates/r_20261201_0900/Y.PNG");
         let takes = Detail::from_get(&result).take_rows();
@@ -2354,7 +2353,7 @@ mod tests {
     }
     #[test] // spec: APP-161, CORE-023
     fn a_take_is_its_primary_not_a_same_named_companion() {
-        // Take 2's companion `sub/y.png` is listed before its primary `y.png` (fix round 3, L3).
+        // Take 2's companion `sub/y.png` is listed before its primary `y.png`.
         let mut result = get(json!({}));
         let files = result["candidate_runs"][1]["files"].as_array_mut().unwrap();
         files.insert(
@@ -2378,7 +2377,7 @@ mod tests {
     #[test] // spec: CORE-180, APP-163
     fn a_note_on_a_run_counts_only_while_the_run_is_open() {
         // When the core gives no `counted`: the run is open by `CandidateRun::is_open`'s rule,
-        // `status` absent or "open", and not trashed (fix round 4, reversing round 3's N3).
+        // `status` absent or "open", and not trashed.
         let on_run = |status: Option<&str>, trashed: bool, extra: Value| -> bool {
             let mut result = get(json!({}));
             let run = result["candidate_runs"][1].as_object_mut().unwrap();

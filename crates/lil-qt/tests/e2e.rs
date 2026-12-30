@@ -3,11 +3,10 @@
 //! `cargo test --locked -p lil_qt --features qt --test e2e`, with `QMAKE` naming the Qt pair's
 //! qmake and its `bin` on `PATH`.
 //!
-//! **The Qt test identity (ruling Q4).** A real test core grants `ui:*` only to an app it can
-//! verify from the client process's image: `lil-image.exe`, or on a test channel
-//! `lil-test-app.exe`, in the folder of the core's own executable (ARCH-045, ARCH-046). A
-//! cargo test binary is `cli`, and `cli` can't answer a confirmation (`caller.not_allowed`).
-//! So each test runs in two processes:
+//! **The Qt test identity.** A real test core grants `ui:*` only to an app it can verify from the
+//! client process's image: `lil-image.exe`, or on a test channel `lil-test-app.exe`, in the folder
+//! of the core's own executable (ARCH-045, ARCH-046). A cargo test binary is `cli`, and `cli` can't
+//! answer a confirmation (`caller.not_allowed`). So each test runs in two processes:
 //! 1. **The launcher** (the test as cargo runs it) copies the test binaries' `lil-core.exe` and
 //!    this test binary itself, renamed `lil-test-app.exe`, into a fresh folder, and runs that
 //!    copy with `--exact <test> --test-threads=1` and `LIL_QT_E2E_CHILD=1`. It only checks the
@@ -39,7 +38,7 @@ use serde_json::{Value, json};
 /// Set in the copy's environment: run the test's body.
 const CHILD: &str = "LIL_QT_E2E_CHILD";
 /// The file the copy writes beside itself once the body has passed: a test name that matched
-/// nothing would run no body and exit 0, so the launcher requires it (review M-13).
+/// nothing would run no body and exit 0, so the launcher requires it.
 const RAN: &str = "body-ran";
 /// A failure deadline for each wait, never a measurement.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -559,8 +558,8 @@ fn a_cap_pending_call_retries_after_an_app_answer() {
         rig.probe.finished(&answer);
         let result = rig.probe.finished(&id);
         assert_eq!(result["structured"]["count"], 1, "it ran once: {result}");
-        // Exactly one resend (review M-6): the core logs one line per `tools/call` it took,
-        // a replay included, and both carry the call's trace id.
+        // Exactly one resend: the core logs one line per `tools/call` it took, a replay included,
+        // and both carry the call's trace id.
         let logs = rig.env.env.logs_dir();
         let calls = |logs: &Path| -> Vec<String> {
             core_log_lines(logs)
@@ -707,7 +706,7 @@ fn progress_events_arrive_at_most_10_per_second() {
         };
         // The last step shows as its progress update, or, when the job's status came within
         // 100 ms of it and replaced the waiting update (throttle, "Order on a topic"), in that
-        // status (review M-7).
+        // status.
         let at_max = |s: &Seen| match s {
             Seen::Event { topic: t, data, .. } if *t == topic => {
                 (data["kind"] == "progress" && data["value"] == steps)
@@ -793,9 +792,9 @@ fn trace_ids_reach_the_core_log() {
     });
 }
 
-/// The session's `note_live` wiring (14b re-review 3, M1): a live-only subscribe sets the
-/// topic's last seq from the core's answer, so a topic with history starts at its current seq:
-/// the events published before the subscribe never come, the next one does.
+/// The session's `note_live` wiring: a live-only subscribe sets the topic's last seq from the
+/// core's answer, so a topic with history starts at its current seq: the events published before
+/// the subscribe never come, the next one does.
 #[test] // spec: ARCH-100, APP-033
 fn a_live_subscribe_starts_at_the_topics_seq() {
     launch("a_live_subscribe_starts_at_the_topics_seq", || {
@@ -1103,14 +1102,14 @@ fn a_refused_hello_shows_its_cause_and_the_default_gets_out() {
     );
 }
 
-/// Review I-1: subscriptions are counted per topic and reach the session in order. Two panels
-/// follow one topic: one leaves, the other keeps its events. An unsubscribe and a subscribe in a
-/// row (a Loader reloading its panel) end subscribed.
+/// Subscriptions are counted per topic and reach the session in order. Two panels follow one
+/// topic: one leaves, the other keeps its events. An unsubscribe and a subscribe in a row (a
+/// Loader reloading its panel) end subscribed.
 ///
 /// The order rests on the runtime's one editor task (`edit_topics`), which makes the session's
 /// subscribes and unsubscribes one at a time, as QML made them. The test fences on that: the
 /// answer to a subscribe of another topic made after the four edits shows that they are all
-/// done, so the event that follows shows the state they left (re-review R-M6).
+/// done, so the event that follows shows the state they left.
 #[test] // spec: APP-028, ARCH-100
 fn topic_subscriptions_are_counted_and_kept_in_order() {
     launch("topic_subscriptions_are_counted_and_kept_in_order", || {

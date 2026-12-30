@@ -1183,7 +1183,7 @@ async fn edit_topics(shared: Arc<Shared>, mut edits: mpsc::UnboundedReceiver<Top
                 }
                 if let Err(e) = result {
                     // The session dropped it; QML still follows it, so its next subscriber, or
-                    // the next connection, sends it again (re-review R-M1).
+                    // the next connection, sends it again.
                     tracing::warn!(topic, error = %e, "the subscribe failed");
                     crate::diagnostics::report(
                         &APP_CORE_CALL_FAILED,
@@ -1273,7 +1273,7 @@ async fn watch_state(shared: Arc<Shared>, mut state: tokio::sync::watch::Receive
         if ready {
             // A new connection: the reports that waited for one go (module docs, "App reports").
             kick_reports();
-            // A new connection: the subscribes that failed are sent again (re-review R-M1).
+            // A new connection: the subscribes that failed are sent again.
             let unheld = lock(&shared.qml_topics).unheld();
             for (topic, generation) in unheld {
                 if topic != CONFIRMATIONS {
@@ -1999,8 +1999,7 @@ async fn resend(
             match ready.as_deref() {
                 Some(ws) if ws == workspace => break,
                 Some(_) => {
-                    // An attempt sent it, and it may have run: not "it wasn't sent again"
-                    // (review L-3).
+                    // An attempt sent it, and it may have run: not "it wasn't sent again".
                     if closed {
                         return Err(ClientError::Closed);
                     }
@@ -2046,9 +2045,9 @@ async fn resend(
     Err(unanswered(closed, last))
 }
 
-/// How a resend that got no answer ends (review L-2): once an attempt ended `Closed` (`closed`),
-/// a later `NotConnected` or `WorkspaceChanged` is `Closed` too, for the call may have run;
-/// otherwise `error` as it is.
+/// How a resend that got no answer ends: once an attempt ended `Closed` (`closed`), a later
+/// `NotConnected` or `WorkspaceChanged` is `Closed` too, for the call may have run; otherwise
+/// `error` as it is.
 fn unanswered(closed: bool, error: ClientError) -> ClientError {
     match error {
         ClientError::NotConnected | ClientError::WorkspaceChanged if closed => ClientError::Closed,
@@ -2064,9 +2063,9 @@ mod tests {
 
     use super::*;
 
-    /// Review L-2: once an attempt of a resend ended `Closed` (it may have been sent, and may have
-    /// run), a later attempt's "nothing was sent" is returned as `Closed`; without one, each
-    /// failure stays as it is.
+    /// Once an attempt of a resend ended `Closed` (it may have been sent, and may have run), a
+    /// later attempt's "nothing was sent" is returned as `Closed`; without one, each failure stays
+    /// as it is.
     #[test] // spec: APP-029
     fn a_resend_that_may_have_run_stays_closed() {
         for later in [ClientError::NotConnected, ClientError::WorkspaceChanged] {
@@ -2330,7 +2329,7 @@ mod tests {
         assert_eq!(snapshot_failed(&ClientError::Closed, "tr_1"), None);
         assert_eq!(snapshot_failed(&ClientError::NotConnected, "tr_1"), None);
 
-        // The step `wait_for_answer` takes with each read (N-2): the over-cap list ends the wait.
+        // The step `wait_for_answer` takes with each read: the over-cap list ends the wait.
         let mut call = PendingCall::new("cf_1".into(), "ik_1".into());
         match after_snapshot(&mut call, Err(over), "tr_1") {
             AfterSnapshot::End(PendingStep::Settle(outcome)) => {
@@ -3501,8 +3500,8 @@ mod tests {
         });
     }
 
-    /// Review L-3: a resend whose attempt ended `Closed` (it was sent, and may have run), when the
-    /// next connection is in another workspace, ends `Closed`, never "it wasn't sent again".
+    /// A resend whose attempt ended `Closed` (it was sent, and may have run), when the next
+    /// connection is in another workspace, ends `Closed`, never "it wasn't sent again".
     #[test] // spec: APP-029, ARCH-030
     fn a_resend_closed_then_out_of_its_workspace_stays_closed() {
         let env = lil_testkit::TestEnv::new();

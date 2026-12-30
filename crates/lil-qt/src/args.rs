@@ -304,7 +304,7 @@ fn read(args: &[String], env: &Env) -> Result<BootPlan, &'static str> {
             return Err(REPEATED);
         }
     }
-    // `--smoke-exit` is the deploy check's: alone, or with `--no-activate` (review M-4).
+    // `--smoke-exit` is the deploy check's: alone, or with `--no-activate`.
     if plan.smoke_exit && (positional.is_some() || confirm.is_some() || intent_seen) {
         return Err(NOT_AN_ARGUMENT);
     }
@@ -376,7 +376,7 @@ fn has_scheme(s: &str) -> bool {
 
 /// `text` with each `%HH` escape decoded, up to three times over (a link may be encoded more than
 /// once), as bytes read back as UTF-8 (lossily): the form a refused link is shown in, so no
-/// spelling of a secret hides it from [`cut_secrets`] (review M-11).
+/// spelling of a secret hides it from [`cut_secrets`].
 fn decoded(text: &str) -> String {
     let once = |s: &str| -> String {
         let b = s.as_bytes();
@@ -411,9 +411,9 @@ fn decoded(text: &str) -> String {
 /// The shortest run of hex digits taken for a secret: a deny token is 32 (P4a-R9).
 const SECRET_HEX: usize = 32;
 
-/// `text` with what may be a deny token cut to `…`, however a refused link spells it (P4a-R9;
-/// review M-1, M-11): every run of 32 or more hex digits, whatever surrounds it, and whatever
-/// follows `deny` and one more separator (`/` or `\`, the id's) after the id.
+/// `text` with what may be a deny token cut to `…`, however a refused link spells it (P4a-R9):
+/// every run of 32 or more hex digits, whatever surrounds it, and whatever follows `deny` and
+/// one more separator (`/` or `\`, the id's) after the id.
 fn cut_secrets(text: &str) -> String {
     // Runs of hex digits.
     let mut out = String::with_capacity(text.len());
@@ -477,7 +477,7 @@ fn normalised(text: &str) -> String {
 
 /// What the Opened card says of a refused link: decoded, then normalised, then its secrets cut,
 /// then at most 80 characters as shown text, in that order, so nothing inside a token hides it
-/// from the cut (review M-11, M-18).
+/// from the cut.
 fn not_a_link(arg: &str) -> String {
     format!(
         "This link isn't one LILITH opens: {}",
@@ -486,8 +486,8 @@ fn not_a_link(arg: &str) -> String {
 }
 
 /// `text` from a link, a `.lilref`, a target or a title, ready to be shown: as it came, unless
-/// [`cut_secrets`] finds something in its decoded and normalised form (M-18), and then that form,
-/// cut. So `100%25 done.png` still reads as written, and no spelling of a token gets through.
+/// [`cut_secrets`] finds something in its decoded and normalised form, and then that form, cut.
+/// So `100%25 done.png` still reads as written, and no spelling of a token gets through.
 fn without_secrets(text: &str) -> String {
     let plain = normalised(&decoded(text));
     let cut = cut_secrets(&plain);
@@ -505,7 +505,7 @@ pub fn shown_outside(text: &str, max_chars: usize) -> String {
 const MAX_TARGET_BYTES: usize = 4096;
 
 /// A target the card shows and plan 4b's Inspector opens, held to the `open/` rules whichever
-/// way it came (review M-2): 1 to 4,096 bytes, no control character, and on this PC.
+/// way it came: 1 to 4,096 bytes, no control character, and on this PC.
 fn check_target(target: &str) -> Result<(), String> {
     if target.is_empty() || target.len() > MAX_TARGET_BYTES {
         return Err(format!(
@@ -651,7 +651,7 @@ fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Op
     }
     let path = Path::new(arg);
     // A mapped network drive is a network share too, and a volume that can't be told is taken
-    // for one: refused before the file is opened (review M-7).
+    // for one: refused before the file is opened.
     match lil_platform::fs::volume_info(path) {
         Ok(v) if !v.remote => {}
         Ok(_) => return Err(LILREF_NOT_LOCAL.to_string()),
@@ -1311,7 +1311,8 @@ mod tests {
             format!("lil:deny/{CF}/{TOKEN}"),
             format!("other:x/deny/{CF}/{TOKEN}"),
             format!("deny/{CF}/{TOKEN}"),
-            // Review M-11's spellings.
+            // Other separators, plain or percent-encoded, once or twice; a token without an id,
+            // in capitals, or partly encoded.
             format!("lil-dev:deny\\{CF}\\{TOKEN}"),
             format!("lil-dev:deny%5C{CF}%5c{TOKEN}"),
             format!("lil-dev:deny%252F{CF}%252F{TOKEN}"),
@@ -1320,8 +1321,7 @@ mod tests {
             format!("lil-dev:deny/{TOKEN}"),
             format!("lil-dev:x?t={}", TOKEN.to_uppercase()),
             format!("lil-dev:deny/{CF}/%30%30{}", &TOKEN[2..]),
-            // Review M-18's spellings: a token split by an invisible character, outside any
-            // deny/.
+            // A token split by an invisible character, outside any deny/.
             format!("lil-dev:open/x?t={}%00{}", &TOKEN[..16], &TOKEN[16..]),
             format!("lil-dev:x/y?t={}%01{}", &TOKEN[..16], &TOKEN[16..]),
             format!(
@@ -1581,7 +1581,7 @@ mod tests {
         );
     }
 
-    /// The core's spelling of a workspace on a share or a mapped drive (review H2).
+    /// The core's spelling of a workspace on a share or a mapped drive.
     const SHARE_WS: &str = r"\\server\share\ws";
 
     #[test] // spec: APP-020, APP-021
@@ -1599,8 +1599,8 @@ mod tests {
         ] {
             assert!(judged_unasked(core_s), "{core_s}");
         }
-        // Spellings Windows takes as absolute that aren't drive or network paths (review H1),
-        // either slash and any case: refused, with nothing asked.
+        // Spellings Windows takes as absolute that aren't drive or network paths, either slash
+        // and any case: refused, with nothing asked.
         for odd in [
             r"\??\UNC\host\share\x.png",
             "/??/UNC/host/share/x.png",
@@ -1686,8 +1686,8 @@ mod tests {
             assert!(!judged(share, DriveKind::Fixed, &[]), "{share}");
             assert!(!judged(share, DriveKind::Fixed, &[SHARE_WS]), "{share}");
         }
-        // Through plan, in both forms: a share and the spellings of review H1. As the argument
-        // the ones that aren't drive or network paths aren't links at all.
+        // Through plan, in both forms: a share and the odd absolute spellings above. As the
+        // argument the ones that aren't drive or network paths aren't links at all.
         for p in [
             plan(r"\\host\share\x.png"),
             plan(&b64(r"\\host\share\x.png")),
@@ -1724,7 +1724,7 @@ mod tests {
 
     #[test] // spec: APP-020, APP-021
     fn a_target_in_a_registered_workspace_is_the_core_s_to_judge() {
-        // The workspace as the core registers one on a share or a mapped drive (review H2).
+        // The workspace as the core registers one on a share or a mapped drive.
         let registered = [SHARE_WS, r"\\server\other\"];
         for inside in [
             r"\\server\share\ws\projects\sketchbook\a.png",
@@ -1781,8 +1781,8 @@ mod tests {
     #[test] // spec: APP-020, APP-021
     fn a_path_target_holds_no_colon_but_a_drive_path_s_own() {
         // The core rebuilds a joined path part by part, and a later `X:` part replaces what came
-        // before it (review H3): so a `:` past a drive path's own reaches drive X:. Refused in
-        // both forms (the argument only takes drive and network paths), with nothing read.
+        // before it: so a `:` past a drive path's own reaches drive X:. Refused in both forms (the
+        // argument only takes drive and network paths), with nothing read.
         let suite = "default_workspace = '\\\\server\\share\\ws'\n";
         let as_argument = |t: &str| is_drive_absolute(t) || is_unc_like(t);
         for odd in [
@@ -1831,7 +1831,7 @@ mod tests {
                 );
             }
         }
-        // A registered folder that is only a separator admits nothing (review N9).
+        // A registered folder that is only a separator admits nothing.
         for root in [r"\", "/"] {
             assert!(
                 !judged(r"\\host\share\a.png", DriveKind::Fixed, &[root]),
@@ -1842,7 +1842,7 @@ mod tests {
 
     #[test] // spec: APP-020, APP-021
     fn a_registered_folder_names_a_server_and_a_share() {
-        // A folder of a server alone admits nothing on it (review N3); one with its share does.
+        // A folder of a server alone admits nothing on it; one with its share does.
         for server in [
             r"\\server",
             r"\\server\",

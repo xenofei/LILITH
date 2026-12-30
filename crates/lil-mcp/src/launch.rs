@@ -333,8 +333,8 @@ mod tests {
         );
     }
 
-    /// Ruling I1: only the registration's own `args`, `--intent <intent>` and one `open/` URL
-    /// of this channel are ever launched; a launch command with anything else starts nothing.
+    /// Only the registration's own `args`, `--intent <intent>` and one `open/` URL of this channel
+    /// are ever launched; a launch command with anything else starts nothing.
     #[test] // spec: ARCH-015, APP-065
     fn a_launch_command_beyond_the_registration_starts_nothing() {
         let env = lil_testkit::TestEnv::new();

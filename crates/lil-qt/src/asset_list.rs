@@ -1938,7 +1938,7 @@ mod tests {
         assert_eq!(list.row_of(&format!("{WS}/q/aa")), Some(1));
     }
 
-    /// M-12: what the core guarantees isn't clamped here: a rating past 5 shows as given.
+    /// What the core guarantees isn't clamped here: a rating past 5 shows as given.
     #[test]
     fn a_rating_passes_through_as_the_core_gives_it() {
         let mut asset = summary("p", "a");
@@ -1961,8 +1961,8 @@ mod tests {
         assert_eq!(row.to_json()["status"], json!("draft"), "not the status");
     }
 
-    /// Round 3, M-1: inside a removal batch, `row_of` answers the row an asset has now, as `row`
-    /// shows it, between runs too.
+    /// Inside a removal batch, `row_of` answers the row an asset has now, as `row` shows it,
+    /// between runs too.
     #[test]
     fn row_of_is_right_inside_a_removal_batch() {
         let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
@@ -2026,7 +2026,7 @@ mod tests {
         assert_eq!(list.len(), 4);
     }
 
-    /// Round 3, L-1: `deprecated: null` in the filters counts as absent: `hide` is sent.
+    /// `deprecated: null` in the filters counts as absent: `hide` is sent.
     #[test]
     fn a_null_deprecated_filter_is_hide() {
         let (_, args) = AssetList::new(Source::All, json!({"deprecated": null}), Value::Null)
@@ -2034,8 +2034,8 @@ mod tests {
         assert_eq!(args, json!({"deprecated": "hide", "limit": 200}));
     }
 
-    /// Round 3, N-2: `filtersJson` and `sortJson` are empty or a JSON object; anything else is
-    /// the error state, with an error body made in the app.
+    /// `filtersJson` and `sortJson` are empty or a JSON object; anything else is the error
+    /// state, with an error body made in the app.
     #[test]
     fn filters_and_sort_must_be_empty_or_an_object() {
         assert_eq!(object_arg(""), Some(Value::Null));
@@ -2063,8 +2063,8 @@ mod tests {
         );
     }
 
-    /// Round 3, L-4: an asset changed during a load, whose re-read lands before the swap, is read
-    /// again after it: the load's page may hold it as it was before the event.
+    /// An asset changed during a load, whose re-read lands before the swap, is read again after
+    /// it: the load's page may hold it as it was before the event.
     #[test]
     fn an_asset_changed_during_a_load_is_reread_after_the_swap() {
         let mut list = three_pages();
@@ -2085,8 +2085,8 @@ mod tests {
         assert_eq!(list.take_rereads(), ["p/a0"], "read again after the swap");
     }
 
-    /// Round 3, M-2: what the GUI thread spends at 5,000 and 50,000 rows (the median of 5): a
-    /// reload's last page with its swap, one removal at row 0, 1,000 spread removals in a frame.
+    /// What the GUI thread spends at 5,000 and 50,000 rows (the median of 5): a reload's last
+    /// page with its swap, one removal at row 0, 1,000 spread removals in a frame.
     /// The rows the swap hands back are dropped outside the timing (the bridge drops many on
     /// another thread). Run by hand, in release:
     /// `cargo nextest run -p lil_qt --release --run-ignored only -E 'test(/timing_probe/)' --no-capture`.
@@ -2174,7 +2174,7 @@ mod tests {
         }
     }
 
-    /// M19: an asset a load's page lists twice is one row.
+    /// An asset a load's page lists twice is one row.
     #[test]
     fn a_first_page_that_lists_an_asset_twice_gives_one_row() {
         let mut list = AssetList::new(Source::All, json!({}), Value::Null);
@@ -2225,8 +2225,8 @@ mod tests {
         }
     }
 
-    /// I-1: a seal changes the row's `ref`; the selection, held as the old ref, still finds it,
-    /// after a re-read and after a reload. A ref that doesn't parse finds nothing.
+    /// A seal changes the row's `ref`; the selection, held as the old ref, still finds it, after
+    /// a re-read and after a reload. A ref that doesn't parse finds nothing.
     #[test]
     fn a_seal_keeps_the_row_found_by_the_old_ref() {
         let old = format!("{WS}/p/b1");
@@ -2269,8 +2269,7 @@ mod tests {
         }
     }
 
-    /// Branch audit L-1 (R4-N4): a ref finds its row only in its own workspace; a ref with no
-    /// workspace part finds none.
+    /// A ref finds its row only in its own workspace; a ref with no workspace part finds none.
     #[test]
     fn row_of_counts_the_refs_workspace() {
         const OTHER: &str = "lil://fedcba9876543210";
@@ -2314,7 +2313,7 @@ mod tests {
         );
     }
 
-    /// I-3: one frame's removals move each row once and set the index once, in runs.
+    /// One frame's removals move each row once and set the index once, in runs.
     #[test]
     fn a_frames_removals_go_in_runs_and_keep_the_order_and_the_index() {
         let mut list = three_pages();
@@ -2384,7 +2383,7 @@ mod tests {
     }
 
     /// A re-read that answers `ref.redirect_broken` removes the row, as `asset.unknown` does:
-    /// a name whose redirect chain ends nowhere isn't there for the browser (fix round 2, m3).
+    /// a name whose redirect chain ends nowhere isn't there for the browser.
     #[test]
     fn a_reread_that_answers_redirect_broken_removes_the_row() {
         let mut list = three_pages();
@@ -2395,7 +2394,7 @@ mod tests {
         assert_eq!(list.len(), 5);
     }
 
-    /// M23: a row to be removed, or removed, is not re-read.
+    /// A row to be removed, or removed, is not re-read.
     #[test]
     fn rows_removed_or_to_be_removed_are_not_reread() {
         let mut list = three_pages();
@@ -2435,8 +2434,8 @@ mod tests {
         assert!(list.take_rereads().is_empty());
     }
 
-    /// M-3: events of assets the source can't hold, during a page, aren't kept to re-read: a
-    /// project source isn't sent reloading by another project's storm.
+    /// Events of assets the source can't hold, during a page, aren't kept to re-read: a project
+    /// source isn't sent reloading by another project's storm.
     #[test]
     fn events_of_another_project_during_a_page_are_not_kept() {
         for (source, reloads) in [
@@ -2454,7 +2453,7 @@ mod tests {
         }
     }
 
-    /// M22: more assets named during a page than are kept: a reload instead.
+    /// More assets named during a page than are kept: a reload instead.
     #[test]
     fn too_many_assets_named_during_a_page_reload_instead() {
         let mut list = held(Source::Project("p".into()), 2);
@@ -2642,10 +2641,10 @@ mod tests {
         assert_eq!(list.row_of(&format!("{WS}/p/a150@2.0.0")), Some(210));
     }
 
-    /// M-2: a reload reads as many pages as held the rows shown, whatever the anchor: six reloads
-    /// for an anchor that is gone keep the same number of rows.
-    /// N-1: a reload stops at the anchor only once it holds the rows up to the end of the view,
-    /// and reads no more pages than held the rows shown.
+    /// A reload reads as many pages as held the rows shown, whatever the anchor: six reloads for
+    /// an anchor that is gone keep the same number of rows.
+    /// It stops at the anchor only once it holds the rows up to the end of the view, and reads no
+    /// more pages than held the rows shown.
     #[test]
     fn a_reload_keeps_the_rows_in_view() {
         let server = named("r", 0..2200);
@@ -2679,8 +2678,8 @@ mod tests {
         assert_eq!(list.len(), 200);
     }
 
-    /// N-2: an asset trashed while a load reads its pages stays out at the swap, even when the
-    /// page that lists it was computed before.
+    /// An asset trashed while a load reads its pages stays out at the swap, even when the page
+    /// that lists it was computed before.
     #[test]
     fn an_asset_trashed_during_a_load_stays_out_at_the_swap() {
         let mut list = three_pages();
@@ -2778,8 +2777,8 @@ mod tests {
         assert_eq!(shown, [400; 6]);
     }
 
-    /// M-10: a page with a cursor that adds no row ends a load; for appended pages, a second
-    /// in a row ends the paging until the next load.
+    /// A page with a cursor that adds no row ends a load; for appended pages, a second in a row
+    /// ends the paging until the next load.
     #[test]
     fn pages_that_add_no_row_end_the_paging() {
         let mut list = held(Source::Project("p".into()), 1000);
@@ -2806,7 +2805,7 @@ mod tests {
         assert_eq!(list.len(), 4);
     }
 
-    /// M-7: an answer that doesn't parse is a failed page; a row that doesn't parse is skipped.
+    /// An answer that doesn't parse is a failed page; a row that doesn't parse is skipped.
     #[test]
     fn a_page_that_does_not_parse_fails_and_a_bad_row_is_skipped() {
         for bad in [
@@ -2896,7 +2895,7 @@ mod tests {
         assert_eq!(list.rows()[2].rating, 0);
     }
 
-    /// I-4: at most REREAD_MAX_OUT re-reads out; the rest wait their turn.
+    /// At most REREAD_MAX_OUT re-reads out; the rest wait their turn.
     #[test]
     fn at_most_eight_rereads_are_out_at_once() {
         let mut list = held(Source::Project("p".into()), 50);
@@ -2915,8 +2914,8 @@ mod tests {
         assert!(!list.reload_wanted());
     }
 
-    /// I-4: more than REREAD_RELOAD_OVER listed assets waiting: one reload instead; and a storm
-    /// of 5,000 events gives at most eight re-reads out and one reload.
+    /// More than REREAD_RELOAD_OVER listed assets waiting: one reload instead; and a storm of
+    /// 5,000 events gives at most eight re-reads out and one reload.
     #[test]
     fn too_many_rereads_waiting_reload_instead() {
         let mut list = held(Source::Project("p".into()), 300);
@@ -3022,8 +3021,8 @@ mod tests {
         assert_eq!(list.take_rereads(), ["p/a0"]);
     }
 
-    /// M-11: an appended page asked before an asset moved, landing after the `moved` event, is
-    /// dropped, and no page is appended until the reload.
+    /// An appended page asked before an asset moved, landing after the `moved` event, is dropped,
+    /// and no page is appended until the reload.
     #[test]
     fn a_page_out_when_an_asset_moves_is_dropped_until_the_reload() {
         // `old` moved to `q/new`; the page out was asked before the event.
@@ -3058,8 +3057,8 @@ mod tests {
         assert!(list.load_more().is_none(), "the last page is in");
     }
 
-    /// M-11, the known window (module docs): a page computed after a move that lands before the
-    /// `moved` event shows the asset under both names until the event, then one reload.
+    /// The known window (module docs): a page computed after a move that lands before the `moved`
+    /// event shows the asset under both names until the event, then one reload.
     #[test]
     fn a_page_computed_after_a_move_shows_both_names_until_the_event() {
         let mut list = AssetList::new(Source::All, json!({}), Value::Null);
@@ -3114,7 +3113,7 @@ mod tests {
         assert_eq!(list.next_due(6100, 16), None);
     }
 
-    /// I-2: a `created` every 100 ms for 20 s, 5,000 rows shown, the selection at row 4,000:
+    /// A `created` every 100 ms for 20 s, 5,000 rows shown, the selection at row 4,000:
     /// after every tick the selection is listed and at least 4,001 rows are, each reload resets
     /// once, and reloads start at most once a second.
     #[test]
@@ -3182,7 +3181,7 @@ mod tests {
         );
     }
 
-    /// M-1: a snapshot or resync_required marks the list until a load started after it lands.
+    /// A snapshot or resync_required marks the list until a load started after it lands.
     #[test]
     fn the_stale_mark_is_cleared_only_by_a_load_started_after_it() {
         let mut list = three_pages();
@@ -3361,7 +3360,7 @@ mod tests {
         assert_eq!(list.row_of("in_fedcba9876543210"), Some(1));
     }
 
-    /// N-4: a refused entry has no copy, so no display path, even with a hash.
+    /// A refused entry has no copy, so no display path, even with a hash.
     #[test]
     fn a_refused_inbox_entry_has_no_display_path() {
         let entry = json!({"import_id": "in_0123456789abcdef", "name": "big.mov",
@@ -3381,7 +3380,7 @@ mod tests {
         );
     }
 
-    /// M20: `asset_changed` isn't the Inbox's: not even `moved` reloads it.
+    /// `asset_changed` isn't the Inbox's: not even `moved` reloads it.
     #[test]
     fn the_inbox_takes_no_asset_changed() {
         let mut list = AssetList::new(Source::Inbox, json!({}), Value::Null);
@@ -3448,8 +3447,8 @@ mod tests {
         format!("projects/p/assets/{id}/x.png")
     }
 
-    /// Round 4: a reload finds a display file changed in place as its pages come in, and forgets
-    /// it at the swap; a load given up forgets nothing.
+    /// A reload finds a display file changed in place as its pages come in, and forgets it at the
+    /// swap; a load given up forgets nothing.
     #[test]
     fn a_hash_changed_in_the_first_of_two_pages_is_forgotten_at_the_swap() {
         let mut list = held(Source::Project("p".into()), 300);
@@ -3478,7 +3477,7 @@ mod tests {
         );
     }
 
-    /// Round 4: a whole list hands back its rows and those of a load under way.
+    /// A whole list hands back its rows and those of a load under way.
     #[test]
     fn a_whole_list_hands_back_its_rows() {
         let mut list = held(Source::Project("p".into()), 300);

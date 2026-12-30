@@ -448,7 +448,7 @@ impl qobject::Thumbs {
             return;
         }
         self.as_mut().rust_mut().timer_at = None;
-        // The fallbacks due first: a batch sent now counts its own from now (review N-4).
+        // The fallbacks due first: a batch sent now counts its own from now.
         let mut changed = lock(shared()).tick(now_ms());
         changed.extend(self.as_mut().send());
         self.as_mut().reschedule();

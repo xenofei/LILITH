@@ -47,12 +47,12 @@
 //!   app, on the note's own test channel with an empty test root ([`crate::notes_try`]), and
 //!   true; false with `error` set when the runner has no build or it isn't the note's (checked
 //!   again at the call, `Store::build_holds`). The roots and the start are made on a thread of
-//!   their own (L-14), and `tried(ok)` then says how it went, with `error` set when the build
-//!   isn't there or didn't start. Nothing of this app or its core is stopped. `buildHolds(id)` says whether the build is the note's, for the button, and
-//!   `hasBuild()` whether the runner has a build at all (L-13);
-//!   `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON (empty for
-//!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts and
-//!   keeps tried roots in its own temporary folder.
+//!   their own, and `tried(ok)` then says how it went, with `error` set when the build isn't
+//!   there or didn't start. Nothing of this app or its core is stopped. `buildHolds(id)` says
+//!   whether the build is the note's, for the button, and `hasBuild()` whether the runner has a
+//!   build at all; `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON
+//!   (empty for none), and a test runner that called `lil_qt::record_tried_starts` only records
+//!   starts and keeps tried roots in its own temporary folder.
 //! - **`runChecks(id)`**: "Run checks" (QA-096, P4e-R13), the owner's once they have read a
 //!   proposed small note's change: asks for its checks and starts the note runner, which runs
 //!   them; true when asked for, false with `error` in words for any other note. The start sets
@@ -71,8 +71,8 @@
 //!   `refresh()` reads the store again. While `polling` is true it rereads every
 //!   [`POLL_MS`] ms the notes whose `state.json` changed (P4e-R8).
 //!
-//! Notes are read and written through `lil-notes` only (Task 3's review, N2): no QFile touches a
-//! note's `note.json` or `state.json`.
+//! Notes are read and written through `lil-notes` only: no QFile touches a note's `note.json` or
+//! `state.json` (a reader without delete sharing blocks the store's atomic replace).
 
 use core::pin::Pin;
 use std::collections::HashMap;
@@ -878,7 +878,7 @@ impl qobject::NotesBridge {
             ));
         }
         let exe = RunnerPaths::of(store.dir()).exe();
-        // L-14: the roots and the start on a thread of their own; `tried` says how it went.
+        // The roots and the start on a thread of their own; `tried` says how it went.
         let thread = self.qt_thread();
         let asked = crate::notes_try::TRIES.try_later(
             exe,

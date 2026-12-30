@@ -1,6 +1,6 @@
-//! The start before Qt (Checkpoint A I-3; APP-013, APP-014, APP-020; P4a-R9, P4a-R11,
-//! P4a-R21): what `apps/lil-image/main.cpp` calls before its `QGuiApplication` exists, the way a
-//! launch reaches the window afterwards, and the instance's end.
+//! The start before Qt (APP-013, APP-014, APP-020; P4a-R9, P4a-R11, P4a-R21): what
+//! `apps/lil-image/main.cpp` calls before its `QGuiApplication` exists, the way a launch reaches
+//! the window afterwards, and the instance's end.
 //!
 //! 1. `boot()` plans the start from the raw command line (`crate::plan_boot`) and the process
 //!    (its folder, the variables Qt reads); a refused plan exits 2 in `main.cpp`. `boot_from`
@@ -10,7 +10,7 @@
 //!    exit code, still before Qt starts. Otherwise this process is the instance and it returns
 //!    -1. Nothing tokio runs on the caller's thread: the pipe is served on the instance's own
 //!    thread (`single_instance`), and the forwarded launches are routed on one more,
-//!    `lil-launches`, so a `.lilref` read never holds up the pipe (review M-8).
+//!    `lil-launches`, so a `.lilref` read never holds up the pipe.
 //! 3. Each launch the window must show (this start's own first, then each forwarded one; a
 //!    forwarded deny is sent on a thread of its own, and the window hears only its id, once the
 //!    core has taken it) waits
@@ -21,7 +21,7 @@
 //!    answers "closing" from then on; the router ends; the pipe ends and its thread is joined,
 //!    so a new launch becomes the instance itself; what the pipe took is routed; a forwarded
 //!    launch the window never took is started again as a launch of its own; a deny in flight
-//!    is joined (review I-3, M-12).
+//!    is joined.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -364,8 +364,7 @@ fn release_instance() {
         let _ = router.join();
     }
     // The pipe ends and its thread is joined first, so every launch it took is in hand before
-    // the last ones are routed (review M-12). A launch waiting on the pipe now becomes the
-    // instance itself.
+    // the last ones are routed. A launch waiting on the pipe now becomes the instance itself.
     server.shutdown();
     if let Ok(env) = Env::from_process() {
         while let Some(forwarded) = server.next() {
@@ -373,7 +372,7 @@ fn release_instance() {
         }
     }
     // Forwarded launches the window never took start again, as launches of their own, in the
-    // app's own grammar (review M-15).
+    // app's own grammar.
     let open = std::mem::take(&mut lock(&LAUNCHES).open);
     if !open.is_empty() {
         match std::env::current_exe() {

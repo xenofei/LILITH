@@ -10,7 +10,7 @@
 //!   `preview:<job_id>` ([`forgotten`]), so the provider holds frames only for jobs on show.
 //! - Both decodes run inline on the pump, so every topic's events wait behind them: ComfyUI's
 //!   previews are small (at most 1 MB, ARCH-033; TAESD frames are far smaller), so this stays
-//!   cheap. It is to be revisited if Task 23's previews show otherwise (review M-5).
+//!   cheap. It is to be revisited if Task 23's previews show otherwise.
 //!
 //! The sink is the shim's provider, which `main.cpp` names (`lil_qt::setPreviewSink`,
 //! `src/qt/preview_sink.h`). The QML tests' FakeCore runs the same step through

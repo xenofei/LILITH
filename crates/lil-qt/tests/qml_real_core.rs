@@ -1,6 +1,6 @@
-//! The shell's QML against a real test-channel core (ledger TC-01: Task 20's review findings C1 and
-//! I3, through the UI's own paths): runs `apps/lil-ui-kit/tests/tst_real_core.qml` in the QML test
-//! runner, which CMake builds. CTest runs it as `tst_real_core` (label `qml`):
+//! The shell's QML against a real test-channel core, through the UI's own paths: runs
+//! `apps/lil-ui-kit/tests/tst_real_core.qml` in the QML test runner, which CMake builds. CTest
+//! runs it as `tst_real_core` (label `qml`):
 //! `cargo test --locked -p lil_qt --test qml_real_core -- --ignored`, with `LIL_QML_RUNNER` naming
 //! the runner, `LIL_QML_REAL_CORE_TEST` the QML file and the Qt pair's `bin` on `PATH`. Without
 //! them there is nothing to run, so the test is ignored by default.

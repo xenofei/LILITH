@@ -527,9 +527,9 @@ mod tests {
         assert_eq!(load(&dir).sources["project:q"].tile_px, 96);
     }
 
-    /// Plan 4c follow-up, row 25 (Task 22 L-4): the Loupe setting's write changes `loupe` alone,
-    /// so entries this build can't read (a source key it doesn't know, a source state that isn't
-    /// its shape, a last source that isn't a source key) stay in the file as they were.
+    /// The Loupe setting's write changes `loupe` alone, so entries this build can't read (a
+    /// source key it doesn't know, a source state that isn't its shape, a last source that isn't
+    /// a source key) stay in the file as they were.
     #[test] // spec: APP-038
     fn the_loupe_setting_keeps_what_this_build_cant_read() {
         let root = tempfile::tempdir().unwrap();

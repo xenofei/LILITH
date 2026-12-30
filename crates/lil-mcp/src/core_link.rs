@@ -27,8 +27,8 @@ pub struct Linked {
     pub tools: Vec<ToolDescriptor>,
     /// The registered names: the core's tools and [`LIL_STATUS`].
     pub names: Vec<String>,
-    /// Why the session has no workspace when the `mcp` chain found one it could not use (review
-    /// M5): shown in `lil_status`'s summary.
+    /// Why the session has no workspace when the `mcp` chain found one it could not use: shown
+    /// in `lil_status`'s summary.
     pub workspace_note: Option<String>,
     /// The folders an absolute artifact path may be in: the suite's job cache.
     pub roots: Vec<PathBuf>,
@@ -232,8 +232,8 @@ mod tests {
     use super::*;
     use lil_protocol::codes::CORE_DRAINING;
 
-    /// Review I2, ruling P3-R25: a core that cannot be reached or started is
-    /// `core.unreachable`; the core's own errors, `core.draining` included, keep their code.
+    /// Ruling P3-R25: a core that cannot be reached or started is `core.unreachable`; the
+    /// core's own errors, `core.draining` included, keep their code.
     #[test] // spec: ARCH-014, ARCH-018, QA-003
     fn an_unreachable_core_is_core_unreachable() {
         let failures = [

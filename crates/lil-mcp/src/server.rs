@@ -259,7 +259,7 @@ impl ServerHandler for LilServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         // On an incompatible or unreachable core only `lil_status` is exposed (ARCH-014,
-        // AI-108; review M3).
+        // AI-108).
         if !matches!(self.link.link().await, Link::Connected(_)) {
             return Ok(ListResourcesResult::with_all_items(Vec::new()));
         }

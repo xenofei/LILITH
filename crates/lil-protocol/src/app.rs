@@ -638,8 +638,8 @@ pub struct DesktopSettings {
 }
 
 /// `app/set_context` params: `{project: <slug> | null}`. `null` forgets the session's project.
-// `{}` (no `project`) changes nothing and answers the current context (review M3). These are
-// plain comments: doc comments would change the schema hash, and the wire shape is unchanged.
+// `{}` (no `project`) changes nothing and answers the current context. These are plain
+// comments: doc comments would change the schema hash, and the wire shape is unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetContextParams {
@@ -998,7 +998,7 @@ mod tests {
         assert_eq!(p.project, Some(Some("harbor".to_string())));
         let cleared: SetContextParams = serde_json::from_value(json!({"project": null})).unwrap();
         assert_eq!(cleared.project, Some(None));
-        // Review M3: `{}` is not `null`: it changes nothing.
+        // `{}` is not `null`: it changes nothing.
         let unchanged: SetContextParams = serde_json::from_value(json!({})).unwrap();
         assert_eq!(unchanged, SetContextParams::default());
         assert_eq!(unchanged.project, None);

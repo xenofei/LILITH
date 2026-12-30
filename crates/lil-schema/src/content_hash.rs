@@ -24,7 +24,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Whether the file name `name` (the last component of a path) is an OS metadata file that
 /// Explorer or macOS writes into folders on its own: `Thumbs.db`, `desktop.ini` or
 /// `.DS_Store`, compared without regard to case. The suite ignores them everywhere (ruling
-/// Q32): they are never indexed, hashed, flagged as edits or part of a content hash.
+/// P2b-R32): they are never indexed, hashed, flagged as edits or part of a content hash.
 pub fn is_os_metadata(name: &str) -> bool {
     ["thumbs.db", "desktop.ini", ".ds_store"]
         .iter()
@@ -80,7 +80,7 @@ mod tests {
             ("B.png".to_string(), B.to_string()),
         ];
         assert_eq!(version_content_hash(&files), want);
-        // OS metadata files are never part of it (ruling Q32), at any depth and in any case.
+        // OS metadata files are never part of it (ruling P2b-R32), at any depth and in any case.
         let mut with_metadata = files.clone();
         for name in ["Thumbs.db", "sub/DESKTOP.INI", ".DS_Store"] {
             with_metadata.push((name.to_string(), A.to_string()));

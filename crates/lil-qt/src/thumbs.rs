@@ -785,8 +785,8 @@ impl ThumbClient {
         true
     }
 
-    /// The keys still pending at their deadline show their icon, provisionally (review H-1): they
-    /// stay asked or waiting, so a late answer or event still settles them. Returns them.
+    /// The keys still pending at their deadline show their icon, provisionally: they stay asked or
+    /// waiting, so a late answer or event still settles them. Returns them.
     pub fn tick(&mut self, now_ms: u64) -> Vec<ThumbKey> {
         let mut due = Vec::new();
         while let Some((at, _)) = self.deadlines.first()
@@ -1156,7 +1156,7 @@ mod tests {
                 media_kind: "image".into()
             }
         );
-        // The icon is provisional (H-1): its event, late, still answers it.
+        // The icon is provisional: its event, late, still answers it.
         let late = json!({"kind": "ready", "sha256": SHA_A, "renderer": "image@1", "px": 256,
                           "file": "C:/cache/thumbs/aa.png"});
         assert_eq!(client.on_event(&late), std::slice::from_ref(&answered));
@@ -1918,10 +1918,10 @@ mod tests {
 
     #[test] // spec: APP-038
     fn a_mark_applies_only_to_keys_out_when_it_was_heard() {
-        // Review M-1: another key stays out throughout, so the mark is held. K is asked again
-        // by the first job's event; its next request joins the next job, which hasn't ended,
-        // and is answered `pending` A again: that answer waits for the next job's event
-        // instead of spending K's asks.
+        // Another key stays out throughout, so the mark is held. K is asked again by the first
+        // job's event; its next request joins the next job, which hasn't ended, and is answered
+        // `pending` A again: that answer waits for the next job's event instead of spending K's
+        // asks.
         let bb = "C:/cache/thumbs/bb.png";
         let mut client = ThumbClient::new();
         let (other, key) = (tier("p/other.png", 256), tier("p/a.png", 256));
@@ -2014,7 +2014,7 @@ mod tests {
 
     #[test] // spec: APP-038
     fn a_ready_event_after_the_fallback_ends_ready_and_notifies() {
-        // H-1: the core's queue of jobs is long, and the render ends after the fallback.
+        // The core's queue of jobs is long, and the render ends after the fallback.
         let shared = Mutex::new(ThumbClient::new());
         let heard = heard_by(&shared);
         let key = tier("p/a.png", 256);
@@ -2125,7 +2125,7 @@ mod tests {
 
     #[test] // spec: APP-038
     fn a_path_the_core_refuses_is_never_sent() {
-        // The core refuses a whole request if one path fails `check_rel_path` (M-1).
+        // The core refuses a whole request if one path fails `check_rel_path`.
         let mut client = ThumbClient::new();
         let (good, other) = (tier("p/a.png", 256), tier("p/b.png", 256));
         let long = format!("p/{}.png", "a".repeat(200));
@@ -2190,7 +2190,7 @@ mod tests {
 
     #[test] // spec: APP-038
     fn forget_asks_again_for_every_size_of_its_path() {
-        // M-2: the file was rewritten in place.
+        // The file was rewritten in place.
         let shared = Mutex::new(ThumbClient::new());
         let heard = heard_by(&shared);
         let (small, big, other) = (

@@ -37,16 +37,16 @@
 //!   sees the mark). The topic's events are held meanwhile, at most [`EVENT_BUFFER_MAX`], and
 //!   applied through the same `updated` guard right after the first page replaces the rows: an
 //!   event newer than the page's row wins, an older one is dropped. The rows held stay until that
-//!   page replaces them (one model reset). Past the bound (review N-1), the held events and the
-//!   rest of the load's are dropped, and the page asked for and any retry waiting go on as they
-//!   are: when the page lands it replaces the rows and the model loads once more, keeping the
-//!   backoff (that load failing waits as any failure does).
-//! - **Failures** (review C-1). A failed page sets `error` and is asked again after 1 s, then
-//!   2 s, doubling up to 30 s; a reload, a change that reloads, or a page that comes in starts
-//!   that over. While the current load isn't in, `core`'s `connection` becoming `ready` reloads
-//!   at once (the session fails calls at once until it is connected, and its first connection
-//!   puts no resync mark into the stream). That is not ARCH-100's forbidden reload on `Ready`:
-//!   there is no loaded state for it to replace. A loaded model never reloads on `ready`.
+//!   page replaces them (one model reset). Past the bound, the held events and the rest of the
+//!   load's are dropped, and the page asked for and any retry waiting go on as they are: when the
+//!   page lands it replaces the rows and the model loads once more, keeping the backoff (that
+//!   load failing waits as any failure does).
+//! - **Failures.** A failed page sets `error` and is asked again after 1 s, then 2 s, doubling
+//!   up to 30 s; a reload, a change that reloads, or a page that comes in starts that over.
+//!   While the current load isn't in, `core`'s `connection` becoming `ready` reloads at once (the
+//!   session fails calls at once until it is connected, and its first connection puts no resync
+//!   mark into the stream). That is not ARCH-100's forbidden reload on `Ready`: there is no loaded
+//!   state for it to replace. A loaded model never reloads on `ready`.
 //! - `get(row)`: the row as a map. When the model goes, its page asked for is cancelled and its
 //!   topic left.
 //!
@@ -613,7 +613,7 @@ impl qobject::JsonListModel {
         let id_key = self.id_key.to_string();
         if first && self.overflowed {
             // More events came during the load than it holds: the page stands for now, and the
-            // model loads once more, with the backoff kept (module docs, review N-1).
+            // model loads once more, with the backoff kept (module docs).
             // SAFETY: the reset is begun and ended around the change, on the GUI thread.
             unsafe { self.as_mut().begin_reset_model() };
             self.as_mut().rust_mut().rows.replace(page, &id_key);
@@ -899,7 +899,7 @@ fn log_text(data_json: &str) -> String {
     text
 }
 
-/// Replaces every `data_b64` text, at any depth, with `bytes`: its size (review M-8).
+/// Replaces every `data_b64` text, at any depth, with `bytes`: its size.
 fn strip_image_bytes(value: &mut Value) {
     match value {
         Value::Object(map) => {

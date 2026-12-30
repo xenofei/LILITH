@@ -252,7 +252,7 @@ fn suite_toml_states_cover_missing_unreadable_and_stale_default() {
     );
 }
 
-#[test] // spec: CORE-004 (ruling Q26, M1)
+#[test] // spec: CORE-004
 fn leftover_side_files_are_reported_and_set_aside_not_deleted() {
     let env = TestEnv::with_label("Ünïcödé space");
     let db = env.env.suite_state_db();

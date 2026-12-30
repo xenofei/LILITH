@@ -336,9 +336,9 @@ fn artifact_text_lines_are_absolute_paths() {
     );
 }
 
-/// Review M2: a line is written only for a path that stays inside the workspace, or an
-/// absolute path inside one of the context's roots (the suite's job cache); the JSON keeps
-/// every path as it is.
+/// A line is written only for a path that stays inside the workspace, or an absolute path
+/// inside one of the context's roots (the suite's job cache); the JSON keeps every path as it
+/// is.
 #[test] // spec: AI-112, ARCH-060
 fn artifact_lines_stay_inside_the_workspace_and_the_job_cache() {
     let names = names();

@@ -65,7 +65,7 @@ pub fn ended_job(topic: &str, kind: EventKind, data: &Value) -> Option<String> {
     };
     let id_of = |job: &Value| job.get("job_id")?.as_str().map(str::to_string);
     match (topic.strip_prefix("job:"), kind) {
-        // A snapshot of job:<id> is the JobSummary itself (review M-1).
+        // A snapshot of job:<id> is the JobSummary itself.
         (Some(of), EventKind::Snapshot) => {
             (finished(data) && id_of(data).as_deref() == Some(of)).then(|| of.to_string())
         }
@@ -159,8 +159,8 @@ mod tests {
             None
         );
 
-        // Review M-1: after a reconnect, a job:<id> whose history is gone gets a snapshot of
-        // the JobSummary itself, its status at the top (its `kind` is the job's kind).
+        // After a reconnect, a job:<id> whose history is gone gets a snapshot of the JobSummary
+        // itself, its status at the top (its `kind` is the job's kind).
         let summary = |s: &str| json!({"job_id": "j_1", "kind": "comfyui.workflow", "status": s});
         assert_eq!(
             ended_job("job:j_1", EventKind::Snapshot, &summary("succeeded")).as_deref(),

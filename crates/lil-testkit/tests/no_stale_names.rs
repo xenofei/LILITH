@@ -61,8 +61,8 @@ const ALLOW: &[Allow] = &[
         until: "kept: `.worldwright\\` stays reserved and `ww://` still parses for sealed \
                 snapshots (no planned end)",
     },
-    // Plan 4b, Task 17 (audit H-1): the instruction-name check reads the store's own temp,
-    // backup and conflict names through to their target, the legacy `.ww-` forms included.
+    // Plan 4b, Task 17: the instruction-name check reads the store's own temp, backup and conflict
+    // names through to their target, the legacy `.ww-` forms included.
     Allow {
         globs: &[
             "crates/lil-core/src/store/paths.rs",
@@ -109,18 +109,18 @@ const ALLOW: &[Allow] = &[
         why: "R1, D5",
         until: "plugin rename",
     },
-    // Extras fix round 1 (M2): the plugin hook guards the legacy `Worldwright[-<channel>]`
-    // suite.toml folder, which the suite still reads when the new file is missing (R4).
+    // The plugin hook guards the legacy `Worldwright[-<channel>]` suite.toml folder, which the
+    // suite still reads when the new file is missing (R4).
     Allow {
         globs: &["crates/lil-cli/src/user/hook_patterns.rs"],
         lines_with: &["Worldwright", "\"worldwright"],
-        why: "the hook guards the legacy Worldwright suite.toml folder the suite still reads (M2)",
+        why: "the hook guards the legacy Worldwright suite.toml folder the suite still reads",
         until: "the legacy workspace readers go",
     },
     Allow {
         globs: &["crates/lil-cli/tests/hook_patterns.rs"],
         lines_with: &["Worldwright"],
-        why: "tests that the hook guards the legacy Worldwright suite.toml folder (M2)",
+        why: "tests that the hook guards the legacy Worldwright suite.toml folder",
         until: "the legacy workspace readers go",
     },
     // Rows Task B6 adds.

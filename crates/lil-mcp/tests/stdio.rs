@@ -279,7 +279,7 @@ fn incompatible_core_lists_only_lil_status() {
     let other = call(&mut mcp, "test_echo", json!({"text": "x"}));
     assert!(other.is_error, "{:?}", other.texts);
     assert_eq!(other.json["error"]["code"], "protocol.incompatible");
-    // No resources either (review M3).
+    // No resources either.
     let resources = mcp.request("resources/list", json!({}));
     assert_eq!(
         resources["result"]["resources"],
@@ -288,8 +288,8 @@ fn incompatible_core_lists_only_lil_status() {
     );
 }
 
-/// Review M5: a workspace found from Claude Code's folder that `suite.toml` does not list is
-/// left out, and `lil_status` says so instead of a bare `workspace: null`.
+/// A workspace found from Claude Code's folder that `suite.toml` does not list is left out, and
+/// `lil_status` says so instead of a bare `workspace: null`.
 #[test] // spec: ARCH-030
 fn an_unregistered_workspace_is_reported() {
     let env = TestEnv::new();
@@ -349,7 +349,7 @@ fn an_unreachable_core_reports_core_unreachable() {
 
 /// The 2026-07-28 lifecycle that Claude Code negotiates with a server that supports it: no
 /// `initialize`, and every request carries the protocol version and the client's capabilities
-/// in its `_meta` (final review B, PR #107 L4). `tools/list` and a `tools/call` are answered.
+/// in its `_meta`. `tools/list` and a `tools/call` are answered.
 #[test] // spec: ARCH-012
 fn the_2026_07_28_lifecycle_answers_without_initialize() {
     let env = TestEnv::new();
@@ -482,8 +482,8 @@ fn set_mtime(manifest: &Path, at: SystemTime) {
 }
 
 /// `count` more copies of the fixture's `prop_signal_lamp`, as `prop_lamp_<nn>`. Every
-/// manifest's time is set explicitly (review I3: a copy keeps the checkout's times): the
-/// fixture's own on 2026-01-01, the copies one second apart from 2026-01-02, oldest first.
+/// manifest's time is set explicitly (a copy keeps the checkout's times): the fixture's own on
+/// 2026-01-01, the copies one second apart from 2026-01-02, oldest first.
 fn add_assets(ws: &Path, count: usize) -> Vec<String> {
     let assets = ws.join("projects").join("sketchbook").join("assets");
     let source = assets.join("prop_signal_lamp");

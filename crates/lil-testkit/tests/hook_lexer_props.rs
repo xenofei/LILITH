@@ -25,7 +25,7 @@ use serde_json::json;
 fn config() -> ProptestConfig {
     ProptestConfig {
         // A failing case is saved beside this file (the default `SourceParallel` can't find the
-        // crate root from a `#[path]` module, N1).
+        // crate root from a `#[path]` module).
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
         ..ProptestConfig::with_cases(lil_testkit::params::proptest_cases())
     }

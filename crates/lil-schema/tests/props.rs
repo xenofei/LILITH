@@ -126,7 +126,7 @@ proptest! {
                         let list = m.get(&k).and_then(Value::as_array).expect("a list");
                         prop_assert_eq!(list.last(), Some(&v));
                     } else {
-                        // Refused: nothing changed (ruling Q5).
+                        // Refused: nothing changed.
                         prop_assert_eq!(m.get(&k), before.as_ref());
                     }
                 }

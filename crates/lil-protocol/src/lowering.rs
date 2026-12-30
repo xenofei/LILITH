@@ -207,8 +207,7 @@ fn artifact_paths(out: &ToolOutput) -> Vec<&str> {
     paths
 }
 
-/// The line for an artifact `path` (review M2), or `None` when the path could point
-/// anywhere else:
+/// The line for an artifact `path`, or `None` when the path could point anywhere else:
 /// - a clean relative path (segments split on `/` or `\`, none empty, `.` or `..`, and no `:`)
 ///   is `<workspace>\<path with backslashes>`, or as given without a workspace;
 /// - an absolute drive path (`X:\…`) with clean segments inside one of `roots` is as given;

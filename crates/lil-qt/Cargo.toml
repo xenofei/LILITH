@@ -1,6 +1,6 @@
 [package]
 # The package name has an underscore and the folder a dash: cxx-qt-cmake 0.10.0 fails to link a
-# dashed package name (spike 10, S0.2; Ruling Q1 revised). Every `-p`, dependency and
+# dashed package name (spike 10, S0.2). Every `-p`, dependency and
 # `cxx_qt_import_crate(... CRATES ...)` names `lil_qt`.
 name = "lil_qt"
 version = "0.0.0"
@@ -29,7 +29,7 @@ cxx-qt = { workspace = true, optional = true }
 cxx-qt-lib = { workspace = true, optional = true }
 lil-client = { path = "../lil-client" }
 # Point and note (plan 4e): notes are read and written through lil-notes only, never a QFile
-# (Task 3's review, N2: a reader without delete sharing blocks the store's atomic replace).
+# (a reader without delete sharing blocks the store's atomic replace).
 lil-notes = { path = "../lil-notes" }
 lil-parse = { path = "../lil-parse" }
 lil-platform = { path = "../lil-platform" }

@@ -1,5 +1,5 @@
-//! Asset version numbers (I5): `major.minor.patch`, each part `0|[1-9]\d*` (ruling Q7: no
-//! leading zeros, so a version always round-trips as text).
+//! Asset version numbers (I5): `major.minor.patch`, each part `0|[1-9]\d*` (no leading zeros,
+//! so a version always round-trips as text).
 
 use std::fmt;
 use std::str::FromStr;
@@ -136,7 +136,7 @@ mod tests {
             "1.4.x",
             "1.٤.0",
             "99999999999999999999.0.0",
-            // Ruling Q7: no leading zeros.
+            // No leading zeros.
             "01.2.3",
             "1.02.3",
             "1.2.00",

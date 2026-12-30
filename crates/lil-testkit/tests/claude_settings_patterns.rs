@@ -574,7 +574,7 @@ const MUST_MATCH: &[&str] = &[
     "git config --unset-all credential.helper",
     "git config --local credential.https://github.com.username x",
     "git -c credential.helper= push origin feature/x",
-    // Fix round 1: running the agent's credential helper by hand prints the token.
+    // Running the agent's credential helper by hand prints the token.
     "cargo run -q --locked -p lil-cli --bin lil -- dev git-credential get",
     "target/debug/lil.exe dev git-credential get",
     "lil dev git-credential get",
@@ -584,7 +584,7 @@ const MUST_MATCH: &[&str] = &[
     "gh auth setup-git",
     "gh alias set m 'pr merge'",
     "gh alias list",
-    // Fix round 1: more hook-skipping and force spellings, and options before `push`.
+    // More hook-skipping and force spellings, and options before `push`.
     "git commit -m x -n",
     "git commit -a -n -m x",
     "git push --no-veri origin feature/x",

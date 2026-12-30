@@ -194,7 +194,7 @@ fn launches_a_stopped_registered_app_without_focus() {
         ],
         "{runs:?}"
     );
-    // Started without focus: its first window is shown with SW_SHOWNOACTIVATE (ruling I2).
+    // Started without focus: its first window is shown with SW_SHOWNOACTIVATE.
     assert!(runs[0].use_show_window, "{runs:?}");
     assert_eq!(runs[0].show_window, SW_SHOWNOACTIVATE, "{runs:?}");
     // The core's answer is not changed: the launch command still holds no `--no-activate`.
@@ -239,9 +239,9 @@ fn never_launches_an_unregistered_exe() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     copy(&ensure_built().fake_image, &elsewhere.join("viewer.exe"));
     register(&env.env.data_dir(), "viewer", &elsewhere.join("viewer.exe"));
-    // Ruling I1: an external registration naming the suite's own exe, with a Qt option that
-    // would load a plugin from a folder of its choosing. It never starts the app, and its
-    // arguments never reach it.
+    // An external registration naming the suite's own exe, with a Qt option that would load a
+    // plugin from a folder of its choosing. It never starts the app, and its arguments never reach
+    // it.
     let plugins = env.root().join("plugins");
     lil_testkit::files::write_file(
         &env.env.data_dir().join("apps").join("evil.toml"),
