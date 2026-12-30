@@ -102,7 +102,7 @@ const DEBUGGED: &[(&str, &[&str])] = &[
     ),
     ("crates/lil-core/src/docs/holds.rs", &["e"]),
     (
-        "crates/lil-core/src/engines/comfyui/handler.rs",
+        "crates/lil-core/src/engines/comfyui/handler/ingest.rs",
         &["file.filename", "file.subfolder"],
     ),
     (

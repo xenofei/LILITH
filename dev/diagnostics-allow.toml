@@ -142,10 +142,52 @@ reason = "plan 5a: 3 (document holds)"
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-core/src/engines/comfyui/handler.rs"
-count = 17
+file = "crates/lil-core/src/engines/comfyui/handler/attempt.rs"
+count = 1
 plan = "plan 6a"
-reason = "plan 6a: 17 (ComfyUI engine work)"
+reason = "plan 6a: 1 (ComfyUI engine work)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/engines/comfyui/handler/earlier.rs"
+count = 1
+plan = "plan 6a"
+reason = "plan 6a: 1 (ComfyUI engine work)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/engines/comfyui/handler/ending.rs"
+count = 5
+plan = "plan 6a"
+reason = "plan 6a: 5 (ComfyUI engine work)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/engines/comfyui/handler/follow.rs"
+count = 2
+plan = "plan 6a"
+reason = "plan 6a: 2 (ComfyUI engine work)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/engines/comfyui/handler/ingest.rs"
+count = 3
+plan = "plan 6a"
+reason = "plan 6a: 3 (ComfyUI engine work)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/engines/comfyui/handler/live.rs"
+count = 2
+plan = "plan 6a"
+reason = "plan 6a: 2 (ComfyUI engine work)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/engines/comfyui/handler/withdraw.rs"
+count = 3
+plan = "plan 6a"
+reason = "plan 6a: 3 (ComfyUI engine work)"
 
 [[allow]]
 check = "background-warning"
