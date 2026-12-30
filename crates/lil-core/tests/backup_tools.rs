@@ -6721,7 +6721,10 @@ const MESSAGE_BUILDERS: &[Builder] = &[
     },
     Builder {
         name: "folder_refused",
-        files: &["crates/lil-core/src/backup/restore.rs"],
+        files: &[
+            "crates/lil-core/src/backup/restore.rs",
+            "crates/lil-core/src/tools/backup_tools/restore.rs",
+        ],
         messages: &[
             ("backup.synced_folder", &["synced_message"]),
             ("store.disk_full", &["no_room_message"]),
@@ -6888,17 +6891,8 @@ fn placeheld(text: &str) -> String {
 /// `.publish(` call there, by the kind its payload names, or `integrity_mismatch` for one built
 /// by `mismatch_event`. A call whose kind can't be told is listed as `?` and fails the test.
 fn published_kinds() -> Vec<String> {
-    let mut files = vec![
-        "crates/lil-core/src/tools/backup_tools.rs".to_string(),
-        "crates/lil-core/src/tools/integrity_tools.rs".to_string(),
-    ];
-    #[allow(clippy::disallowed_methods)] // the repository's own sources, read only
-    for entry in std::fs::read_dir(repo_root().join("crates/lil-core/src/backup")).unwrap() {
-        let name = entry.unwrap().file_name().into_string().unwrap();
-        files.push(format!("crates/lil-core/src/backup/{name}"));
-    }
     let mut kinds = Vec::new();
-    for file in files {
+    for file in six_c_sources() {
         let text = repo_text(&file);
         for (at, _) in text.match_indices(".publish(") {
             let call = &text[at..text[at..].find(");").map_or(text.len(), |e| at + e)];
