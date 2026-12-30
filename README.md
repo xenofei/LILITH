@@ -46,6 +46,12 @@ cargo deny check                     # needs cargo-deny
 cargo run -q -p lil-cli -- dev spec-report
 ```
 
+Dev builds carry only the debug information that a stack trace needs: names, files and lines of the workspace's own crates. To step through code in a debugger, build the program with all of it, into a folder of its own (PowerShell 7):
+
+```powershell
+cargo build -p lil-core --config 'profile.dev.debug=true' --config 'profile.dev.package."*".debug=true' --target-dir target/debugging
+```
+
 ## Build and run the app
 
 The Image app (`lil-image`) also needs Visual Studio or its Build Tools with the MSVC 14.44 x64 toolset, CMake 3.24 or later, Ninja, and Qt 6.12.1 with Qt WebEngine 6.140.1 for MSVC 2022 x64, in `C:\Qt\6.12.1\msvc2022_64` or the folder `LIL_QT_DIR` names. Run every CMake and CTest command through `tools/dev-shell.ps1`: it finds Visual Studio with vswhere, pins the MSVC 14.44 toolset (and stops if `cl` isn't 19.44) and puts the Qt folder first on `PATH`.

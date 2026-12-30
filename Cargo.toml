@@ -84,6 +84,16 @@ cxx-qt-build = "=0.10.0"
 # PNG, JPEG and WebP decoders and the PNG encoder, nothing else; the release spike 12 measured.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 
+# Only what a stack trace needs: names, files and lines of the workspace's own crates, and no debug
+# information for the libraries. A clean build of lil-core's tests then takes 17 GiB instead of 48
+# (measured 2026-12-30). README.md ("Build and test") has the command that brings it all back for a
+# debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The reviewer key's scrypt (N = 2^18) takes minutes unoptimised; optimise just the KDF so
 # `lil dev reviewer-setup` / `approve` and their tests stay quick in dev and test builds.
 [profile.dev.package.scrypt]
