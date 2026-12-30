@@ -561,7 +561,8 @@ fn sealed_file_changed(_env: &TestEnv, ws: &Path) {
 
 /// The asset goes to the trash and comes back: the restore re-seals its version folder and
 /// meets the changed file.
-fn trash_and_restore_the_asset(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+fn trash_and_restore_the_asset(_env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    until_the_edit_is_recorded(ws);
     let trashed = pipe.tool_ok(
         "test.trash",
         json!({"path": SEALED_ASSET}),
@@ -578,18 +579,24 @@ fn trash_and_restore_the_asset(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
     );
 }
 
-/// The integrity pass checks the workspace and meets the changed file. The watcher first writes
-/// the edit it found at the open into the asset's manifest, after the fence: a check that met the
-/// manifest being replaced couldn't read it and would skip the asset.
+/// The integrity pass checks the workspace and meets the changed file.
 fn run_the_integrity_pass(_env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    until_the_edit_is_recorded(ws);
+    pipe.tool_ok("integrity.run", json!({}), Some("failure-mode-integrity"));
+    until_a_finding(pipe, "a sealed file that doesn't match");
+}
+
+/// Waits until the watcher has written the edit it found at the open into the asset's manifest,
+/// which it does after the fence. A check that met the manifest being replaced couldn't read it
+/// and would skip the asset; an asset that went to the trash meanwhile would leave the edit
+/// unrecorded, a finding of its own.
+fn until_the_edit_is_recorded(ws: &Path) {
     let manifest = ws.join(SEALED_ASSET).join("prop_signal_lamp.manifest.json");
     let deadline = Instant::now() + FAULT_WAIT;
     while !std::fs::read_to_string(&manifest).is_ok_and(|text| text.contains("human_edits")) {
         assert!(Instant::now() < deadline, "the edit was never recorded");
         std::thread::sleep(Duration::from_millis(50));
     }
-    pipe.tool_ok("integrity.run", json!({}), Some("failure-mode-integrity"));
-    until_a_finding(pipe, "a sealed file that doesn't match");
 }
 
 /// The fake PC refuses the power request while it says it is available, and a gated
