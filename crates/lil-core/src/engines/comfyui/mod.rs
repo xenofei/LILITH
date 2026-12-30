@@ -3,12 +3,14 @@
 //! ([`handler`]) with their graph checks ([`graph`]), uploads ([`uploads`]) and staged outputs
 //! ([`salvage`]), node installs through comfy-cli ([`install`]), outside jobs ([`outside`]), and
 //! the model inventory with its report and the stored environment captures ([`inventory`], whose
-//! files [`model_walk`] finds in ComfyUI's [`mod@model_folders`], and [`environment`]).
+//! files [`model_walk`] finds in ComfyUI's [`mod@model_folders`] and whose hashes `hash_cache`
+//! keeps, and [`environment`]).
 
 pub mod client;
 pub mod environment;
 pub mod graph;
 pub mod handler;
+mod hash_cache;
 pub mod install;
 pub mod inventory;
 pub mod model_folders;

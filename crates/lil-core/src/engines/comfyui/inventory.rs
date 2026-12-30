@@ -34,7 +34,6 @@ use lil_parse::{Family, HeaderError};
 use lil_platform::fs::Probe;
 use lil_protocol::{ErrorBody, codes};
 use lil_schema::hex;
-use rusqlite::params;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -42,6 +41,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::environment;
 use super::graph::ModelRef;
+use super::hash_cache::{Fresh, Row, read_rows, write_rows};
 use super::model_folders::{ModelFolders, model_folders};
 use super::model_walk::{identity_key, walk, walk_all};
 use crate::engines::{ENGINES_MODULE, Engines};
@@ -140,16 +140,10 @@ pub enum ScanError {
 /// Asked between files and between the chunks of a file being hashed.
 pub type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// A cached row: size, mtime, FileId, SHA-256, family and whether the family was read.
-type Row = (u64, i64, String, String, Option<String>, bool);
-
 /// A family read: `Some(family)` once the header gave its answer (a header that is malformed
 /// or over the limits answers `None`), `None` when the file couldn't be opened or read, so it is
 /// read again next time.
 type FamilyRead = Option<Option<String>>;
-
-/// A row to write, by its path.
-type Fresh = (String, Row);
 
 /// The extensions whose header names a family (CORE-164); every other model format is a pickle
 /// or unknown, and is never parsed.
@@ -183,30 +177,7 @@ pub async fn scan(
     let walked = tokio::task::spawn_blocking(move || walk_all(&dir, &listed, walk_probe.as_ref()))
         .await
         .unwrap_or_default();
-    let cached: HashMap<String, Row> = db
-        .call(move |conn| {
-            let run = || -> rusqlite::Result<HashMap<String, Row>> {
-                let mut st = conn.prepare(
-                    "SELECT path, size, mtime, file_id, sha256, family, family_read \
-                     FROM model_hashes",
-                )?;
-                let rows = st.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        (
-                            r.get::<_, i64>(1)?.cast_unsigned(),
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, Option<String>>(5)?,
-                            r.get::<_, i64>(6)? != 0,
-                        ),
-                    ))
-                })?;
-                rows.collect()
-            };
-            run().map_err(|e| StateError::Io(e.to_string()))
-        })
+    let cached = read_rows(&db)
         .await
         .map_err(|e| ScanError::State(e.to_string()))?;
     // Also what this scan reads: a file that two kinds list is read once.
@@ -320,36 +291,9 @@ pub async fn scan(
         .cloned()
         .collect();
     if !fresh.is_empty() || !gone.is_empty() {
-        db.call(move |conn| {
-            let mut run = || -> rusqlite::Result<()> {
-                let tx = conn.transaction()?;
-                for (path, (size, mtime, file_id, sha256, family, read)) in &fresh {
-                    tx.execute(
-                        "INSERT INTO model_hashes \
-                         (path, size, mtime, file_id, sha256, family, family_read) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(path) DO UPDATE SET \
-                         size = ?2, mtime = ?3, file_id = ?4, sha256 = ?5, family = ?6, \
-                         family_read = ?7",
-                        params![
-                            path,
-                            size.cast_signed(),
-                            mtime,
-                            file_id,
-                            sha256,
-                            family,
-                            i64::from(*read)
-                        ],
-                    )?;
-                }
-                for path in &gone {
-                    tx.execute("DELETE FROM model_hashes WHERE path = ?1", [path])?;
-                }
-                tx.commit()
-            };
-            run().map_err(|e| StateError::Io(e.to_string()))
-        })
-        .await
-        .map_err(|e| ScanError::State(e.to_string()))?;
+        write_rows(&db, fresh, gone)
+            .await
+            .map_err(|e| ScanError::State(e.to_string()))?;
     }
     files.sort_by(|a, b| (&a.path, a.hidden).cmp(&(&b.path, b.hidden)));
     Ok(files)
