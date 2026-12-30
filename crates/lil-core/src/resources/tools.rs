@@ -8,7 +8,8 @@
 //! | `resource.delete` | destructive | `{kind, id, scope?}` | `{entry_id, scope}` |
 //!
 //! `path` is relative to the scope's resources folder, `<kind>/<id>.json` with a forward slash
-//! (ruling P3-R13); a shipped resource has no file, so no `path`. `replaced_entry_id` is the trash entry of the version a save replaced.
+//! (ruling P3-R13); a shipped resource has no file, so no `path`.
+//! `replaced_entry_id` is the trash entry of the version a save replaced.
 //! `resource.list` pages by offset (`tools::paging`: a page ends before its rows' JSON passes
 //! `LIST_ROWS_BYTES`, ARCH-025).
 
@@ -47,7 +48,8 @@ const GET_DESCRIPTION: &str = "Read one Library resource by kind and id. Without
 const DELETE_DESCRIPTION: &str = "Delete a Library resource. It is moved to the trash, never \
     destroyed: entry_id names the trash entry, and trash.restore brings it back for 30 days. \
     An id that exists in both scopes needs scope (resource.ambiguous_scope); scope in the \
-    result names where it was. One that comes with LILITH can't be deleted. Asks the person to confirm when an agent calls it.";
+    result names where it was. One that comes with LILITH can't be deleted. Asks the \
+    person to confirm when an agent calls it.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
