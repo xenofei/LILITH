@@ -1599,6 +1599,229 @@ fn an_asset_folder_is_absent_only_in_a_workspace_that_is_there() {
     assert_eq!(asset_folder_on_disk(&away, "p", "a"), OnDisk::Unknown);
 }
 
+/// The asset `a`'s manifest.
+const MANIFEST_A: &str = "projects/p/assets/a/a.manifest.json";
+
+/// How a held replace goes on once it is let go.
+#[derive(Clone, Copy)]
+enum LetGo {
+    Finish,
+    /// The second rename fails: the name stays free, and the earlier content is in the backup.
+    Stop,
+}
+
+/// A store write of a file that is held between the fallback's two renames: the file's name is
+/// free, and its earlier content stands beside it in a backup.
+struct HeldReplace {
+    go: std::sync::mpsc::Sender<LetGo>,
+    write: tokio::task::JoinHandle<()>,
+}
+
+impl HeldReplace {
+    /// Starts the write of `bytes` to `rel` through a store of its own, which tells no index what
+    /// it does, and returns once the name is free.
+    async fn start(fx: &Fx, rel: &'static str, bytes: Vec<u8>) -> HeldReplace {
+        let state = StateDb::open(
+            &fx.root.with_file_name("local-st").join("state.db"),
+            StateScope::Workspace,
+            no_fatal(),
+        )
+        .unwrap();
+        let fp = Arc::new(FailPoints::parse("store.replace=unsupported").unwrap());
+        let (free, name_is_free) = tokio::sync::oneshot::channel();
+        let (go, goes_on) = std::sync::mpsc::channel();
+        let (free, goes_on) = (Mutex::new(Some(free)), Mutex::new(goes_on));
+        fp.on(
+            "store.between_renames",
+            Box::new(move || {
+                let _ = free.lock().unwrap().take().map(|free| free.send(()));
+                match goes_on.lock().unwrap().recv_timeout(DEADLINE) {
+                    Ok(LetGo::Finish) => Ok(()),
+                    _ => Err(std::io::Error::other("the replace stops here")),
+                }
+            }),
+        );
+        let store = Store::new(
+            fx.root.clone(),
+            Arc::new(state),
+            fp,
+            fx.clock.clone(),
+            Arc::new(SeqIds::new()),
+            Arc::new(SystemProbe),
+        );
+        let old = sha256_bytes(&std::fs::read(fx.file(rel)).unwrap());
+        let write = tokio::spawn(async move {
+            // Its result is the test's own choice (`LetGo`); what counts is what the disk holds.
+            let _ = store
+                .write(&p(rel), bytes, Expect::Hash(old), Writer::Other)
+                .await;
+        });
+        tokio::time::timeout(DEADLINE, name_is_free)
+            .await
+            .expect("the write reaches the point between the renames")
+            .unwrap();
+        assert!(!fx.file(rel).exists());
+        HeldReplace { go, write }
+    }
+
+    /// Lets the write go on, and returns once it has ended.
+    async fn let_go(self, how: LetGo) {
+        self.go.send(how).unwrap();
+        tokio::time::timeout(DEADLINE, self.write)
+            .await
+            .expect("the write ends")
+            .unwrap();
+    }
+}
+
+/// A recorded file whose name is free only because the store is replacing it is parked by every
+/// scan, never `missing` and never dropped; once the replace has ended, a re-check reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-038
+async fn a_record_being_replaced_is_never_missing() {
+    let fx = fx();
+    put_asset_a(&fx);
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    let before = all_rows(&index).await;
+    let new = manifest_json("p", "a", json!({"status": "in_review"}));
+    let held = HeldReplace::start(&fx, MANIFEST_A, new.clone()).await;
+    for scope in [
+        Scope::Paths(vec![p(MANIFEST_A)]),
+        Scope::Paths(vec![p("projects")]),
+        Scope::All,
+    ] {
+        let report = index.reconcile(scope.clone()).await.unwrap();
+        assert_eq!(report.parked, [p(MANIFEST_A)], "{scope:?}: {report:?}");
+        assert!(report.missing.is_empty(), "{scope:?}: {report:?}");
+        assert_eq!(all_rows(&index).await, before, "{scope:?}");
+    }
+    held.let_go(LetGo::Finish).await;
+
+    let report = index.retry_parked().await.unwrap();
+    assert_eq!(report.changed, [p(MANIFEST_A)], "{report:?}");
+    let row = index.files_of_path(&p(MANIFEST_A)).await.unwrap().unwrap();
+    assert_eq!(row.state, FileState::Ok);
+    assert_eq!(row.sha256, Some(sha256_bytes(&new)));
+    assert!(index.retry_parked().await.unwrap().parked.is_empty());
+
+    // A file that no manifest records keeps its row too.
+    let held = HeldReplace::start(&fx, "notes/a.txt", b"b".to_vec()).await;
+    let report = index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(report.parked, [p("notes/a.txt")], "{report:?}");
+    assert!(!report.removed.contains(&p("notes/a.txt")), "{report:?}");
+    held.let_go(LetGo::Finish).await;
+}
+
+/// The replace ends after the scan found the name free and before the scan settles what is gone:
+/// nothing stands beside the file any more, but the file is there, so it is parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-038
+async fn a_replace_that_ends_during_the_scan_makes_nothing_missing() {
+    let fx = fx();
+    put_asset_a(&fx);
+    let probe = FakeProbe::new();
+    let index = fx.open(probe.clone());
+    index.rebuild().await.unwrap();
+    let held = HeldReplace::start(&fx, MANIFEST_A, manifest_json("p", "a", json!({}))).await;
+    // The scan looks at the note after its walk, which found no manifest.
+    let held = Mutex::new(Some(held));
+    let handle = tokio::runtime::Handle::current();
+    let installed = probe.hook.set(Box::new(move |path: &Path| {
+        if name_of(path) == "a.txt"
+            && let Some(held) = held.lock().unwrap().take()
+        {
+            handle.block_on(held.let_go(LetGo::Finish));
+        }
+    }));
+    assert!(installed.is_ok());
+    let report = index.reconcile(Scope::All).await.unwrap();
+    assert!(report.missing.is_empty(), "{report:?}");
+    assert_eq!(report.parked, [p(MANIFEST_A)], "{report:?}");
+    let report = index.retry_parked().await.unwrap();
+    assert_eq!(report.changed, [p(MANIFEST_A)], "{report:?}");
+}
+
+/// A replace that stopped leaves its backup beside the free name. It no longer runs, so it holds
+/// nothing back: the record is `missing` at the next re-check, and no longer parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-038
+async fn a_record_whose_replace_stopped_is_missing() {
+    let fx = fx();
+    put_asset_a(&fx);
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    let held = HeldReplace::start(&fx, MANIFEST_A, manifest_json("p", "a", json!({}))).await;
+    let report = index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(report.parked, [p(MANIFEST_A)], "{report:?}");
+    held.let_go(LetGo::Stop).await;
+    let left = std::fs::read_dir(fx.file(ASSET))
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains(".lil-bak-")
+        })
+        .count();
+    assert_eq!(left, 1, "the backup stays for recovery");
+
+    let report = index.retry_parked().await.unwrap();
+    assert_eq!(report.missing, [p(MANIFEST_A)], "{report:?}");
+    assert!(report.parked.is_empty(), "{report:?}");
+}
+
+/// What another running program's id stands on can't be told from its replace, so the record is
+/// parked, but not for good: it is taken for gone at the last re-check. (Process 4 is Windows'
+/// own, which always runs: here it stands for a program that got a dead core's id.)
+#[tokio::test] // spec: ARCH-079, CORE-038
+async fn a_record_beside_a_strangers_leftover_is_missing_after_the_last_recheck() {
+    let fx = fx();
+    put_asset_a(&fx);
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    fx.write(&format!("{ASSET}/.a.manifest.json.lil-tmp-4-1"), b"{}");
+    outside_remove(&fx.file(MANIFEST_A));
+    let report = index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(report.parked, [p(MANIFEST_A)], "{report:?}");
+    let parked = index.now();
+    for at in [1, 3, 7, 15] {
+        let due = parked + Duration::from_secs(at);
+        let report = index.retry_parked_due(due).await.unwrap();
+        assert_eq!(report.parked, [p(MANIFEST_A)], "{at} s: {report:?}");
+    }
+    let last = parked + Duration::from_secs(31);
+    let report = index.retry_parked_due(last).await.unwrap();
+    assert_eq!(report.missing, [p(MANIFEST_A)], "{report:?}");
+    assert!(report.parked.is_empty(), "{report:?}");
+    let report = index.reconcile(Scope::All).await.unwrap();
+    assert!(report.parked.is_empty(), "a later scan: {report:?}");
+    let row = index.files_of_path(&p(MANIFEST_A)).await.unwrap().unwrap();
+    assert_eq!(row.state, FileState::Missing);
+}
+
+/// A cold rebuild lists a recorded file it doesn't find as `missing`, but not one that is being
+/// replaced: that one is parked, and `missing` only once the replace has ended without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-038
+async fn a_cold_rebuild_during_a_replace_parks_the_recorded_file() {
+    const RUN_FILE: &str = "projects/p/assets/a/candidates/r_20270104_0800/c.png";
+    let fx = fx();
+    fx.write(RUN_FILE, b"a run's file");
+    fx.write(
+        MANIFEST_A,
+        &manifest_json(
+            "p",
+            "a",
+            json!({"candidate_runs": [open_run("p", "a", "r_20270104_0800")]}),
+        ),
+    );
+    let index = fx.open(Arc::new(SystemProbe));
+    let held = HeldReplace::start(&fx, RUN_FILE, b"other bytes".to_vec()).await;
+    let report = index.rebuild().await.unwrap();
+    assert!(report.missing.is_empty(), "{report:?}");
+    assert_eq!(report.parked, [p(RUN_FILE)], "{report:?}");
+    let row = index.files_of_path(&p(RUN_FILE)).await.unwrap().unwrap();
+    assert_eq!(row.state, FileState::Ok);
+    held.let_go(LetGo::Stop).await;
+    let report = index.retry_parked().await.unwrap();
+    assert_eq!(report.missing, [p(RUN_FILE)], "{report:?}");
+}
+
 /// An `index.db` of schema 2 (a core from before orphans came from the index) is rebuilt, so
 /// neither core writes rows the other doesn't fill.
 #[tokio::test] // spec: ARCH-089

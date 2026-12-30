@@ -21,7 +21,7 @@
 //! middle of a put-back), the call stops there and keeps its pending row, as a crash would, and
 //! the next `recover()` resolves the files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read as _};
@@ -825,9 +825,32 @@ const REMOVE_TEMP: &str = "write.remove_temp";
 /// recovery's resolution of the row (`recover.resolve_row`) settles it.
 const CLEAR_PENDING: &str = "write.clear_pending";
 
-/// The names beside one target for one write.
-#[derive(Debug, Clone)]
+/// The `n` of every write of this process that runs now: a temp or backup file with this pid and
+/// another `n` is what a write that has ended left behind.
+static RUNNING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// One write's place in [`RUNNING`], which it leaves when it ends, however it ends.
+#[derive(Debug)]
+struct Running(u64);
+
+impl Running {
+    fn start(n: u64) -> Running {
+        lock(&RUNNING).insert(n);
+        Running(n)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        lock(&RUNNING).remove(&self.0);
+    }
+}
+
+/// The names beside one target for one write, kept for as long as the write runs.
+#[derive(Debug)]
 struct Names {
+    /// Holds the names for [`swap_in_progress`].
+    _running: Running,
     dir: PathBuf,
     name: String,
     temp_name: String,
@@ -851,6 +874,7 @@ impl Names {
             let n = NEXT_N.fetch_add(2, Ordering::Relaxed);
             let temp_name = format!(".{name}{TMP_MARKER}{pid}-{n}");
             let names = Names {
+                _running: Running::start(n),
                 dir: dir.to_path_buf(),
                 name: name.to_string(),
                 temp: dir.join(&temp_name),
@@ -1043,6 +1067,37 @@ fn pid_alive(pid: u32) -> bool {
         Ok(process) => !matches!(process.exit_code(), Ok(Some(_))),
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
+}
+
+/// Whether the store is replacing `dir\name` now, so that the name may be free for a moment
+/// though nothing was removed (ARCH-079): a temp or backup file of a write that still runs
+/// stands beside it.
+///
+/// What a write of this process left when it ended doesn't count: it stands until recovery
+/// resolves it, or for good when recovery can't, and the file may have been deleted since. A
+/// dead process's leftovers don't count either. Another running process may be the core that
+/// serves the workspace while this one only reads it, and whether its write still runs can't be
+/// told, so its files count: the caller must not wait for them without end.
+pub(crate) fn swap_in_progress(dir: &Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(lil_platform::fs::long_path(dir)) else {
+        return false;
+    };
+    let wanted = super::paths::path_key(name);
+    entries.flatten().any(|entry| {
+        parse_leftover(&entry.file_name().to_string_lossy()).is_some_and(|(_, target, pid, n)| {
+            super::paths::path_key(&target) == wanted && write_runs(pid, n)
+        })
+    })
+}
+
+/// Whether the write behind the working name `<pid>-<n>` still runs, as far as can be told.
+fn write_runs(pid: u32, n: u64) -> bool {
+    if pid != std::process::id() {
+        return pid_alive(pid);
+    }
+    // A write's second backup has the number after its own ([`NEXT_N`]).
+    let running = lock(&RUNNING);
+    running.contains(&n) || n.checked_sub(1).is_some_and(|n| running.contains(&n))
 }
 
 pub(super) type PathLock = tokio::sync::Mutex<()>;

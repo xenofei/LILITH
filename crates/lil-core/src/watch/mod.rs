@@ -27,7 +27,8 @@
 //!    changed, missing or needs-repair path;
 //! 4. marks its fences handled ([`Watcher::fence`]).
 //!
-//! **The suite's own moves are never `missing`.** A removal under an asset whose version lock
+//! **The suite's own moves are never `missing`.** A file the store is replacing is parked by the
+//! index until its name is taken again. A removal under an asset whose version lock
 //! is held (a sign-off between `seal` and its Record stage) waits on its own task for the lock,
 //! then reconciles that asset folder against the manifest the sign-off wrote. A fence waits for
 //! those tasks too.
@@ -46,8 +47,9 @@
 //! **Actions.** `HumanEdit` pushes `{path, sha256, previous_sha256, date, actor?}` to the
 //! manifest's `human_edits` (asset-relative path, bare hex, UTC date of the detection; `actor`
 //! when the change was reported with one, below) and publishes `asset:` `{kind:"human_edit"}`;
-//! `NeedsRepair` and `Missing` set the file's state and publish `{kind:"needs_repair"}` and
-//! `{kind:"missing", path}`. Every decision runs under one lock, and
+//! `NeedsRepair` sets the file's state and publishes `{kind:"needs_repair"}`; `Missing`
+//! publishes `{kind:"missing", path}` unless the row the scan called `missing` no longer is.
+//! Every decision runs under one lock, and
 //! a hash equal to the latest human edit is recorded already, so an edit is pushed once
 //! however often it is seen (a batch, `lil notify`, an overflow rescan, the verification after a
 //! cold rebuild).
@@ -1518,18 +1520,24 @@ impl Shared {
                     self.defer_asset(project, asset, path.clone(), reporter);
                     return;
                 }
-                let noted = self.index.set_state(&path, FileState::Missing).await;
-                if noted.is_ok() {
-                    self.index.passed(Op::of("index.note_missing"));
-                }
-                if let Err(e) = noted {
-                    tracing::warn!(path = %path, error = %e, "a missing file couldn't be recorded");
-                    let diagnostics = self.store.diagnostics();
-                    diagnostics.report(
-                        &codes::INDEX_UNAVAILABLE, Op::of("index.note_missing"),
-                        &format!("The index couldn't note that a file is missing, so lists may not show it yet ({e}): {path}"),
-                        json!({"path": path.as_str()}),
-                    );
+                // The scan has written the state. A store write may have settled the row since:
+                // then the file is there, and nothing is set back or announced.
+                match self.index.still_missing(&path).await {
+                    Ok(missing) => {
+                        self.index.passed(Op::of("index.note_missing"));
+                        if !missing {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(path = %path, error = %e, "the row of a missing file couldn't be read again");
+                        let diagnostics = self.store.diagnostics();
+                        diagnostics.report(
+                            &codes::INDEX_UNAVAILABLE, Op::of("index.note_missing"),
+                            &format!("The index couldn't be asked whether a file is still missing, so lists may lag ({e}): {path}"),
+                            json!({"path": path.as_str()}),
+                        );
+                    }
                 }
                 tracing::info!(path = %path, "a file the suite expects disappeared outside it");
                 self.publish_asset(

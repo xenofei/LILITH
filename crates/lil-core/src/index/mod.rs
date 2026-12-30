@@ -66,13 +66,14 @@ pub use query::{
 /// staleness rule, raises it too: the counts and the flag are stored, not derived at query time.
 pub const INDEX_SCHEMA_VERSION: i64 = 6;
 
-/// Paths parked after an unstable or locked read, at most (beyond that, the next rescan picks
-/// them up).
+/// Paths parked after an unstable or locked read, or while the store replaces the file, at most
+/// (beyond that, the next rescan picks them up).
 pub const PARKED_MAX: usize = 4096;
 /// A parked path still unstable after this many re-checks of the background tick
 /// ([`Index::retry_parked_due`]) is logged and left for the next rescan. The tick re-checks a
 /// path 1, 2, 4, 8 and 16 s apart, the first 1 s after it was parked: about 31 s in all. A
-/// watcher batch's re-check ([`Index::retry_parked`]) doesn't count.
+/// watcher batch's re-check ([`Index::retry_parked`]) doesn't count. A recorded file whose name
+/// is still free at the last one is gone, whatever stands beside it.
 pub const PARKED_RETRIES: u32 = 5;
 /// The jobs that may wait for the index actor.
 const QUEUE: usize = 1024;
@@ -402,7 +403,8 @@ pub struct ReconcileReport {
     pub cloud_only: Vec<WsPath>,
     /// Manifests that don't parse or disagree with their folder.
     pub needs_repair: Vec<WsPath>,
-    /// Unstable or locked reads, re-checked later.
+    /// Unstable or locked reads, and files whose name is free only because the store is
+    /// replacing them: re-checked later.
     pub parked: Vec<WsPath>,
     /// Files on disk whose path `WsPath` refuses (a reserved Windows name such as `COM0.png`
     /// or `CONIN$`, or a path over the budget; Appendix E): still indexed, but no tool can
@@ -1336,6 +1338,21 @@ impl Index {
                 .map_err(|e| sql(&e))
             })
             .await
+    }
+
+    /// Whether the scan that called `path` missing is still right: its row says `missing`, and
+    /// no store write has settled it since. What the verification noted of the file's earlier
+    /// content is forgotten then, so the file is verified again when it comes back.
+    ///
+    /// # Errors
+    /// [`IndexError::Sql`] when the database fails.
+    pub(crate) async fn still_missing(&self, path: &WsPath) -> Result<bool, IndexError> {
+        let row = self.files_of_path(path).await?;
+        let missing = row.is_some_and(|row| row.state == FileState::Missing);
+        if missing {
+            lock(&self.mismatched).remove(&path_key(path.as_str()));
+        }
+        Ok(missing)
     }
 
     /// Every SHA-256 the index's files hold, unverified rows included (a row can stay
