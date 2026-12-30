@@ -167,8 +167,8 @@ fn the_doctor_reports_a_failed_check_after_a_failed_second_pass_too() {
 
 /// Backups restic can't read for another reason than the password or for a lock that stays
 /// (in at most [`lil_protocol::backup::PROBE_CALLS`] restic calls), a missing entry, a connected
-/// drive without its backups (restic finds none, its marker is another's, its folder is gone),
-/// and a copy of the drive on another volume each have their line.
+/// drive without its backups (restic finds none, its marker is another's, its folder is gone), one
+/// whose backups restic doesn't find though files of them are there, and a copy of the drive on another volume each have their line.
 #[test] // spec: OPS-103, OPS-051
 fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
     let mut fx = Fx::new();
@@ -222,6 +222,18 @@ fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
     );
     fx.drive.script(&[row(&["snapshots"], &[], 10)]);
     assert_eq!(drive_line(&fx, &id), without_backups);
+    let repo = fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID);
+    let backup = repo.join("snapshots").join("1111aaaa");
+    write_file(&backup, b"a backup");
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: connected, but its backups can't be opened: a file they need is \
+             missing"
+        )
+    );
     fx.drive.script(&[]);
 
     let marker = fx

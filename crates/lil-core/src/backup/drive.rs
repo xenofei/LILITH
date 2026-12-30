@@ -168,7 +168,7 @@ pub fn missing(record: &DriveRecord, found: &Found, volumes: &[Volume]) -> Missi
 }
 
 /// Whether a mounted volume has `record`'s GUID, whatever is on it.
-pub fn connected(record: &DriveRecord, volumes: &[Volume]) -> bool {
+fn connected(record: &DriveRecord, volumes: &[Volume]) -> bool {
     volumes
         .iter()
         .any(|v| v.guid.eq_ignore_ascii_case(&record.volume_guid))

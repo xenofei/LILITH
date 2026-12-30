@@ -6,7 +6,7 @@
 use lil_platform::volume::Volume;
 
 use super::{Backups, blocking, restic_error};
-use crate::backup::drive::{self, Found};
+use crate::backup::drive::{self, Found, Missing};
 use crate::backup::pin;
 use crate::backup::records::{self, LastBackup, Record};
 use crate::backup::restic::{self, RepoAddr};
@@ -332,13 +332,24 @@ impl Backups {
         let restic = self.probe(RepoAddr::Folder(repo), &record.id, &operation);
         let outcome = blocking(move || restic.run_unlocking(&["snapshots"], |_| {})).await;
         drop(operation);
+        if outcome == restic::Outcome::NoRepo {
+            let (facts, record) = (self.setup.facts.clone(), record.clone());
+            match blocking(move || run::look(&facts, &record)).await {
+                Missing::NoBackups => return without_backups(),
+                Missing::Unopened => {
+                    return (
+                        "problem",
+                        "connected, but its backups can't be opened: a file they need is missing"
+                            .to_string(),
+                    );
+                }
+                Missing::Away | Missing::Copied => {}
+            }
+        }
         match outcome {
             restic::Outcome::Ok => {}
             restic::Outcome::WrongPassword => {
                 return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
-            }
-            restic::Outcome::NoRepo if drive::connected(&record.drive(), &self.volumes().await) => {
-                return without_backups();
             }
             other => {
                 let message = restic_error(other, &record.label, "")
