@@ -1,8 +1,9 @@
 //! The integrity pass in a running core (OPS-109; Appendix L "The integrity pass"):
 //! `integrity.run` answers with its job at once and `integrity.status` reads stored state only,
 //! even while a step is held mid-hash; each new finding raises one `integrity_mismatch` on
-//! `backups`, and none is repaired; an idle step yields to a call and none runs while a backup
-//! holds the backup lock.
+//! `backups`, and none is repaired; every file that doesn't match is an occurrence of the
+//! workspace's one finding in Diagnostics, in every cycle; an idle step yields to a call and none
+//! runs while a backup holds the backup lock.
 //!
 //! The cores run in this process over the sample workspace, with a fake clock: the 5 minutes of
 //! idle time are the clock's, moved by the test. The fail point `integrity.mid_hash` holds a step
@@ -285,6 +286,47 @@ fn mismatches(pipe: &mut RawPipe, within: Duration) -> Vec<Value> {
     found
 }
 
+/// A run of whole cycles from the start, ended.
+fn full_run(pipe: &mut RawPipe, key: &str) {
+    let id = run(pipe, json!({"full": true}), key);
+    let job = wait_job(pipe, &id);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(job["result"]["structured"]["cycle_done"], true, "{job}");
+}
+
+/// Makes three sealed files of the sample workspace, in two assets, no longer match: one zeroed,
+/// one changed, one missing. Returns each with the bytes it was sealed with.
+fn three_faults(ws: &std::path::Path) -> [(PathBuf, Vec<u8>); 3] {
+    let assets = ws.join("projects").join("sketchbook").join("assets");
+    let sealed = |asset: &str, file: &str| {
+        let path = assets.join(asset).join("v1.0.0").join(file);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        (path, bytes)
+    };
+    let faults = [
+        sealed("chr_paper_crane", "crane_b.png"),
+        sealed("prop_signal_lamp", "notes.txt"),
+        sealed("prop_signal_lamp", "signal_lamp_a.png"),
+    ];
+    write_file(&faults[0].0, &vec![0u8; faults[0].1.len()]);
+    write_file(&faults[1].0, b"not the sealed notes");
+    remove(&faults[2].0);
+    faults
+}
+
+/// The one `integrity.mismatch` finding Diagnostics holds, whatever its state.
+fn the_finding(pipe: &mut RawPipe) -> Value {
+    let listed = pipe.tool_ok("diagnostics.findings", json!({}), None);
+    let found: Vec<&Value> = listed["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "integrity.mismatch")
+        .collect();
+    assert_eq!(found.len(), 1, "{listed}");
+    found[0].clone()
+}
+
 /// `integrity.run` answers with its job while the job is held mid-hash, and `integrity.status`
 /// answers from what is stored meanwhile; once released, the job checks every sealed file and
 /// the databases, finds nothing in the sample workspace, and the status shows the cycle ended.
@@ -417,6 +459,92 @@ fn each_finding_raises_one_event_and_nothing_is_repaired() {
             .iter()
             .all(|&b| b == 0)
     );
+}
+
+/// Three sealed files that don't match are one finding at their workspace, each an occurrence of
+/// it that names its project and asset, and no path or file name; the pass's own list still has
+/// all three.
+#[test] // spec: OPS-109, QA-123, QA-113
+fn mismatched_files_are_one_finding_of_their_workspace() {
+    let fx = Fx::new();
+    three_faults(&fx.ws);
+    let mut pipe = fx.cli();
+    full_run(&mut pipe, "ir-1");
+    let finding = the_finding(&mut pipe);
+    let place = format!("workspace:{}", fx.env.workspace_id(&fx.ws));
+    assert_eq!(finding["place"], json!(place), "{finding}");
+    assert_eq!(finding["state"], "new", "{finding}");
+    assert_eq!(finding["needs_you"], true, "{finding}");
+    assert_eq!(finding["occurrences"], 3, "{finding}");
+    let detail = pipe.tool_ok("diagnostics.finding", json!({"id": finding["id"]}), None);
+    let rows: Vec<(&Value, &Value, &Value)> = detail["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (&o["message"], &o["data"], &o["repeats"]))
+        .collect();
+    // The clock stands still, so an asset's second file counts in the row of its first.
+    let data =
+        |kind: &str, asset: &str| json!({"kind": kind, "project": "sketchbook", "asset_id": asset});
+    assert_eq!(
+        rows,
+        [
+            (
+                &json!(MISMATCH_MESSAGE),
+                &data("damaged", "chr_paper_crane"),
+                &json!(1)
+            ),
+            (
+                &json!(MISMATCH_MESSAGE),
+                &data("changed", "prop_signal_lamp"),
+                &json!(2)
+            ),
+        ],
+        "{detail}"
+    );
+    let status = pipe.tool_ok("integrity.status", json!({}), None);
+    assert_eq!(status["findings_total"], 3, "{status}");
+}
+
+/// Every cycle reports what is still wrong, though the pass knows it: a finding dismissed while
+/// its files are still damaged comes back.
+#[test] // spec: OPS-109, QA-113
+fn a_dismissed_mismatch_comes_back_in_the_next_cycle() {
+    let fx = Fx::new();
+    three_faults(&fx.ws);
+    let mut pipe = fx.cli();
+    full_run(&mut pipe, "ir-1");
+    let id = the_finding(&mut pipe)["id"].clone();
+    pipe.tool_ok("diagnostics.dismiss", json!({"id": id}), Some("dismiss-1"));
+    assert_eq!(the_finding(&mut pipe)["state"], "dismissed");
+    full_run(&mut pipe, "ir-2");
+    let finding = the_finding(&mut pipe);
+    assert_eq!(finding["state"], "came_back", "{finding}");
+    assert_eq!(finding["occurrences"], 6, "{finding}");
+}
+
+/// The finding is verified fixed, with no claim, by the first cycle that ends with nothing left
+/// that doesn't match; while one file is still wrong it stays open.
+#[test] // spec: OPS-109, QA-114
+fn a_cycle_that_finds_every_file_right_verifies_the_finding() {
+    let fx = Fx::new();
+    let [zeroed, changed, missing] = three_faults(&fx.ws);
+    let mut pipe = fx.cli();
+    full_run(&mut pipe, "ir-1");
+    for (path, sealed) in [&zeroed, &missing] {
+        write_file(path, sealed);
+    }
+    full_run(&mut pipe, "ir-2");
+    let finding = the_finding(&mut pipe);
+    assert_eq!(finding["state"], "new", "one is still wrong: {finding}");
+    assert_eq!(finding["occurrences"], 4, "{finding}");
+    write_file(&changed.0, &changed.1);
+    full_run(&mut pipe, "ir-3");
+    let finding = the_finding(&mut pipe);
+    assert_eq!(finding["state"], "verified_fixed", "{finding}");
+    assert_eq!(finding["claim"], Value::Null, "{finding}");
+    let status = pipe.tool_ok("integrity.status", json!({}), None);
+    assert_eq!(status["findings_total"], 0, "{status}");
 }
 
 /// After 5 minutes with no counted call, an idle step runs; a call that starts while it is held

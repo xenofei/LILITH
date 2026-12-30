@@ -127,6 +127,13 @@ const FIXTURES: &[Fixture] = &[
         knobs: &[],
     },
     Fixture {
+        name: "sealed_file_changed_and_checked",
+        before_start: sealed_file_changed,
+        after_fence: Some(run_the_integrity_pass),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
         name: "keep_awake_refused",
         before_start: nothing_before_start,
         after_fence: Some(run_a_job_with_keep_awake_refused),
@@ -569,6 +576,12 @@ fn trash_and_restore_the_asset(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
         json!({"entry_id": entry_id}),
         Some("failure-mode-restore"),
     );
+}
+
+/// The integrity pass checks the workspace and meets the changed file.
+fn run_the_integrity_pass(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+    pipe.tool_ok("integrity.run", json!({}), Some("failure-mode-integrity"));
+    until_a_finding(pipe, "a sealed file that doesn't match");
 }
 
 /// The fake PC refuses the power request while it says it is available, and a gated

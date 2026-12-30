@@ -100,7 +100,8 @@ const BACKGROUND: CodeMeta = CodeMeta {
 /// opened again, as the core's next start does), hardware readings kept in
 /// memory or reserved spending left unsettled (both until the core restarts), a change the core
 /// couldn't write down (settled at the next start, or lost), a file the suite can't use or a
-/// sealed file left unprotected (until it is mended), keep-awake refused, a file an app keeps its
+/// sealed file left unprotected (until it is mended), a sealed file or a database that no longer
+/// matches its record (until it is restored), keep-awake refused, a file an app keeps its
 /// state in that it can't read or write.
 const BACKGROUND_NEEDS_YOU: CodeMeta = CodeMeta {
     needs_you: true,
@@ -218,9 +219,7 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::BACKUP_WRONG_PASSWORD, NEEDS_YOU),
     (&c::BACKUP_PASSWORD_DIFFERS, QUIET),
     (&c::BACKUP_TOOL, NEEDS_YOU),
-    // Not a background code yet: the integrity pass keeps its findings itself and tells them on
-    // its topic; nothing reports it to Diagnostics.
-    (&c::INTEGRITY_MISMATCH, NEEDS_YOU),
+    (&c::INTEGRITY_MISMATCH, BACKGROUND_NEEDS_YOU),
     (
         &c::DIAGNOSTICS_STORE_UNAVAILABLE,
         IMMINENT_LOSS.with_fixes(&[FixId::RestartCore]),

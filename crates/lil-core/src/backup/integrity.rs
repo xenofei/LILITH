@@ -36,7 +36,9 @@
 //! **Findings** are raised once: a later cycle that finds one again keeps it as it is (its
 //! `found_at` too), a check that finds the file or database matching again drops it, and a
 //! cycle's end drops the ones it didn't find again (their version is gone). [`Pass::step`]
-//! returns the new ones, for the caller's one `integrity_mismatch` event each.
+//! returns the new ones, for the caller's one `integrity_mismatch` event each; and every
+//! mismatch it saw, known or new ([`Mismatch`]), and whether its cycle ended with no finding left
+//! (`clean`), for Diagnostics, which hears of what is still wrong in every cycle.
 //!
 //! **When steps run** is the caller's: [`Activity`] tells how long the core has been idle for
 //! the pass (no job, backup or counted call), and whether a call has started since a step began.
@@ -299,6 +301,16 @@ pub enum Start {
     Begin,
 }
 
+/// A sealed file or a database that a step saw not matching its record, known before or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    pub kind: Kind,
+    /// The sealed version's ref, `None` for a database.
+    pub r#ref: Option<String>,
+    /// Its finding's path.
+    pub path: String,
+}
+
 /// What one step did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
@@ -309,6 +321,10 @@ pub struct Report {
     pub checked_bytes: u64,
     /// The new findings, for one event each.
     pub found: Vec<Kind>,
+    /// Every mismatch it saw, the known ones too.
+    pub mismatched: Vec<Mismatch>,
+    /// The cycle ended in this step and left the scope no finding, a kept one included.
+    pub clean: bool,
     /// The online-only files it skipped.
     pub skipped: u64,
     /// The online-only manifests it skipped.
@@ -599,18 +615,28 @@ impl Pass {
         };
         let now = self.now_secs();
         let scope = target.scope.clone();
+        let mismatched = walked.looks.iter().filter_map(|look| match look.seen {
+            Seen::Mismatch(kind) => Some(Mismatch {
+                kind,
+                r#ref: look.r#ref.clone(),
+                path: look.path.clone(),
+            }),
+            Seen::Matches | Seen::Kept => None,
+        });
         let report = Report {
             idle: false,
             checked_files: walked.files,
             checked_bytes: walked.bytes,
             found: Vec::new(),
+            mismatched: mismatched.collect(),
+            clean: false,
             skipped: walked.skipped,
             skipped_manifests: walked.skipped_manifests,
             cycle_done: walked.done,
             stopped: walked.stopped,
         };
         let databases: Vec<String> = target.databases.iter().map(|d| d.path.clone()).collect();
-        let found = self
+        let (found, clean) = self
             .db
             .call(move |conn| save(conn, &scope, &cycle, &walked, &databases, now))
             .await?;
@@ -628,7 +654,11 @@ impl Pass {
             // A test learns here that a cycle's end was saved.
             let _ = self.fp.hit("integrity.cycle_done");
         }
-        Ok(Report { found, ..report })
+        Ok(Report {
+            found,
+            clean,
+            ..report
+        })
     }
 
     /// `integrity.status`'s answer for `scope` (its cycle) and the findings of `scopes`, read
@@ -810,7 +840,8 @@ fn read_partial(conn: &rusqlite::Connection, scope: &str) -> Result<Option<Parti
 
 /// Saves what a step of `scope` walked, in one transaction: each path's finding made, kept or
 /// dropped, the file read partway, the cycle's cursor and counts, and at the cycle's end the
-/// findings it didn't find again dropped. Returns the new findings' kinds.
+/// findings it didn't find again dropped. Returns the new findings' kinds, and whether the cycle
+/// ended and left the scope no finding.
 fn save(
     conn: &mut rusqlite::Connection,
     scope: &str,
@@ -818,7 +849,7 @@ fn save(
     walked: &Walked,
     databases: &[String],
     now: i64,
-) -> Result<Vec<Kind>, StateError> {
+) -> Result<(Vec<Kind>, bool), StateError> {
     let tx = conn.transaction().map_err(|e| sql(&e))?;
     let mut found = Vec::new();
     // The paths that have a finding: only those are dropped or kept.
@@ -972,6 +1003,14 @@ fn save(
         .map_err(|e| sql(&e))?;
     }
     let done = walked.done;
+    let clean = done
+        && !tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM integrity_findings WHERE scope = ?1)",
+                params![scope],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| sql(&e))?;
     tx.execute(
         "INSERT INTO integrity_cycles (scope, cycle, running, cursor_manifest, cursor_file,
                  databases_done, skipped, last_skipped, percent, last_full_utc,
@@ -1002,7 +1041,7 @@ fn save(
     )
     .map_err(|e| sql(&e))?;
     tx.commit().map_err(|e| sql(&e))?;
-    Ok(found)
+    Ok((found, clean))
 }
 
 /// The step's reads (module docs), on a blocking thread: from `from`'s cursor (and the file

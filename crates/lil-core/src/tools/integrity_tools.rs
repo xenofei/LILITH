@@ -31,6 +31,11 @@
 //!
 //! **Events.** Each new finding raises one `integrity_mismatch` `{kind, code:
 //! "integrity.mismatch", mismatch, at}` on `backups`, with no path. Nothing is ever repaired.
+//!
+//! **Diagnostics** hears of every mismatch in every cycle, a known one too, so a finding you
+//! dismissed comes back while its file is still wrong: one `integrity.mismatch` finding at each
+//! workspace, and one at the core's process for the suite's database ([`place_of`]). A cycle
+//! that ends with nothing left that doesn't match verifies it.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,8 +56,8 @@ use super::dispatcher::CallObserver;
 use super::registry::{Registry, typed_tool};
 use crate::backup::BackupLock;
 use crate::backup::integrity::{
-    Activity, Database, Files, Kind, Pass, Report, SUITE_DB_PATH, SUITE_SCOPE, Start, Status, Stop,
-    Target, Timing, WORKSPACE_DB_PATH,
+    Activity, Database, Files, Kind, Mismatch, Pass, Report, SUITE_DB_PATH, SUITE_SCOPE, Start,
+    Status, Stop, Target, Timing, WORKSPACE_DB_PATH,
 };
 use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, spawn_watched};
 use crate::jobs::{
@@ -102,6 +107,28 @@ pub fn mismatch_event(mismatch: &str, at: &str) -> serde_json::Value {
         "mismatch": mismatch,
         "at": at,
     })
+}
+
+/// Where Diagnostics keeps what doesn't match in `scope`: at the workspace, or at the core's
+/// process for the suite's database.
+fn place_of(scope: &str) -> (PlaceComponent, &str) {
+    if scope == SUITE_SCOPE {
+        (PlaceComponent::Process, CORE_PROCESS)
+    } else {
+        (PlaceComponent::Workspace, scope)
+    }
+}
+
+/// What Diagnostics keeps of a mismatch: its kind and, for a sealed file, its project and asset
+/// (the names under the keys a bundle numbers). Never its path or ref.
+fn mismatch_data(mismatch: &Mismatch) -> Value {
+    let mut data = json!({"kind": mismatch.kind});
+    let parts: Vec<&str> = mismatch.path.split('/').collect();
+    if let ["projects", project, "assets", asset, _, ..] = parts[..] {
+        data["project"] = json!(project);
+        data["asset_id"] = json!(asset);
+    }
+    data
 }
 
 /// The parts [`Integrity::new`] takes.
@@ -310,6 +337,24 @@ impl Integrity {
         }
     }
 
+    /// Tells Diagnostics what a step of `scope` saw: each mismatch, a known one too, or that its
+    /// cycle ended with none left (module docs).
+    fn tell_diagnostics(&self, scope: &str, report: &Report) {
+        let (component, subject) = place_of(scope);
+        let diagnostics = self.events.diagnostics_sink().at(component, subject);
+        for mismatch in &report.mismatched {
+            diagnostics.report(
+                &codes::INTEGRITY_MISMATCH,
+                Op::new("integrity.compare", &mismatch.path),
+                MISMATCH_MESSAGE,
+                mismatch_data(mismatch),
+            );
+        }
+        if report.clean {
+            diagnostics.passed(&codes::INTEGRITY_MISMATCH, Op::of("integrity.compare"));
+        }
+    }
+
     /// Looks every [`Timing::poll`] whether an idle step may run, until `until` (module docs);
     /// first it notes the suite's database, and from here each workspace's as it opens.
     pub fn spawn_idle(self: &Arc<Self>, until: CancellationToken) {
@@ -443,6 +488,7 @@ impl Integrity {
                 Ok(report) => {
                     self.stepped(scope);
                     self.raise(&report.found);
+                    self.tell_diagnostics(scope, &report);
                     if !report.idle {
                         return;
                     }
@@ -598,6 +644,7 @@ impl Integrity {
                     .map_err(|e| JobFailure::Final(state_error(&e, trace)))?;
                 start = Start::Continue;
                 self.raise(&report.found);
+                self.tell_diagnostics(&target.scope, &report);
                 result.checked_files += report.checked_files;
                 result.checked_bytes += report.checked_bytes;
                 result.found += report.found.len() as u64;
@@ -701,6 +748,35 @@ pub fn register_integrity_tools(reg: &mut Registry, integrity: &Arc<Integrity>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test] // spec: OPS-109, QA-113
+    fn a_mismatch_is_kept_at_its_scope_with_no_path_or_ref() {
+        assert_eq!(
+            place_of("0123456789abcdef"),
+            (PlaceComponent::Workspace, "0123456789abcdef")
+        );
+        assert_eq!(
+            place_of(SUITE_SCOPE),
+            (PlaceComponent::Process, CORE_PROCESS)
+        );
+        let sealed = Mismatch {
+            kind: Kind::Changed,
+            r#ref: Some("lil://0123456789abcdef/p/a@1.0.0".into()),
+            path: "projects/p/assets/a/v1.0.0/sub/x.png".into(),
+        };
+        assert_eq!(
+            mismatch_data(&sealed),
+            json!({"kind": "changed", "project": "p", "asset_id": "a"})
+        );
+        for path in [SUITE_DB_PATH, WORKSPACE_DB_PATH] {
+            let database = Mismatch {
+                kind: Kind::Database,
+                r#ref: None,
+                path: path.into(),
+            };
+            assert_eq!(mismatch_data(&database), json!({"kind": "database"}));
+        }
+    }
 
     #[test] // spec: OPS-109
     fn only_an_apps_reads_dont_count() {
