@@ -408,7 +408,7 @@ todo = "Add a backup drive in the Backups panel, then back up."
 ["backup.destination_missing"]
 happened = "The backup drive isn't connected, its backups aren't where LILITH last found them, or LILITH isn't done looking at the drive yet."
 matters = "No backup can be made on that drive or restored from it meanwhile. The backups already on it are not touched."
-todo = "Connect the drive, then try again. If it is connected, wait a few minutes until LILITH has looked at it."
+todo = "Connect the drive, then try again. If it is connected, wait a few minutes until LILITH has looked at it. If its backups are gone, put their folder back, or remove the drive in the Backups panel and add it again."
 
 ["backup.synced_folder"]
 happened = "A folder that a backup reads from or writes to is inside one that is kept in sync with the cloud."
