@@ -3605,7 +3605,7 @@ Backups use restic. The primary repository is local; cloud destinations are opti
 **Tool and password**
 
 - **OPS-049** [M1] Backups use **restic 0.20.0** (portable exe, no admin rights; encrypted, deduplicated, JSON output, documented exit codes), shipped pinned and hash-checked with the suite (OPS-094). (plan 6c, checked 2026-12-18) 0.20.0, released 2026-11-19 under BSD-2-Clause, replaces the 0.19.1 verified on 2026-10-12: no repository existed yet, and it adds `prune --json`. The pin is `tools/pins/restic.toml`: the version, the `windows_amd64` asset's name and its SHA-256 (Appendix L).
-- **OPS-050** [M1] One password covers all restic repositories. restic reads it via `--password-command` from Credential Manager. It is generated at setup and shown once as a **recovery sheet**; the suite says plainly that backups can't be restored without it.
+- **OPS-050** [M1] One password covers all restic repositories. restic reads it via `--password-command` from Credential Manager. It is generated at setup and shown once as a **recovery sheet**; the suite says plainly that backups can't be restored without it. A README on the backup drive says how to restore with restic alone, without LILITH (Appendix L "The README on the drive"); it doesn't hold the password.
 
 **Primary repository**
 
@@ -5045,9 +5045,35 @@ Plan 6c builds the drive destination, started by you, with no schedule (OPS-078;
   This password opens every backup LILITH made on this PC. Without it no backup can be restored, and nobody can recover it for you, LILITH included.
   Keep this sheet away from this PC: print it, or save it somewhere that is neither this PC nor the backup drive.
   To use your backups on another PC, or after reinstalling: install LILITH, connect the backup drive, run lil backup reconnect and type this password.
+  Without LILITH: these are restic backups (restic.net, free). Type the password in capitals without spaces.
+  README.txt in LILITH-Backups on the drive explains the rest.
   ```
 
-  `lil backup reconnect` accepts the password with or without its spaces, in any letter case.
+  `lil backup reconnect` accepts the password with or without its spaces, in any letter case; restic takes it only as it was made, in capitals and without them.
+- **The README on the drive** (OPS-050; PRF-R3). `README.txt` in the drive's `LILITH-Backups` folder, beside the repositories, says how to restore with restic alone. A run writes it once its backup is saved and before any old backup is removed, also when its second pass failed or was cancelled; so an add, which can be undone, never leaves it. It is written only when no `README.txt` is there: one that somebody changed is never replaced. When it can't be written the backup still counts as made, with the same `outcome`, and the core reports `core.upkeep_failed` (operation `backup.write_readme`, for that drive): "The README on a backup drive couldn't be written, so the drive doesn't yet explain how to restore without LILITH." The next run tries again. It names no real drive letter, no person and no password. Its text, in ASCII with CRLF line ends, `<version>` being the pinned restic's:
+
+  ```
+  LILITH backups
+
+  The folders here are restic backups. LILITH makes and restores them, but you don't need LILITH
+  to get your work back. restic is free: https://restic.net. These were made with restic <version>.
+
+  You need the password on your recovery sheet. Type it in capitals, without the spaces.
+
+  1. List the backups. <folder> is the folder beside this file, and E: stands for this drive.
+       restic -r "E:\LILITH-Backups\<folder>" snapshots
+  2. Restore one into an empty folder. <id> is the backup's ID from the list.
+       restic -r "E:\LILITH-Backups\<folder>" restore <id> --target "C:\restored"
+  3. The files are now under C:\restored, in the folders they had on the old PC, starting with the
+     drive's letter as a folder.
+
+  Some files are not in their usual place yet: project records, settings, logs and databases.
+  They are in the folder named backup-stage. The file stage-map.json in it says where each belongs:
+    - "roots" gives the folder that each name in < > stands for.
+    - In "items", copy each "staged" file from backup-stage to its "restores_to" place.
+    - An item with "live" is already in its place.
+  ```
+
 - **What a backup holds** (OPS-071, OPS-072; P6c-R6).
   - A run backs up one workspace: the one of the session that starts it (the app's, or the one `lil` resolves, Appendix D), so `backup.run` with no workspace is `workspace.required`. Every backup carries `--host <machine id>` (`Env::machine_id()`, ARCH-081) and the tags `manual` and `ws-<workspace id>`, so retention, which groups by host and tags (OPS-080), keeps each workspace's backups apart. *Reserved:* the tags `scheduled` (the later automatic option) and `models` (the off-site part's set of model files with no download source, P6c-R11).
   - **Backed up:** the workspace folder, `.git` and `.trash/` included, except `.lilith/core.lock`, `.lilith/staging/` and `.git/*.lock`; the settings folder `%APPDATA%\LILITH[-<channel>]` whole; and the local data items OPS-071 names, from `%LOCALAPPDATA%\LILITH[-<channel>]` and the workspace's local data folder (CORE-005, OPS-035): the small mutable ones through the stage (copies of the suite's and the workspace's `state.db`, `usage-loose.jsonl` and the pick log's `picks.jsonl`), and the append-only or content-addressed folders live (the rolling document snapshots, the local proposals storage, assistant conversations, which are append-only files in the local data's `assistant\` folder (AI-087, AI-079), and the pick log's `picks\`).
