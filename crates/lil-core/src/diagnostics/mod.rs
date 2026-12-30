@@ -111,6 +111,7 @@ pub mod fixes;
 pub mod health;
 pub mod kept_logs;
 pub mod known;
+pub mod log_files;
 pub mod notify;
 pub mod place;
 pub mod recent;
@@ -134,8 +135,8 @@ use serde_json::{Value, json};
 
 pub use crate::redact::Redactor;
 pub use bundle::{
-    BundleResult, Destination, FULL_WARNING, Form, INCIDENT_MARGIN, LOG_TAIL_BYTES, PREVIEW_KEEP,
-    Preview, PreviewFile,
+    BundleResult, Destination, FULL_WARNING, Form, LOG_TAIL_BYTES, PREVIEW_KEEP, Preview,
+    PreviewFile,
 };
 pub use checks::{
     Check, CheckInfo, CheckRan, CheckResult, CheckRun, CheckSources, CheckState, Runs, Severity,
@@ -151,6 +152,7 @@ pub use fixes::{
     Ran, Undo, fixes_at,
 };
 pub use health::{CLOCK_JUMP, Health, Heartbeat, LATE_AFTER, StoreState, watch_by_itself};
+pub use log_files::INCIDENT_MARGIN;
 pub use notify::{DiagnosticsToast, PostToast};
 pub use place::{Component, Place};
 use recent::STORED_MESSAGE_CHARS;

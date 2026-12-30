@@ -111,7 +111,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lil_platform::Clock;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
-use super::bundle::INCIDENT_MARGIN;
+use super::log_files::INCIDENT_MARGIN;
 use crate::events::EventSink;
 use crate::store::{PutBack, fsops, path_key};
 
