@@ -7,8 +7,8 @@
 //! checks: `git_floor` (OPS-006) on versions as Git for Windows and git-lfs print them, and that
 //! it never installs; `torch_build` (IMG-116) on `/system_stats` answers.
 //!
-//! Durations are failure deadlines, and the short pauses that show something did *not* happen
-//! (QA-031).
+//! Durations are failure deadlines; that something did *not* happen shows once the loop has
+//! looked often enough since ([`passes_behind`]), however long that takes (QA-031).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -52,8 +52,9 @@ mod common;
 const DEADLINE: Duration = Duration::from_secs(60);
 /// The loop's look in the in-process tests.
 const EVERY: Duration = Duration::from_millis(10);
-/// Long enough for the loop to look many times: what hasn't run by then doesn't.
-const PAUSE: Duration = Duration::from_millis(300);
+/// How many reads of the quiet signal have a whole pass of the loop behind them, whatever it was
+/// doing when they began ([`passes_behind`]).
+const PASS_READS: usize = 20;
 
 /// A check of `id` that counts its runs and returns `state`.
 fn counted(id: &'static str, runs: Runs, state: CheckState) -> (Check, Arc<AtomicUsize>) {
@@ -88,11 +89,16 @@ async fn diagnostics(
     (d, rx)
 }
 
-/// A quiet signal the test sets.
-fn quiet_signal() -> (Quiet, Arc<Mutex<Option<Duration>>>) {
+/// A quiet signal the test sets, and how often it was read.
+fn quiet_signal() -> (Quiet, Arc<Mutex<Option<Duration>>>, Arc<AtomicUsize>) {
     let quiet = Arc::new(Mutex::new(None));
-    let read = quiet.clone();
-    (Arc::new(move || *read.lock().unwrap()), quiet)
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (read, count) = (quiet.clone(), reads.clone());
+    let signal = move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        *read.lock().unwrap()
+    };
+    (Arc::new(signal), quiet, reads)
 }
 
 async fn wait_for(what: &str, done: impl Fn() -> bool) {
@@ -105,6 +111,16 @@ async fn wait_for(what: &str, done: impl Fn() -> bool) {
 
 fn runs(count: &AtomicUsize) -> usize {
     count.load(Ordering::SeqCst)
+}
+
+/// Waits until the loop has read its quiet signal [`PASS_READS`] more times, so what hasn't run
+/// by then isn't due. The loop reads it at each look, before each due check when idle, and once
+/// after a check ran; a pass at an app's start reads it only that last way. With the 3 checks a
+/// test here has at most, the pass that was on, the one after an app's start and a whole one
+/// after them take fewer. A loop that is slow makes this wait longer; one that ended fails it.
+async fn passes_behind(reads: &AtomicUsize) {
+    let enough = runs(reads) + PASS_READS;
+    wait_for("the loop looked again", || runs(reads) >= enough).await;
 }
 
 /// Whether a run of check `id` is recorded at `clock`'s time. The core takes a run's time when
@@ -136,16 +152,24 @@ fn switched(id: &'static str, runs: Runs) -> (Check, Arc<AtomicUsize>, Arc<Mutex
 }
 
 /// Starts `d`'s checks by themselves with no quiet (only the start checks, at start and at an
-/// app's start); stop them with the returned token.
-fn loop_start_checks(d: &Arc<Diagnostics>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+/// app's start); stop them with the returned token. Last, the reads of its quiet signal
+/// ([`passes_behind`]).
+fn loop_start_checks(
+    d: &Arc<Diagnostics>,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicUsize>,
+) {
+    let (quiet, _never_quiet, reads) = quiet_signal();
     let stop = CancellationToken::new();
     let looping = tokio::spawn(run_by_themselves(
         Arc::downgrade(d),
-        Arc::new(|| None),
+        quiet,
         EVERY,
         stop.clone(),
     ));
-    (stop, looping)
+    (stop, looping, reads)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
@@ -157,7 +181,7 @@ async fn checks_run_at_start_and_when_idle() {
     let (idle, idled) = counted("workspace.orphans", Runs::Idle, CheckState::Ok);
     let (asked, asked_runs) = counted("git.repository", Runs::DoctorOnly, CheckState::Ok);
     d.set_checks(vec![start, idle, asked], CheckSources::default());
-    let (quiet, set_quiet) = quiet_signal();
+    let (quiet, set_quiet, reads) = quiet_signal();
     let stop = CancellationToken::new();
     let looping = tokio::spawn(run_by_themselves(
         Arc::downgrade(&d),
@@ -168,18 +192,18 @@ async fn checks_run_at_start_and_when_idle() {
 
     // At start: the start checks only.
     wait_for("the start check at start", || runs(&started) == 1).await;
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!((runs(&idled), runs(&asked_runs)), (0, 0), "not idle yet");
 
     // Quiet, but for less than 5 minutes: still nothing more.
     *set_quiet.lock().unwrap() = Some(Duration::from_secs(4 * 60 + 59));
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&idled), 0, "quiet for less than 5 minutes");
 
     // Idle: the idle checks; the start check isn't due again, a doctor-only one never runs.
     *set_quiet.lock().unwrap() = Some(Duration::from_secs(5 * 60));
     wait_for("the idle check when idle", || runs(&idled) == 1).await;
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!((runs(&started), runs(&asked_runs)), (1, 0));
 
     // An app's start, 6 hours on: the start checks again, not the idle ones.
@@ -187,7 +211,7 @@ async fn checks_run_at_start_and_when_idle() {
     clock.advance(CHECK_INTERVAL);
     d.app_started();
     wait_for("the start check at an app's start", || runs(&started) == 2).await;
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!((runs(&idled), runs(&asked_runs)), (1, 0));
 
     // On request, any check runs, whenever.
@@ -203,7 +227,7 @@ async fn each_check_at_most_every_6_hours() {
     assert_eq!(CHECK_INTERVAL, Duration::from_secs(6 * 60 * 60));
     let env = TestEnv::new();
     let clock = FakeClock::new();
-    let (quiet, set_quiet) = quiet_signal();
+    let (quiet, set_quiet, reads) = quiet_signal();
     *set_quiet.lock().unwrap() = Some(Duration::from_secs(60 * 60));
     {
         let (d, _events) = diagnostics(&env, &clock).await;
@@ -222,7 +246,7 @@ async fn each_check_at_most_every_6_hours() {
         };
         wait_for("both checks once", both_ran).await;
         clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
-        tokio::time::sleep(PAUSE).await;
+        passes_behind(&reads).await;
         assert_eq!(
             (runs(&started), runs(&idled)),
             (1, 1),
@@ -255,7 +279,7 @@ async fn each_check_at_most_every_6_hours() {
         EVERY,
         stop.clone(),
     ));
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(
         (runs(&started), runs(&idled)),
         (0, 0),
@@ -281,14 +305,14 @@ async fn a_check_that_could_not_start_is_tried_again_in_a_minute() {
         ..CheckSources::default()
     };
     d.set_checks(vec![check], sources);
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, reads) = loop_start_checks(&d);
     let skipped = || d.checks()[0].state == Some(CheckState::Skipped);
     wait_for("the check skipped", skipped).await;
 
     ready.store(true, Ordering::SeqCst);
     for _ in 0..3 {
         d.app_started();
-        tokio::time::sleep(PAUSE / 3).await;
+        passes_behind(&reads).await;
     }
     assert_eq!(runs(&count), 0, "tried again at once");
     clock.advance(RETRY_SKIPPED);
@@ -299,7 +323,7 @@ async fn a_check_that_could_not_start_is_tried_again_in_a_minute() {
     // That run counted: not due again.
     clock.advance(RETRY_SKIPPED);
     d.app_started();
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&count), 1, "ran a minute ago");
     stop.cancel();
     looping.await.unwrap();
@@ -314,12 +338,12 @@ async fn a_check_that_ran_and_was_skipped_waits_its_interval() {
     let (d, _events) = diagnostics(&env, &clock).await;
     let (check, count) = counted("sealed.readonly", Runs::Start, CheckState::Skipped);
     d.set_checks(vec![check], CheckSources::default());
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, reads) = loop_start_checks(&d);
     let ran = || recorded(&d, &clock, "sealed.readonly");
     wait_for("the check at start", ran).await;
     clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
     d.app_started();
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&count), 1, "a second short of 6 h");
     clock.advance(Duration::from_secs(1));
     d.app_started();
@@ -335,11 +359,11 @@ async fn a_last_run_later_than_now_is_due() {
     let (d, _events) = diagnostics(&env, &clock).await;
     let (check, count, _state) = switched("git.core_longpaths", Runs::Start);
     d.set_checks(vec![check], CheckSources::default());
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, reads) = loop_start_checks(&d);
     let ran = || recorded(&d, &clock, "git.core_longpaths");
     wait_for("the check at start", ran).await;
     d.app_started();
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&count), 1, "ran just now");
 
     // The wall clock goes back an hour: its last run is in the future, so it runs again.
@@ -839,7 +863,7 @@ async fn a_pass_by_itself_reads_the_git_config_once() {
         ..CheckSources::default()
     };
     d.set_checks(list, sources);
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, _) = loop_start_checks(&d);
     wait_for("the pass at start", || runs(&ended) == 1).await;
     stop.cancel();
     looping.await.unwrap();
@@ -1069,7 +1093,7 @@ async fn a_pass_drops_its_reads_when_the_doctor_reported_in_between() {
         ..CheckSources::default()
     };
     d.set_checks(list, sources);
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, _) = loop_start_checks(&d);
     wait_for("the pass at start", || runs(&ended) == 1).await;
     stop.cancel();
     looping.await.unwrap();

@@ -1236,6 +1236,12 @@ impl Telemetry {
         *self.inner.samples.borrow()
     }
 
+    /// How many wait for a sample now ([`Telemetry::wait_for_samples`]). A test's barrier
+    /// (QA-031): a waiter it counts here sees the next sample.
+    pub fn waiting_for_samples(&self) -> usize {
+        self.inner.samples.receiver_count()
+    }
+
     /// Waits until at least `count` samples have been taken, and returns the snapshot.
     pub async fn wait_for_samples(&self, count: u64) -> Snapshot {
         let mut rx = self.inner.samples.subscribe();

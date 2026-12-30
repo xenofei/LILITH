@@ -1022,8 +1022,12 @@ async fn a_record_taken_before_the_first_sample_has_the_driver() {
         let d = d.clone();
         async move { d.environment(None).await }
     });
-    // Whichever comes first: the record waits for the sample, which waits for this.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The sample comes only once the record waits for it.
+    let until = Instant::now() + DEADLINE;
+    while telemetry.waiting_for_samples() == 0 {
+        assert!(Instant::now() < until, "the record never waited for it");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     go.send(()).unwrap();
     let record = taking.await.unwrap();
     assert_eq!(record.driver.as_deref(), Some("581.57"));

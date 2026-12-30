@@ -768,6 +768,18 @@ fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
     };
     let shown = |ws: &Path| canonical(ws).display().to_string();
     let new = env.root().join("new");
+    // How many `workspace.set_default` calls have come to where they wait for another switch.
+    let waiting = Arc::new(AtomicU64::new(0));
+    {
+        let waiting = waiting.clone();
+        fp.on(
+            "workspace.before_switch",
+            Box::new(move || {
+                waiting.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+    }
 
     for (first, first_args) in [
         ("workspace.set_default", json!({"path": arg(&b)})),
@@ -802,6 +814,8 @@ fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
             assert!(Instant::now() < until, "{first}: its registration starts");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // The first is past that point, or never comes to it: the next there is the second.
+        let before = waiting.load(Ordering::SeqCst);
         let mut two = none(&env);
         send_call(
             &mut two,
@@ -810,8 +824,13 @@ fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
             json!({"path": arg(&a)}),
             &key(),
         );
-        // Time for the second to get as far as it can.
-        std::thread::sleep(Duration::from_millis(500));
+        // The second goes from there straight into the wait, or past it if nothing holds it. The
+        // first goes on only after its hook's next look, so the second is ahead of it.
+        let until = Instant::now() + DEADLINE;
+        while waiting.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < until, "{first}: the second call comes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         go.store(1, Ordering::SeqCst);
         for (pipe, id) in [(&mut one, 1), (&mut two, 2)] {
             let answer = response_for(pipe, id);

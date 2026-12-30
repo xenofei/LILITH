@@ -1474,6 +1474,8 @@ async fn set_default(
     let (ws, copied) = adopt(t, ws, trace_id).await?;
     warnings.extend(copied);
     warnings.extend(fill_restored(t, &ws, true, trace_id).await?);
+    // Only a test's barrier: an error from it changes nothing.
+    let _ = t.hub.failpoints().hit("workspace.before_switch");
     let switching = t.switching.lock().await;
     t.hub.refresh_default();
     let old = t.hub.default_ref();
