@@ -372,6 +372,22 @@ TestCase {
         tryVerify(() => !shell.docks.hardware.isOpen, 5000, "Space closes Hardware")
     }
 
+    // At the window's first width the right area is too narrow for its tabs' whole names.
+    function test_every_tab_of_a_narrow_bar_can_be_clicked() { // spec: APP-001
+        const shell = makeShell("")
+        showShell(shell)
+        for (const p of Panels.all.filter(p => p.area === "right")) {
+            const tab = findItem(shell.contentItem, item => item.tabIndex !== undefined && item.title === p.title)
+            verify(tab, p.title + "'s tab")
+            const bar = tab.parent.parent
+            const left = tab.mapToItem(bar, 0, 0).x
+            verify(left >= 0 && left + tab.width <= bar.width,
+                   p.title + "'s tab is in the bar: " + left + " to " + (left + tab.width) + " of " + bar.width)
+            mouseClick(bar, left + tab.width / 2, bar.height / 2)
+            tryVerify(() => shown(shell, p.id), 5000, "a click shows " + p.title)
+        }
+    }
+
     // The first item under `root` for which `test` holds.
     function findItem(root, test) {
         if (test(root))
