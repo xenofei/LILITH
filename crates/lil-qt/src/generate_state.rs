@@ -16,8 +16,10 @@
 use std::io;
 use std::path::Path;
 
+use lil_protocol::codes::APP_STATE_UNUSABLE;
 use serde_json::{Map, Value};
 
+use crate::diagnostics::{self, At};
 use crate::state_file::StateFile;
 
 /// The `version` this build reads and writes.
@@ -105,7 +107,8 @@ pub fn load(dir: &Path) -> Map<String, Value> {
 }
 
 /// Writes `state`, the panel's fields as a JSON object, to `generate.json` in `dir`, in place of
-/// what it held.
+/// what it held. A write that fails is reported (`app.state_unusable`, Appendix M "App reports"),
+/// since the panel only logs why; the next one that works passes.
 ///
 /// # Errors
 /// Why it wasn't written: `state` isn't an object, the file is there and couldn't be read, or the
@@ -122,7 +125,21 @@ pub fn save(dir: &Path, state: &str) -> io::Result<()> {
     }
     let mut file = fields(state);
     file.insert("version".to_string(), GENERATE_VERSION.into());
-    FILE.write(dir, &file)
+    let at = At::file("generate_state.save", &dir.join(FILE.name));
+    let written = FILE.write(dir, &file);
+    match &written {
+        Ok(()) => diagnostics::passed(&APP_STATE_UNUSABLE, &at),
+        Err(e) => {
+            tracing::warn!(error = %e, "the {} wasn't saved", FILE.kept);
+            diagnostics::report(
+                &APP_STATE_UNUSABLE,
+                &at,
+                "The Generate panel's state can't be saved.",
+                diagnostics::io_data(e),
+            );
+        }
+    }
+    written
 }
 
 #[cfg(test)]
@@ -204,6 +221,39 @@ mod tests {
             assert_eq!(Value::Object(load(dir)), want, "{field}");
         }
         assert_eq!(names(dir), ["generate.json"], "nothing was set aside");
+    }
+
+    /// A write that fails is one report, and the next one that works passes it.
+    #[test] // spec: APP-157, QA-106
+    fn a_write_that_fails_is_reported() {
+        let root = tempfile::tempdir().unwrap();
+        // A file stands where the folder should be.
+        let dir = root.path().join("shell");
+        std::fs::write(&dir, "").unwrap();
+        let of_the_save = |reports: Vec<Value>| -> Vec<Value> {
+            let ours = |r: &Value| r["op"] == "generate_state.save";
+            reports.into_iter().filter(ours).collect()
+        };
+        let (refused, reports) = capture(|| save(&dir, r#"{"count": 2}"#));
+        refused.unwrap_err();
+        let reports = of_the_save(reports);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0]["code"], "app.state_unusable");
+        assert_eq!(reports[0]["place"], "file:generate.json");
+        assert_eq!(
+            reports[0]["message"],
+            "The Generate panel's state can't be saved."
+        );
+
+        std::fs::remove_file(&dir).unwrap();
+        let (saved, reports) = capture(|| save(&dir, r#"{"count": 2}"#));
+        saved.unwrap();
+        let reports = of_the_save(reports);
+        assert!(
+            reports.iter().all(|r| r.get("code").is_none()),
+            "{reports:?}"
+        );
+        assert_eq!(Value::Object(load(&dir)), json!({"count": 2}));
     }
 
     /// The prompt is private: a file that can't be used (another version, text that isn't JSON, one

@@ -497,10 +497,7 @@ impl qobject::ShellState {
         }
         match crate::generate_state::save(Path::new(&dir), &state_json.to_string()) {
             Ok(()) => QString::default(),
-            Err(e) => {
-                tracing::warn!(error = %e, "the Generate panel's state wasn't saved");
-                QString::from(&e.to_string())
-            }
+            Err(e) => QString::from(&e.to_string()),
         }
     }
 }
