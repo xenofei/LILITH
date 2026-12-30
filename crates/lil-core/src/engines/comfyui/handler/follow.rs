@@ -8,12 +8,14 @@ use serde_json::json;
 
 use super::args::judged_nodes;
 use super::ending::{Ended, ended_from_history};
+use super::ingest::succeeded;
 use super::live::send_cancel;
+use super::run::PromptRun;
 use super::{Attempt, cancel_set};
 use crate::engines::EngineClass;
 use crate::engines::comfyui::client::RemoteState;
 use crate::engines::comfyui::ws::{ComfyEvent, ComfySocket, MAX_PREVIEW_BYTES};
-use crate::jobs::{JobDone, JobFailure, Substatus, cancelled_error};
+use crate::jobs::{JobFailure, Substatus, cancelled_error};
 
 /// How often a followed prompt is looked at besides its websocket.
 pub(super) const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -52,7 +54,7 @@ impl Attempt<'_> {
         &mut self,
         prompt_id: &str,
         socket: Option<ComfySocket>,
-    ) -> Result<JobDone, JobFailure> {
+    ) -> Result<PromptRun, JobFailure> {
         let mut socket = match socket {
             Some(socket) => Some(socket),
             None => self.client.connect_ws().await.ok(),
@@ -139,6 +141,7 @@ impl Attempt<'_> {
         if event.prompt_id().is_some_and(|p| p != prompt_id) {
             return None;
         }
+        self.ran |= event.prompt_id().is_some();
         match event {
             ComfyEvent::ExecutionStart { .. } => {
                 self.started = Some(self.comfy.clock.monotonic());
@@ -219,12 +222,13 @@ impl Attempt<'_> {
 
     /// The job was cancelled: the per-job cancel is (being) sent by `cancel_in_engine`; the
     /// attempt ends once ComfyUI no longer has the prompt queued or running, or after
-    /// [`CANCEL_WAIT`].
+    /// [`CANCEL_WAIT`]. A cancel that came after the last output finds a prompt that worked: a job
+    /// that keeps what was made ends with it.
     async fn cancel_wait(
         &mut self,
         prompt_id: &str,
         mut socket: Option<ComfySocket>,
-    ) -> Result<JobDone, JobFailure> {
+    ) -> Result<PromptRun, JobFailure> {
         // `cancel_in_engine` sends it; should it have come before the prompt was known, it is
         // sent here, still once.
         send_cancel(&self.live, &self.client, self.job.id.as_str()).await;
@@ -234,6 +238,7 @@ impl Attempt<'_> {
                 event = next_event(&mut socket) => match event {
                     None => socket = None,
                     Some(event) => {
+                        self.ran |= event.prompt_id() == Some(prompt_id);
                         if event.prompt_id() == Some(prompt_id)
                             && matches!(event, ComfyEvent::Success { .. }
                                 | ComfyEvent::Error { .. }
@@ -257,8 +262,15 @@ impl Attempt<'_> {
                 }
             }
         }
+        let failure = JobFailure::Final(cancelled_error(&self.job.trace_id));
+        let stopped = self.stopped(prompt_id, &failure).await;
+        if let Some(stopped) = &stopped
+            && succeeded(&stopped.history)
+        {
+            return self.ingest(prompt_id, Some(stopped.history.clone())).await;
+        }
         self.report_window(false);
-        Err(JobFailure::Final(cancelled_error(&self.job.trace_id)))
+        self.keep_made(prompt_id, failure, stopped).await
     }
 }
 

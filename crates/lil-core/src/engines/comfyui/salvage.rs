@@ -3,7 +3,9 @@
 //! one; and the salvage of a lost prompt's outputs by the job's filename prefix (CORE-128,
 //! QA-009). A ComfyUI-side copy is removed (through `fsops::remove_engine_file`, only below
 //! `<root>\output`) only once its staged copy has been verified: the same size, and a SHA-256
-//! read back from the staged file equal to the one taken from the source.
+//! read back from the staged file equal to the one taken from the source. What a job's earlier
+//! attempts left there is removed by the same prefix once a job that keeps what was made ends
+//! ([`remove_left_behind`]).
 
 use std::collections::HashSet;
 use std::io::Read as _;
@@ -138,9 +140,10 @@ pub(crate) fn free_name(taken: &mut HashSet<String>, name: &str) -> String {
     chosen
 }
 
-fn salvage_blocking(root: &Path, prefix: &str, dir: &Path) -> Vec<(String, String)> {
-    let output = root.join("output");
-    let Ok(entries) = std::fs::read_dir(lil_platform::fs::long_path(&output)) else {
+/// The files directly in `output` whose name starts with `prefix`, sorted; none when it can't be
+/// listed.
+fn files_named(output: &Path, prefix: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(lil_platform::fs::long_path(output)) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
@@ -150,6 +153,41 @@ fn salvage_blocking(root: &Path, prefix: &str, dir: &Path) -> Vec<(String, Strin
         .filter(|n| n.starts_with(prefix))
         .collect();
     names.sort();
+    names
+}
+
+/// Removes `file`, a copy below `<root>\output`; `refused` is what the log says when it stays.
+fn remove_copy(root: &Path, file: &Path, refused: &str) {
+    if let Err(e) = fsops::remove_engine_file(root, file) {
+        tracing::warn!(file = %file.display(), error = %e, "{refused}");
+    }
+}
+
+/// Removes the files that attempts of the job of `prefix` left directly in `<root>\output`, but
+/// not those of `keep`, the files its last attempt made.
+pub(crate) async fn remove_left_behind(root: &Path, prefix: &str, keep: HashSet<String>) {
+    let (root, prefix) = (root.to_path_buf(), prefix.to_string());
+    let _ = tokio::task::spawn_blocking(move || remove_left_blocking(&root, &prefix, &keep)).await;
+}
+
+fn remove_left_blocking(root: &Path, prefix: &str, keep: &HashSet<String>) {
+    let output = root.join("output");
+    for name in files_named(&output, prefix) {
+        // ComfyUI's nodes add `_<number>` to the prefix. A name that goes on in any other way is
+        // another job's, whose prefix begins with this one, or no output at all.
+        let numbered = name[prefix.len()..]
+            .strip_prefix('_')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        if numbered && !keep.contains(&name) {
+            let left = "an output an earlier attempt left in ComfyUI's folder could not be removed";
+            remove_copy(root, &output.join(&name), left);
+        }
+    }
+}
+
+fn salvage_blocking(root: &Path, prefix: &str, dir: &Path) -> Vec<(String, String)> {
+    let output = root.join("output");
+    let names = files_named(&output, prefix);
     // A dead run's copy in a reused cache folder stays; the salvaged one goes beside it.
     let mut taken = names_in(dir);
     let mut salvaged = Vec::new();
@@ -162,9 +200,8 @@ fn salvage_blocking(root: &Path, prefix: &str, dir: &Path) -> Vec<(String, Strin
         }
         match (sha256_file(&src), sha256_file(&dst)) {
             (Ok(from), Ok(to)) if from == to => {
-                if let Err(e) = fsops::remove_engine_file(root, &src) {
-                    tracing::warn!(file = %src.display(), error = %e, "a salvaged output's ComfyUI copy could not be removed");
-                }
+                let left = "a salvaged output's ComfyUI copy could not be removed";
+                remove_copy(root, &src, left);
                 salvaged.push((staged, to.1));
             }
             _ => {
@@ -204,5 +241,38 @@ mod tests {
             b"engine"
         );
         assert!(!root.join("output").join(name).exists());
+    }
+
+    /// What a job's earlier attempts left is removed by the job's prefix: not what its last
+    /// attempt made, not the files of a job whose prefix begins with this one, not a file that
+    /// only begins like an output, and nothing in a folder, linked or not.
+    #[test]
+    fn only_the_jobs_own_left_files_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("comfy");
+        let output = root.join("output");
+        let stay = [
+            "lil_0123_4567__00001_.png",
+            "lil_0123_4_00001_.png",
+            "lil_0123__00003_.png",
+            "lil_0123_notes.txt",
+            "lil_01234__00001_.png",
+            "lil_0123__00004_.dir\\lil_0123__00001_.png",
+            "sub\\lil_0123__00001_.png",
+        ];
+        let left = ["lil_0123__00001_.png", "lil_0123__00002_.webp"];
+        for name in stay.iter().chain(&left) {
+            let at = output.join(name);
+            fsops::ensure_dir(at.parent().unwrap()).unwrap();
+            fsops::write_file_atomic(&at, b"x").unwrap();
+        }
+        let made = HashSet::from(["lil_0123__00003_.png".to_string()]);
+        remove_left_blocking(&root, "lil_0123_", &made);
+        for name in stay {
+            assert!(output.join(name).exists(), "{name} stays");
+        }
+        for name in left {
+            assert!(!output.join(name).exists(), "{name} is removed");
+        }
     }
 }

@@ -12,9 +12,9 @@
 //!   never the wheel tag, so a known issue compares it as a version ([`super::known`]).
 //!   ComfyUI's part is the engine capture ([`crate::engines::comfyui::environment::
 //!   record_part`]). `models` are the model files the run uses, with the hashes the model
-//!   inventory gave them, never read again: a `comfy.prompt` job's are the files its graph
-//!   names; every other job kind (`comfy.inventory`, `comfy.install_node`, `test.job`) and a
-//!   core start list none. Nodes and models are sorted, so equal environments hash equal.
+//!   inventory gave them, never read again: those a job's arguments name, whatever its kind (the
+//!   files its graph names, or its list of them); a job whose arguments name none
+//!   (`comfy.inventory`, `comfy.install_node`) and a core start list none. Nodes and models are sorted, so equal environments hash equal.
 //! - **No user path, project title or prompt.** No field holds a path: every
 //!   text field goes through one rule. A text with no separator (a version: the driver's, git's,
 //!   PyTorch's, ComfyUI's, the suite's, a Windows build, a node's version or commit) stays as it
@@ -30,7 +30,7 @@
 //!   is kept as `#` and the first 12 hex digits of its HMAC; so a changed setting is named by
 //!   its key, its value is never kept, and neither can be found by hashing guesses. Equal
 //!   values hash equal on this PC only. No prompt or project is read; a job's arguments are
-//!   read only for the model files its graph names.
+//!   read only for the model files they name.
 //! - **Stored once.** A record's hash is the SHA-256 of its JSON (fields in a fixed order, maps
 //!   sorted); the store keeps each distinct one once (`env_records`), however many runs and
 //!   occurrences name it.
@@ -77,7 +77,7 @@ use super::checks::GitVersions;
 use super::store::{EnvFillRow, EnvRecordRow, Row, RunRow, ms};
 use super::{Diagnostics, lock};
 use crate::engines::comfyui::client::TorchBuild;
-use crate::engines::comfyui::{PROMPT_KIND, environment};
+use crate::engines::comfyui::environment;
 use crate::events::span::Span;
 use crate::telemetry::format_ts;
 
@@ -656,11 +656,11 @@ pub(super) struct EnvBook {
 
 impl Diagnostics {
     /// The environment now (module docs), gathered from this core's sources: the apps that
-    /// said hello, the GPU reading, the engine's capture, the model files `graph` names (none
-    /// without one) with the inventory's hashes, Git (as the checks read it; none before the
-    /// checks are set) and `suite.toml`.
-    pub async fn environment(&self, graph: Option<&Value>) -> EnvRecord {
-        self.environment_within(PART_LIMIT, graph).await
+    /// said hello, the GPU reading, the engine's capture, the model files that `job`, a job's
+    /// arguments, names (none without one) with the inventory's hashes, Git (as the checks read
+    /// it; none before the checks are set) and `suite.toml`.
+    pub async fn environment(&self, job: Option<&Value>) -> EnvRecord {
+        self.environment_within(PART_LIMIT, job).await
     }
 
     /// Git's and Git LFS's versions, `None` until they are read: a task reads them once per core
@@ -695,7 +695,7 @@ impl Diagnostics {
     pub(super) async fn environment_within(
         &self,
         limit: Duration,
-        graph: Option<&Value>,
+        job: Option<&Value>,
     ) -> EnvRecord {
         let mut inputs = EnvInputs::this_build();
         // The key may wait for the store's writer the first time.
@@ -717,9 +717,9 @@ impl Diagnostics {
         };
         let engine = async {
             let engines = self.sources.engines.as_ref()?.get().cloned()?;
-            let part = |graph| within(limit, environment::record_part(&engines, graph));
-            // When its graph's models take too long: ComfyUI's own part, without them.
-            let (whole, bare) = tokio::join!(part(graph), part(None));
+            let part = |job| within(limit, environment::record_part(&engines, job));
+            // When the job's models take too long: ComfyUI's own part, without them.
+            let (whole, bare) = tokio::join!(part(job), part(None));
             whole.or(bare)
         };
         let mut git = self.read_git();
@@ -800,13 +800,13 @@ impl Diagnostics {
     }
 
     /// Takes the environment record now for run `key` of `kind` ([`Diagnostics::environment`]
-    /// with the graph it runs, [`Diagnostics::keep_record`]) and writes the run's row, ended
+    /// with the job's arguments, [`Diagnostics::keep_record`]) and writes the run's row, ended
     /// when its end came first; the occurrences written in it before get the record; its hash.
     /// With no such run open, the record is only kept. The newest record from then on is the
     /// same without the models the run uses: they are its own, not the rest of the core's.
-    pub async fn run_recorded(&self, kind: &str, key: &str, graph: Option<&Value>) -> String {
+    pub async fn run_recorded(&self, kind: &str, key: &str, job: Option<&Value>) -> String {
         self.run_recording(kind, key);
-        let mut record = self.environment(graph).await;
+        let mut record = self.environment(job).await;
         let hash = self.store_record(&record);
         record.models.clear();
         self.keep_record(&record);
@@ -984,12 +984,6 @@ impl Diagnostics {
             fields,
             reason: None,
         }
-    }
-
-    /// The graph a job of kind `kind` with `args` runs, whose model files its record lists:
-    /// a `comfy.prompt` job's `graph`; none for every other kind (module docs).
-    pub fn job_graph<'a>(kind: &str, args: &'a Value) -> Option<&'a Value> {
-        (kind == PROMPT_KIND).then(|| args.get("graph")).flatten()
     }
 }
 

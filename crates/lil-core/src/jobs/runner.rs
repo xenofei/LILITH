@@ -1848,7 +1848,7 @@ impl Shared {
     }
 
     /// `(cancelling, preempted, withdrawn)` of a job this core runs.
-    fn flags(&self, id: &str) -> (bool, bool, bool) {
+    pub(super) fn flags(&self, id: &str) -> (bool, bool, bool) {
         self.queue().jobs.get(id).map_or((true, false, false), |a| {
             (
                 a.cancelling,

@@ -7,11 +7,15 @@ use serde_json::Value;
 use super::Attempt;
 use super::errors::{error, is_oom, untrusted};
 use super::ingest::succeeded;
+use super::run::PromptRun;
 use crate::engines::comfyui::salvage::{self, Staging};
-use crate::jobs::{ExecWindow, JobDone, JobFailure, RETRY_ACTION, cancelled_error};
+use crate::jobs::{ExecWindow, JobFailure, MAX_ATTEMPTS, RETRY_ACTION, cancelled_error};
 
 /// How often an out-of-memory failure of a local job is retried (ARCH-072): attempts 1 and 2.
 pub const OOM_RETRIES: u32 = 2;
+// An out of memory the handler wants retried always has an attempt left, so `Final` alone says
+// that the job ends with an engine error.
+const _: () = assert!(OOM_RETRIES < MAX_ATTEMPTS);
 /// The advice of the out-of-memory failure that ends a job (CORE-163; Appendix G).
 pub const OOM_ADVICE: &str = "Close other programs that use the GPU, or choose the model \
                               profile's lighter variant, then retry.";
@@ -82,33 +86,35 @@ impl Attempt<'_> {
         &mut self,
         prompt_id: &str,
         ended: Ended,
-    ) -> Result<JobDone, JobFailure> {
+    ) -> Result<PromptRun, JobFailure> {
         if !matches!(ended, Ended::Success(_)) {
             self.report_window(false);
         }
-        match ended {
-            Ended::Success(history) => self.ingest(prompt_id, history).await,
+        let failure = match ended {
+            Ended::Success(history) => return self.ingest(prompt_id, history).await,
             Ended::Error {
                 exception_type,
                 message,
-            } => Err(self.engine_error(&exception_type, &message).await),
-            Ended::Interrupted if self.shut() => Err(self
-                .lost(prompt_id, "the core stopped during the job")
-                .await),
-            Ended::Interrupted if self.cancelled() => {
-                Err(JobFailure::Final(cancelled_error(&self.job.trace_id)))
+            } => self.engine_error(&exception_type, &message).await,
+            Ended::Interrupted if self.shut() => {
+                self.lost(prompt_id, "the core stopped during the job")
+                    .await
             }
-            Ended::Interrupted => Err(JobFailure::Final(error(
+            Ended::Interrupted if self.cancelled() => {
+                JobFailure::Final(cancelled_error(&self.job.trace_id))
+            }
+            Ended::Interrupted => JobFailure::Final(error(
                 &codes::COMFYUI_EXECUTION_FAILED,
                 "The prompt was cancelled from outside the suite; it is not run again.",
                 self.job,
-            ))),
-            Ended::Lost => Err(self
-                .lost(
+            )),
+            Ended::Lost => {
+                self.lost(
                     prompt_id,
                     "ComfyUI restarted or stopped during the job and lost its prompt",
                 )
-                .await),
+                .await
+            }
             Ended::Withdrawn => {
                 // Never cancelled after this; the runner holds the job (or requeues it) with
                 // the id in `withdrawn_id`, and the next attempt's gone-check keeps it once.
@@ -118,14 +124,16 @@ impl Attempt<'_> {
                     "a prompt whose withdrawal nobody saw is gone: it was withdrawn"
                 );
                 self.job.late_withdrawn(prompt_id).await;
-                Err(JobFailure::Retryable(error(
+                JobFailure::Retryable(error(
                     &codes::COMFYUI_UNREACHABLE,
                     "The paused lane's withdrawal took the prompt out of ComfyUI after all; the \
                      job waits again.",
                     self.job,
-                )))
+                ))
             }
-        }
+        };
+        let stopped = self.stopped(prompt_id, &failure).await;
+        self.keep_made(prompt_id, failure, stopped).await
     }
 
     /// An `execution_error` (ARCH-060, ARCH-072).

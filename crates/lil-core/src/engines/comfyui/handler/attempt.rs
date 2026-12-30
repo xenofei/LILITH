@@ -11,12 +11,13 @@ use super::errors::{
     MAX_DETAIL_BYTES, MAX_NODE_ERRORS, error, rejection_detail, stopping, unreachable, untrusted,
 };
 use super::ingest::succeeded;
+use super::run::PromptRun;
 use crate::engines::comfyui::client::{ComfyError, RemoteState};
 use crate::engines::comfyui::graph;
-use crate::jobs::{JobDone, JobFailure, Substatus, cancelled_error};
+use crate::jobs::{JobFailure, Substatus, cancelled_error};
 
 impl Attempt<'_> {
-    pub(super) async fn run(&mut self, args: PromptArgs) -> Result<JobDone, JobFailure> {
+    pub(super) async fn run(&mut self, args: PromptArgs) -> Result<PromptRun, JobFailure> {
         // CORE-120: an earlier attempt's prompt is asked about before anything is posted. A
         // row that can't be read says nothing about one, so nothing is posted (fail closed; paid
         // work may have been sent).
@@ -56,6 +57,7 @@ impl Attempt<'_> {
                     );
                     self.accepted = true;
                     if state == RemoteState::Running {
+                        self.ran = true;
                         // Its execution_start went by unseen: the watchdog starts now.
                         self.started = Some(self.comfy.clock.monotonic());
                         self.comfy.job_started(self.job.id.as_str());

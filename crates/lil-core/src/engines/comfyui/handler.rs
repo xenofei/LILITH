@@ -83,6 +83,12 @@
 //! no attempt starts or posts after it, and such a job ends interrupted. A prompt an attempt
 //! abandons (it ends `Unknown`) is cancelled too, best effort, so it never runs on behind the
 //! suite's back.
+//!
+//! **Any job kind** runs a prompt this way: [`run_prompt`] is one attempt and [`cancel_prompt`]
+//! its cancel, and [`ComfyPromptHandler`] only calls them. With [`Keep::WhatWasMade`] a prompt
+//! stopped by a cancel, or by an error that ends the job, gives what it had made until then
+//! (taken as in step 4) and why it stopped; once such a job ends, what its earlier attempts left
+//! in ComfyUI's output folder is removed, by the job's own prefix.
 
 mod args;
 mod attempt;
@@ -92,7 +98,9 @@ mod errors;
 mod follow;
 mod ingest;
 mod inputs;
+mod keep;
 mod live;
+mod run;
 mod withdraw;
 
 use std::collections::{HashMap, HashSet};
@@ -107,13 +115,10 @@ use super::client::ComfyClient;
 use super::supervisor::{Comfy, ComfyEndpoint};
 use super::uploads::Uploads;
 use crate::engines::Engines;
-use crate::jobs::{
-    EngineKind, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, cancelled_error,
-};
-use args::job_prefix;
-use earlier::earlier_prompt;
-use errors::{error, stopping, untrusted};
-use live::{Live, cancel_if_it_lands_late, send_cancel};
+use crate::jobs::{JobCtx, JobDone, JobFailure, JobFuture, JobHandler};
+use errors::{error, untrusted};
+use live::Live;
+use run::enter;
 
 pub use args::{
     DEFAULT_EXPECTED_OUTPUT_BYTES, DEFAULT_EXPECTED_SECS, DEFAULT_PREVIEW_METHOD, PromptArgs,
@@ -125,24 +130,13 @@ pub use errors::{MAX_DETAIL_BYTES, MAX_NODE_ERRORS, is_oom, rejection_detail};
 pub use follow::{INGESTING_PHASE, phase_of};
 pub use ingest::safe_name;
 pub use inputs::confine_input;
+pub use keep::Keep;
 pub(crate) use live::SuitePrompts;
+pub use run::{PromptRun, StagedOutput, cancel_prompt, run_prompt};
 pub use withdraw::ComfyWithdraw;
 
 /// The job kind.
 pub const PROMPT_KIND: &str = "comfy.prompt";
-
-/// Tells the telemetry, when dropped, that a job's attempt on the engine ended (a panic or an
-/// early return ends it too).
-struct JobEndedGuard<'a> {
-    comfy: &'a Comfy,
-    job_id: &'a str,
-}
-
-impl Drop for JobEndedGuard<'_> {
-    fn drop(&mut self) {
-        self.comfy.job_ended(self.job_id);
-    }
-}
 
 /// Waits until `cancel` turns `true`; never ready when its sender is gone while it is `false`.
 async fn cancel_set(cancel: &mut tokio::sync::watch::Receiver<bool>) {
@@ -175,145 +169,25 @@ impl JobHandler for ComfyPromptHandler {
 
     fn run<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, Result<JobDone, JobFailure>> {
         Box::pin(async move {
-            let Some(engines) = self.engines.upgrade() else {
-                return Err(JobFailure::Final(error(
-                    &codes::CORE_BUG,
-                    "The engines are gone. This is a bug in LILITH.",
-                    job,
-                )));
-            };
-            let comfy = engines.comfy().clone();
-            // The shutdown step's gate: no attempt starts after it (ARCH-021 step 2).
-            let Some(guard) = comfy.prompts().enter(&job.id) else {
-                return Err(stopping(job));
-            };
-            let args: PromptArgs = serde_json::from_value(job.spec.args.clone()).map_err(|e| {
-                JobFailure::Final(error(
-                    &codes::PARAMS_INVALID,
-                    format!("comfy.prompt arguments: {e}"),
-                    job,
-                ))
-            })?;
-            let external = job.spec.external_side_effects;
-            // An owned start can take minutes: a cancel ends the attempt at once, and the start,
-            // the engine's and shared by every job, goes on in its task.
-            let mut start = {
-                let engines = engines.clone();
-                tokio::spawn(async move { engines.ensure_ready(EngineKind::ComfyUi).await })
-            };
-            let mut cancel = job.cancel.clone();
-            let ready = tokio::select! {
-                biased;
-                () = cancel_set(&mut cancel) => {
-                    return Err(JobFailure::Final(cancelled_error(&job.trace_id)));
-                }
-                ready = &mut start => ready.unwrap_or_else(|e| {
-                    Err(error(
-                        &codes::CORE_BUG,
-                        format!("ComfyUI's readiness check ended: {e}. This is a bug in LILITH."),
+            let args: PromptArgs = match serde_json::from_value(job.spec.args.clone()) {
+                Ok(args) => args,
+                Err(e) => {
+                    // An attempt that may not start says so first.
+                    enter(&self.engines, job)?;
+                    return Err(JobFailure::Final(error(
+                        &codes::PARAMS_INVALID,
+                        format!("comfy.prompt arguments: {e}"),
                         job,
-                    ))
-                }),
-            };
-            let endpoint = match ready {
-                Ok(endpoint) => endpoint,
-                Err(mut e) => {
-                    e.trace_id.clone_from(&job.trace_id);
-                    // An earlier prompt with external side effects that can't be looked at is
-                    // unknown (fail closed, CORE-128); so is a row that can't be read.
-                    let earlier = match earlier_prompt(job).await {
-                        Ok(earlier) => earlier.external_id.is_some(),
-                        Err(failure) if external => return Err(failure),
-                        Err(_) => false,
-                    };
-                    return Err(if external && earlier {
-                        JobFailure::Unknown(e)
-                    } else if e.code == codes::COMFYUI_UNREACHABLE.code {
-                        JobFailure::Retryable(e)
-                    } else {
-                        JobFailure::Final(e)
-                    });
+                    )));
                 }
             };
-            let client = comfy.prompt_client(|| job.uuid()).await.map_err(|mut e| {
-                e.trace_id.clone_from(&job.trace_id);
-                JobFailure::Final(e)
-            })?;
-            let classes = args
-                .graph
-                .as_object()
-                .map(|nodes| {
-                    nodes
-                        .iter()
-                        .map(|(id, n)| {
-                            let class = n.get("class_type").and_then(Value::as_str);
-                            (id.clone(), class.unwrap_or_default().to_string())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut attempt = Attempt {
-                job,
-                comfy: &comfy,
-                client,
-                uploads: Uploads::new(comfy.suite_state(), comfy.clock.clone()),
-                endpoint,
-                live: guard.live.clone(),
-                external,
-                prefix: job_prefix(&job.id),
-                uploaded: Vec::new(),
-                node: None,
-                last_progress: None,
-                started: None,
-                accepted: false,
-                abandoned: false,
-                graph: args.graph.clone(),
-                classes,
-                cached: HashSet::new(),
-            };
-            // The attempt's run on the engine is over however it ends (a panic included): the
-            // fit signal's job ends (ARCH-071).
-            let ended = JobEndedGuard {
-                comfy: &comfy,
-                job_id: job.id.as_str(),
-            };
-            let mut result = attempt.run(args).await;
-            drop(ended);
-            // CORE-128: work with external side effects that ComfyUI accepted is never retried
-            // automatically; what can't be accounted for is unknown.
-            if external
-                && attempt.accepted
-                && let Err(JobFailure::Retryable(e)) = result
-            {
-                result = Err(JobFailure::Unknown(e));
-            }
-            // A prompt the attempt abandons doesn't run on behind the suite's back.
-            if matches!(result, Err(JobFailure::Unknown(_))) || attempt.abandoned {
-                send_cancel(&attempt.live, &attempt.client, job.id.as_str()).await;
-                let prompt_id = attempt.live.posted.lock().await.prompt_id.clone();
-                if let Some(prompt_id) = prompt_id {
-                    cancel_if_it_lands_late(attempt.client.clone(), prompt_id, job.id.to_string());
-                }
-            }
-            for name in &attempt.uploaded {
-                attempt.uploads.release(name).await;
-            }
-            drop(guard);
-            result
+            let run = run_prompt(&self.engines, job, args, Keep::Nothing).await?;
+            Ok(run.done)
         })
     }
 
     fn cancel_in_engine<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
-        Box::pin(async move {
-            let Some(engines) = self.engines.upgrade() else {
-                return;
-            };
-            let comfy = engines.comfy();
-            let (Some(live), Some(client)) = (comfy.prompts().get(&job.id), comfy.client()) else {
-                return;
-            };
-            send_cancel(&live, client, job.id.as_str()).await;
-        })
+        Box::pin(cancel_prompt(&self.engines, job))
     }
 }
 
@@ -348,6 +222,12 @@ struct Attempt<'a> {
     cached: HashSet<String>,
     /// The job's graph as it came (`all_cached` judges the nodes ComfyUI executes).
     graph: Value,
+    /// What becomes of the outputs made before the prompt was stopped.
+    keep: Keep,
+    /// ComfyUI said something of the prompt's run: it has `/history` once it ended.
+    ran: bool,
+    /// The files the prompt's `/history` lists, once it was read.
+    listed: Option<HashSet<String>>,
 }
 
 impl Attempt<'_> {

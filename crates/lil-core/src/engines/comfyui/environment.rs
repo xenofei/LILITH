@@ -16,12 +16,14 @@
 //!
 //! **The environment record** (diagnostics, QA-110; Appendix M "The environment record and
 //! runs") shares this capture: [`record_part`] gives it the newest capture of this core run,
-//! or before this run has one the newest stored capture (read once per run), and for a graph
-//! the model files it names as ComfyUI runs it (its node replacements applied, as the prompt's
-//! checks apply them: [`super::supervisor::Comfy::graph_info_for_record`]; as submitted before
-//! this core run has read them) with the hashes of the newest inventory, or before this run
-//! has one those the suite `state.db` keeps (`model_hashes`, read once per run, when a graph
-//! first asks). No model file is read for it: the hashes are the inventory's (CORE-164).
+//! or before this run has one the newest stored capture (read once per run), and for a job the
+//! model files its arguments name with the hashes of the newest inventory, or before this run
+//! has one those the suite `state.db` keeps (`model_hashes`, read once per run, when a job
+//! first asks). A job of any kind that runs a prompt names them: by the `graph` in its
+//! arguments, as ComfyUI runs it (its node replacements applied, as the prompt's checks apply
+//! them: [`super::supervisor::Comfy::graph_info_for_record`]; as submitted before this core run
+//! has read them), or, when its graph is made only once it runs, by `models`, a list of file
+//! names that the job's tool fills in. No model file is read for it: the hashes are the inventory's (CORE-164).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,7 +36,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::engines::Engines;
+use crate::engines::comfyui::graph::{ModelRef, model_refs};
 use crate::engines::comfyui::inventory;
+use crate::engines::comfyui::supervisor::Comfy;
 use crate::jobs::EngineKind;
 use crate::state::{StateDb, StateError};
 
@@ -308,18 +312,18 @@ pub async fn store_capture(
 }
 
 /// The engine's part of the environment record (module docs): the newest capture (an
-/// [`EnvCapture`] as JSON), and the id and SHA-256 of each model file a graph names, as the
+/// [`EnvCapture`] as JSON), and the id and SHA-256 of each model file a job names, as the
 /// inventory hashed it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RecordPart {
     pub capture: Option<Value>,
-    /// `(id, sha256)` ([`inventory::models_used`]); none without a graph.
+    /// `(id, sha256)` ([`inventory::models_used`]); none without a job.
     pub models: Vec<(String, String)>,
 }
 
-/// The engine's part of the environment record now, with the model files `graph` names (none
-/// without one; module docs). Never hashes a file.
-pub async fn record_part(engines: &Engines, graph: Option<&Value>) -> RecordPart {
+/// The engine's part of the environment record now, with the model files that `job`, a job's
+/// arguments, names (none without one; module docs). Never hashes a file.
+pub async fn record_part(engines: &Engines, job: Option<&Value>) -> RecordPart {
     let comfy = engines.comfy();
     let capture = match comfy.capture() {
         Some(capture) => Some((*capture).clone()),
@@ -334,13 +338,10 @@ pub async fn record_part(engines: &Engines, graph: Option<&Value>) -> RecordPart
             .await
             .clone(),
     };
-    let models = match graph {
+    let models = match job {
         None => Vec::new(),
-        Some(graph) => {
-            let refs = match comfy.graph_info_for_record().await {
-                Some(info) => super::graph::model_refs(&info.replaced(graph).0),
-                None => super::graph::model_refs(graph),
-            };
+        Some(args) => {
+            let refs = job_models(comfy, args).await;
             if refs.is_empty() {
                 Vec::new()
             } else if let Some(inventory) = comfy.last_inventory() {
@@ -358,6 +359,28 @@ pub async fn record_part(engines: &Engines, graph: Option<&Value>) -> RecordPart
         }
     };
     RecordPart { capture, models }
+}
+
+/// The model files the job arguments `args` name (module docs): their `graph`'s, else those
+/// `models` lists, which belong to no node.
+async fn job_models(comfy: &Comfy, args: &Value) -> Vec<ModelRef> {
+    if let Some(graph) = args.get("graph") {
+        return match comfy.graph_info_for_record().await {
+            Some(info) => model_refs(&info.replaced(graph).0),
+            None => model_refs(graph),
+        };
+    }
+    let listed = args.get("models").and_then(Value::as_array);
+    listed
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|file| ModelRef {
+            node: String::new(),
+            input: String::new(),
+            file: file.to_string(),
+        })
+        .collect()
 }
 
 /// The newest `limit` captures of `engine`, newest first. A capture that isn't JSON (the file

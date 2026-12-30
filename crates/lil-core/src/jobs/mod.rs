@@ -1078,6 +1078,13 @@ impl JobCtx {
         self.jobs.report(&self.id, |r| r.indeterminate = false);
     }
 
+    /// Whether the job is being cancelled, so its end is final: `job.cancel` turns `true` as well
+    /// when the job only gives way to another one or its lane's pause withdrew its prompt, and it
+    /// runs again then.
+    pub fn cancelling(&self) -> bool {
+        self.jobs.flags(self.id.as_str()).0
+    }
+
     /// Runs the fail point `name` (`jobs.after_post`, `jobs.after_outputs`): the handler
     /// treats an `Err` as the failure of the step that follows.
     ///

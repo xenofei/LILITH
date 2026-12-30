@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::Attempt;
 use super::errors::{error, unreachable, untrusted};
 use super::follow::INGESTING_PHASE;
+use super::run::{PromptRun, StagedOutput};
 use crate::engines::comfyui::client::{OutputFile, off_runtime};
 use crate::engines::comfyui::salvage::{self, Staging, sha256_file};
 use crate::jobs::{ExecWindow, JobDone, JobFailure, Substatus};
@@ -67,12 +68,13 @@ fn safe_subfolder(subfolder: &str) -> bool {
 }
 
 impl Attempt<'_> {
-    /// The outputs of a prompt that succeeded (module docs, step 4).
+    /// The outputs of a prompt that succeeded (module docs, step 4), or of one that was stopped
+    /// ([`Attempt::keep_made`]): its window is reported already, so none is in the result.
     pub(super) async fn ingest(
         &mut self,
         prompt_id: &str,
         history: Option<Value>,
-    ) -> Result<JobDone, JobFailure> {
+    ) -> Result<PromptRun, JobFailure> {
         let windows: Vec<ExecWindow> = self.window(true).into_iter().collect();
         self.job.measured();
         self.job.set_phase(INGESTING_PHASE);
@@ -87,6 +89,8 @@ impl Attempt<'_> {
                 }
             },
         };
+        let outputs = output_files(&history);
+        self.listed = Some(outputs.iter().map(|(_, f)| f.filename.clone()).collect());
         let staging = match Staging::for_job(self.job, self.comfy.local_dir()).await {
             Ok(staging) => staging,
             Err(e) => {
@@ -94,7 +98,7 @@ impl Attempt<'_> {
                 return Err(JobFailure::Final(e));
             }
         };
-        let mut staged: Vec<(OutputFile, PathBuf, String)> = Vec::new();
+        let mut staged: Vec<(OutputFile, StagedOutput)> = Vec::new();
         // A job's cache folder is reused when a later core run takes the job up (ruling
         // P3-R21): a copy a dead run left there keeps its name, and this run's goes beside it.
         let dir = staging.dir.clone();
@@ -103,7 +107,7 @@ impl Attempt<'_> {
             .unwrap_or_default();
         let mut bad: Option<String> = None;
         let mut warnings: Vec<String> = Vec::new();
-        for file in output_files(&history) {
+        for (node, file) in outputs {
             // Untrusted names (ARCH-060): checked before anything is joined.
             if !safe_name(&file.filename) || !safe_subfolder(&file.subfolder) {
                 tracing::warn!(name = ?file.filename, subfolder = ?file.subfolder, "an output with a name the suite doesn't take is left in ComfyUI");
@@ -131,7 +135,12 @@ impl Attempt<'_> {
                     let at = dest.clone();
                     let read_back = off_runtime(move || sha256_file(&at)).await.ok();
                     let checked = self.job.failpoint("jobs.after_outputs");
-                    staged.push((file.clone(), dest, sha256.clone()));
+                    let output = StagedOutput {
+                        node,
+                        path: dest,
+                        sha256: sha256.clone(),
+                    };
+                    staged.push((file.clone(), output));
                     if checked.is_err() || read_back != Some((size, sha256)) {
                         bad = Some(format!("{} does not match ComfyUI's copy", file.filename));
                         break;
@@ -146,7 +155,7 @@ impl Attempt<'_> {
         if let Some(why) = bad {
             let (dir, dests): (PathBuf, Vec<PathBuf>) = (
                 staging.dir.clone(),
-                staged.iter().map(|(_, dest, _)| dest.clone()).collect(),
+                staged.iter().map(|(_, o)| o.path.clone()).collect(),
             );
             let _ = off_runtime(move || {
                 for dest in &dests {
@@ -169,7 +178,7 @@ impl Attempt<'_> {
         // Verified: now the ComfyUI-side copies with the job's prefix go; the others stay.
         if let Some(root) = &self.endpoint.root {
             let mut copies = Vec::new();
-            for (file, _, _) in &staged {
+            for (file, _) in &staged {
                 if !file.filename.starts_with(&self.prefix) {
                     tracing::info!(name = ?file.filename, "an output without the job's prefix is left in ComfyUI's folder");
                     continue;
@@ -194,12 +203,13 @@ impl Attempt<'_> {
         }
         let artifacts: Vec<FileRef> = staged
             .iter()
-            .map(|(_, dest, sha256)| {
-                let name = dest
+            .map(|(_, output)| {
+                let name = output
+                    .path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                staging.file_ref(&name, sha256)
+                staging.file_ref(&name, &output.sha256)
             })
             .collect();
         let executed = history
@@ -215,16 +225,20 @@ impl Attempt<'_> {
         if !warnings.is_empty() {
             structured["warnings"] = json!(warnings);
         }
-        Ok(JobDone {
-            structured,
-            artifacts,
-            record: None,
-            windows,
+        Ok(PromptRun {
+            done: JobDone {
+                structured,
+                artifacts,
+                record: None,
+                windows,
+            },
+            files: staged.into_iter().map(|(_, output)| output).collect(),
+            stopped: None,
         })
     }
 
     /// The `/history` entry of a prompt that just ended (it may come a moment after the event).
-    async fn wait_history(&self, prompt_id: &str) -> Result<Value, JobFailure> {
+    pub(super) async fn wait_history(&self, prompt_id: &str) -> Result<Value, JobFailure> {
         let deadline = tokio::time::Instant::now() + HISTORY_WAIT;
         loop {
             match self.client.history(prompt_id).await {
@@ -251,14 +265,10 @@ pub(super) fn succeeded(history: &Value) -> bool {
 }
 
 /// The output files of a `/history` entry: every `{filename, subfolder, type: "output"}` under
-/// a node's outputs, in node order (their names are checked by the caller).
-fn output_files(history: &Value) -> Vec<OutputFile> {
+/// a node's outputs, with the node's id, in node order (their names are checked by the caller).
+pub(super) fn output_files(history: &Value) -> Vec<(String, OutputFile)> {
     let mut files = Vec::new();
-    for node in history["outputs"]
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.values())
-    {
+    for (id, node) in history["outputs"].as_object().into_iter().flatten() {
         for list in node.as_object().into_iter().flat_map(|m| m.values()) {
             for item in list.as_array().into_iter().flatten() {
                 let (Some(filename), Some(kind)) = (
@@ -270,7 +280,7 @@ fn output_files(history: &Value) -> Vec<OutputFile> {
                 if kind != "output" {
                     continue;
                 }
-                files.push(OutputFile {
+                let file = OutputFile {
                     filename: filename.to_string(),
                     subfolder: item
                         .get("subfolder")
@@ -278,7 +288,8 @@ fn output_files(history: &Value) -> Vec<OutputFile> {
                         .unwrap_or("")
                         .to_string(),
                     kind: kind.to_string(),
-                });
+                };
+                files.push((id.clone(), file));
             }
         }
     }

@@ -31,7 +31,7 @@ pub fn is_model_file(name: &str) -> bool {
     MODEL_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
-/// One model reference of a graph.
+/// One model reference of a graph; a file named outside of one has no node or input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRef {
     pub node: String,

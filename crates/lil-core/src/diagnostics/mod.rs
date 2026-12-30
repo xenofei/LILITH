@@ -813,13 +813,13 @@ fn job_run(job: &JobCtx) -> String {
 
 impl JobCompletion for Diagnostics {
     /// A job's run starts ([`envrecord`]): opened in its span, with the record taken now,
-    /// its models those its graph names.
+    /// its models those its arguments name.
     fn started<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
         Box::pin(async move {
             let kind = job_run(job);
             self.run_opened(&kind, job.id.as_str());
-            let graph = Diagnostics::job_graph(job.spec.kind, &job.spec.args);
-            self.run_recorded(&kind, job.id.as_str(), graph).await;
+            self.run_recorded(&kind, job.id.as_str(), Some(&job.spec.args))
+                .await;
         })
     }
 

@@ -20,8 +20,8 @@ use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
     CheckSources, Component, Diagnostics, DiagnosticsSources, Place, State, Store, finding_id,
 };
+use lil_core::engines::comfyui::ModelRef;
 use lil_core::engines::comfyui::inventory::{ModelFile, models_used};
-use lil_core::engines::comfyui::{ModelRef, PROMPT_KIND};
 use lil_core::events::EventBus;
 use lil_core::events::span::Span;
 use lil_core::store::FailPoints;
@@ -193,8 +193,7 @@ fn a_setting_change_names_the_key_not_the_value() {
 /// CORE-164, QA-110: a job's record lists the model files its graph names, with the hashes
 /// the inventory gave them, never read from the files again (they aren't there; each hash is
 /// one only the inventory gave); a file the graph doesn't name, or with no hash (a cloud
-/// placeholder), is left out, and a model is named by its file name. Only a `comfy.prompt`
-/// job has a graph.
+/// placeholder), is left out, and a model is named by its file name.
 #[test] // spec: QA-110, CORE-164
 fn model_hash_comes_from_the_inventory() {
     let file = |path: &str, sha256: Option<String>| ModelFile {
@@ -235,14 +234,6 @@ fn model_hash_comes_from_the_inventory() {
         serde_json::to_value(&record.models).unwrap(),
         json!([{"id": "a.safetensors", "sha256": given}])
     );
-
-    let graph = json!({"1": {"class_type": "CheckpointLoaderSimple",
-                             "inputs": {"ckpt_name": "sub/a.safetensors"}}});
-    let args = json!({"graph": graph});
-    assert_eq!(Diagnostics::job_graph(PROMPT_KIND, &args), Some(&graph));
-    for kind in ["comfy.inventory", "comfy.install_node", "test.job"] {
-        assert_eq!(Diagnostics::job_graph(kind, &args), None, "{kind}");
-    }
 }
 
 /// QA-110: nodes and models are sorted, so the same environment in another order hashes the
