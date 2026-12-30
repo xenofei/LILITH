@@ -762,7 +762,8 @@ struct ListArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunArgs {
-    /// One destination; every destination, in `suite.toml`'s order, when absent.
+    /// One destination; when absent, every destination in `suite.toml`'s order, without those
+    /// whose drive is absent while another is here.
     #[serde(default)]
     destination: Option<String>,
     /// `manual`, the default (the only tag a run takes).

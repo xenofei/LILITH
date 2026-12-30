@@ -188,6 +188,8 @@ struct Drive {
     script: PathBuf,
     log: PathBuf,
     mounted: Arc<AtomicBool>,
+    /// Whether the second drive is plugged in.
+    mounted2: Arc<AtomicBool>,
     /// Whether the second drive is a fixed or removable one (cleared: a network drive).
     fixed2: Arc<AtomicBool>,
     /// Set: another volume ([`GUID3`]) is mounted where the first drive was, the first gone.
@@ -301,6 +303,7 @@ impl Drive {
             script: env.root().join("script.json"),
             log: env.root().join("calls.jsonl"),
             mounted: Arc::new(AtomicBool::new(true)),
+            mounted2: Arc::new(AtomicBool::new(true)),
             fixed2: Arc::new(AtomicBool::new(true)),
             swapped: Arc::new(AtomicBool::new(false)),
             volume_calls: Arc::new(AtomicUsize::new(0)),
@@ -324,7 +327,8 @@ impl Drive {
 
     fn setup(&self, env: &TestEnv) -> Setup {
         let (root, root2, mounted) = (self.root.clone(), self.root2.clone(), self.mounted.clone());
-        let (fixed2, swapped) = (self.fixed2.clone(), self.swapped.clone());
+        let (mounted2, fixed2) = (self.mounted2.clone(), self.fixed2.clone());
+        let swapped = self.swapped.clone();
         let (calls, hold) = (self.volume_calls.clone(), self.hold.clone());
         Setup {
             facts: Facts {
@@ -343,15 +347,15 @@ impl Drive {
                         fixed: true,
                         free_bytes: 1 << 40,
                     });
-                    let second = Volume {
+                    let second = mounted2.load(Ordering::SeqCst).then(|| Volume {
                         guid: GUID2.into(),
                         root: root2.clone(),
                         label: "RED".into(),
                         disks: vec![8],
                         fixed: fixed2.load(Ordering::SeqCst),
                         free_bytes: 1 << 40,
-                    };
-                    first.into_iter().chain([second]).collect()
+                    });
+                    first.into_iter().chain(second).collect()
                 }),
                 synced_by: Arc::new(|_: &Path| None),
                 protected: Arc::new(|_: &Path| (Location::Local, vec![1])),
@@ -830,7 +834,12 @@ fn add_drive(app: &mut TestApp) -> Value {
 
 /// Runs a backup from `app` and waits for its job's end: the job.
 fn run_backup(app: &mut TestApp) -> Value {
-    let submitted = app.tool("backup.run", json!({}), Some(&next_key()));
+    run_backup_with(app, json!({}))
+}
+
+/// [`run_backup`] with `args`.
+fn run_backup_with(app: &mut TestApp, args: Value) -> Value {
+    let submitted = app.tool("backup.run", args, Some(&next_key()));
     assert_eq!(submitted["status"], "ok", "{submitted}");
     let id = submitted["structured"]["job"]["job_id"]
         .as_str()

@@ -261,6 +261,7 @@ fn is_status_line(line: &str, spec: &str) -> bool {
         "No backups yet: your work exists only on this disk",
         "Last backup failed: open the Backups panel to see why",
         "Backup drive not seen for 7 days",
+        "Backup drive not seen for 30 days",
         "Backing up…",
         "LILITH can't tell when you last backed up: a backup drive's entry in suite.toml isn't valid",
     ];
@@ -1124,6 +1125,10 @@ fn every_warning_status_line_is_appendix_ls() {
     let mut unseen = known("Blue", DAY);
     unseen.learned.last_seen = Some(NOW - 8 * DAY);
     unseen.seen = false;
+    let mut in_turn = unseen.clone();
+    in_turn.learned.last_seen = Some(NOW - 30 * DAY);
+    let mut other = known("Red", DAY);
+    other.record.id = "dst_bbbbbbbb".into();
     let old = known("Blue", 9 * DAY);
     let mut second = known("Blue", 3 * 3_600);
     // A stored message ends in "Details below." over its detail; a line embeds the plain line.
@@ -1162,6 +1167,13 @@ fn every_warning_status_line_is_appendix_ls() {
     };
     let not_known = "LILITH can't tell when you last backed up: a backup drive's entry in suite.toml isn't valid";
     is(&[], LastBackup::NotKnown, not_known, not_known);
+    let in_turn_line = "Backup drive not seen for 30 days";
+    is(
+        &[in_turn, other],
+        LastBackup::None,
+        in_turn_line,
+        in_turn_line,
+    );
     let why = "but no backup can run now: a backup drive's entry in suite.toml isn't valid";
     is(
         &[],

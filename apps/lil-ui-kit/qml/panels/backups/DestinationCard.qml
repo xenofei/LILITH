@@ -16,6 +16,8 @@ LCard {
     required property var core
     // One destination of `backup.status`.
     required property var destination
+    // When the newest backup on any other destination was made, "" for none.
+    property string elsewhereOk: ""
     property real nowMs: Date.now()
     // A remove of this destination is out.
     property bool removing: false
@@ -25,7 +27,7 @@ LCard {
     readonly property bool checking: !!destination && destination.checking === true
     readonly property var lines: !destination ? []
                                  : checking ? [{text: "LILITH is checking this drive's backups.", tone: ""}]
-                                 : Words.destinationLines(core, destination, nowMs)
+                                 : Words.destinationLines(core, destination, nowMs, elsewhereOk)
     readonly property var run: destination && !checking ? destination.last_run : null
     readonly property bool partial: !!run && run.outcome === "partial"
     readonly property var unread: partial && run.files_unread ? run.files_unread : []

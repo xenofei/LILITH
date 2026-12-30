@@ -225,8 +225,8 @@ pub enum BackupCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Back up now, to every backup drive in turn or to the one named. Needs LILITH running:
-    /// it starts no core. Exits 0 when every backup is whole, 3 when one is partial and none
+    /// Back up now, to every connected backup drive in turn or to the one named. Needs LILITH
+    /// running: it starts no core. Exits 0 when every backup is whole, 3 when one is partial and none
     /// failed, else 1.
     Run {
         /// Back up to this backup drive only: its id, as lil backup status --json shows it.

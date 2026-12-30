@@ -672,6 +672,7 @@ Rectangle {
                         width: mainView.width
                         core: root.core
                         destination: modelData
+                        elsewhereOk: Words.newestElsewhere(root.destinations, modelData.id)
                         nowMs: root.nowMs
                         removing: root.removingId !== ""
                         onRemoveAsked: id => root.remove(id)

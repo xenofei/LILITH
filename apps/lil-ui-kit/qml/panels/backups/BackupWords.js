@@ -111,11 +111,18 @@ function restoringLine(phase, n) {
     return "Restoring: " + restorePhase(phase) + percent(n)
 }
 
-const sevenDaysMs = 7 * 86400 * 1000
+const dayMs = 86400 * 1000
+
+// When the newest backup on any of `destinations` but the one with `id` was made, or "".
+function newestElsewhere(destinations, id) {
+    return destinations.filter(d => d.id !== id && d.last_ok)
+        .reduce((newest, d) => newest === "" || Date.parse(d.last_ok) > Date.parse(newest) ? d.last_ok : newest, "")
+}
 
 // The panel's lines for one destination of `backup.status`, in order: [{text, tone}], `tone` ""
-// or "warning". The label in a card's title is the card's own.
-function destinationLines(core, d, nowMs) {
+// or "warning". The label in a card's title is the card's own. `elsewhereOk` is newestElsewhere():
+// while that is under 7 days old, this drive is used in turn with another and may be away for 30 days.
+function destinationLines(core, d, nowMs, elsewhereOk) {
     const out = []
     const add = (text, tone) => out.push({text: text, tone: tone || ""})
     const label = shown(core, d.label, 64)
@@ -130,8 +137,9 @@ function destinationLines(core, d, nowMs) {
         add("Protection: a drive at this PC")
     if (!d.seen)
         add("Not connected", "warning")
-    if (d.last_ok && !d.seen && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= sevenDaysMs))
-        add("Backup drive not seen for 7 days", "warning")
+    const awayDays = elsewhereOk && nowMs - Date.parse(elsewhereOk) < 7 * dayMs ? 30 : 7
+    if (d.last_ok && !d.seen && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= awayDays * dayMs))
+        add("Backup drive not seen for " + awayDays + " days", "warning")
     if (run && run.outcome === "failed")
         add("Last backup failed: " + message, "warning")
     if (run && run.failed_step === "check") {

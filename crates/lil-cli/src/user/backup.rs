@@ -9,17 +9,19 @@
 //!
 //! **`run [--destination <id>]`** needs a running core and starts none: with none it says so
 //! on stderr and exits 2. It reads the destinations from `backup.status` (`suite.toml`'s
-//! order) and backs up to each in turn, or to the one named, with one `backup.run` job each, so
-//! every line names its destination: `<label>: <phase>` at each phase of the job (its `phase`
-//! on `job:<id>`; "Getting ready" while it runs with none yet), then "Backed up to <label>:
-//! <size> added.", "Partial backup to <label>: <n> files could not be read:" and the files
+//! order) and backs up to each in turn, or to the one named, with one `backup.run` job each. With
+//! none named, while at least one drive is connected, each one that isn't is left out: "<label>:
+//! not connected, so it was skipped." Every line names its destination: `<label>: <phase>` at
+//! each phase of the job (its `phase` on `job:<id>`; "Getting ready" while it runs with none
+//! yet), then "Backed up to <label>: <size> added.", "Partial backup to <label>: <n> files could not be read:" and the files
 //! (`backup.status`'s `files_unread`, the only paths it prints), or "<label>: <the error's
 //! message>". Ctrl+C asks the core to cancel the job that runs (`job.cancel`; a refusal is said on
 //! stderr, and the job is followed to its end), and a second
 //! Ctrl+C ends `lil` at once. After a cancel, whether the job ended cancelled or kept the backup
 //! of its first pass, no further destination is started, and the exit is 1. Otherwise exit 0
-//! when every destination's outcome is `ok`, 3 when one is partial and none failed, else 1.
-//! With no destination, or an id that isn't one, the core's refusal goes to stderr: exit 1.
+//! when the outcome of every destination it didn't skip is `ok`, 3 when one is partial and none
+//! failed, else 1. With no destination, or an id that isn't one, the core's refusal goes to
+//! stderr: exit 1.
 //!
 //! **`list <destination id>`** prints one line per backup, newest first, following every page:
 //! `<short id>  Backup of <date>, <time>  <workspace id>`. A refusal (an unknown id, the drive
@@ -690,13 +692,24 @@ pub(crate) fn run_backups(
         }
     };
     // One LILITH is still checking (`checking`) is never backed up to.
-    let targets: Vec<(String, String)> = answer["destinations"]
+    let listed: Vec<&Value> = answer["destinations"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|d| d["checking"] != true)
+        .filter(|d| destination.is_none_or(|named| d["id"] == named))
+        .collect();
+    // With none named, one that isn't connected is skipped while another is.
+    let skip = destination.is_none() && listed.iter().any(|d| d["seen"] == true);
+    let (away, wanted): (Vec<&Value>, Vec<&Value>) =
+        listed.into_iter().partition(|d| skip && d["seen"] == false);
+    for d in away {
+        let label = text(&d["label"]);
+        say(out, &format!("{label}: not connected, so it was skipped."));
+    }
+    let targets: Vec<(String, String)> = wanted
+        .into_iter()
         .map(|d| (text(&d["id"]).to_string(), text(&d["label"]).to_string()))
-        .filter(|(id, _)| destination.is_none_or(|named| named == id))
         .collect();
     if targets.is_empty() {
         // No destination, or none with the id named: the core's own refusal says which.

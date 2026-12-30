@@ -229,6 +229,14 @@ impl Drives {
         write_file(&self.script, script(front).to_string().as_bytes());
     }
 
+    /// Unplugs the drive labelled `label`.
+    fn unplug(&self, label: &str) {
+        let text = std::fs::read_to_string(&self.volumes).unwrap();
+        let mut rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+        rows.retain(|v| v["label"] != label);
+        write_file(&self.volumes, Value::Array(rows).to_string().as_bytes());
+    }
+
     /// Unplugs every drive.
     fn unplug_all(&self) {
         write_file(&self.volumes, b"[]");
@@ -544,6 +552,42 @@ fn a_failed_backup_says_why_and_the_next_drive_still_runs() {
     assert_eq!(
         blue["last_run"]["detail"], "restic ended with code 1.",
         "{answer}"
+    );
+}
+
+/// With one of two drives connected, a run with none named skips the other, says so and exits
+/// 0; the one named still fails. With neither connected none is skipped and both fail: exit 1.
+#[test] // spec: OPS-078
+fn run_skips_a_drive_that_isnt_connected_while_another_is() {
+    let d = Drives::new(&["BLUE", "RED"], &[]);
+    d.unplug("BLUE");
+    let out = d.env.lil(&["backup", "run"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup run", &out);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        outcome_lines(&out.stdout),
+        [
+            "BLUE: not connected, so it was skipped.",
+            "Backed up to RED: 1.5 KiB added."
+        ],
+        "{out:?}"
+    );
+
+    let out = d.env.lil(&["backup", "run", "--destination", &d.ids[0]]);
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines = outcome_lines(&out.stdout);
+    let failed = lines[0].to_string();
+    assert!(failed.starts_with("BLUE: "), "{out:?}");
+    assert!(!out.stdout.contains("skipped"), "{out:?}");
+
+    d.unplug_all();
+    let out = d.env.lil(&["backup", "run"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(
+        outcome_lines(&out.stdout),
+        [failed.clone(), failed.replace("BLUE", "RED")],
+        "{out:?}"
     );
 }
 

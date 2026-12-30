@@ -9,9 +9,11 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BACKUP_MODULE, Backups, NO_DESTINATION, RunArgs, RunRow, RunSlot, RunSubmitted, invalid,
-    new_token, only, owner_only, spec_of,
+    BACKUP_MODULE, Backups, NO_DESTINATION, RunArgs, RunRow, RunSlot, RunSubmitted, blocking,
+    invalid, new_token, only, owner_only, spec_of,
 };
+use crate::backup::drive::{self, Found};
+use crate::backup::records::Record;
 use crate::backup::run::{self, Cancelled, Phase, RunCtx, RunResult, TAG_MANUAL};
 use crate::backup::status::Running;
 use crate::backup::{BackupGuard, records};
@@ -120,6 +122,30 @@ impl Backups {
         moved
     }
 
+    /// The destinations a run with none named backs up to (Appendix L `backup.run`): `records`
+    /// without those whose drive is absent, as long as another's is here. With none here it is
+    /// all of them, so the run fails and says why. A drive whose marker is another's is no
+    /// drive in a drawer: it stays, and its part fails.
+    async fn to_back_up(&self, records: Vec<Record>) -> Vec<String> {
+        let volumes = self.volumes().await;
+        let found: Vec<(String, Found)> = blocking(move || {
+            let find = |r: Record| {
+                let found = drive::find(&r.drive(), &volumes);
+                (r.id, found)
+            };
+            records.into_iter().map(find).collect()
+        })
+        .await;
+        let one_is_here = found.iter().any(|(_, f)| matches!(f, Found::Here(_)));
+        let (away, wanted): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .partition(|(_, f)| one_is_here && *f == Found::Absent);
+        for (id, _) in away {
+            tracing::info!(destination = %id, "a backup drive isn't connected, so the run leaves it out");
+        }
+        wanted.into_iter().map(|(id, _)| id).collect()
+    }
+
     pub(super) async fn run_tool(
         &self,
         ctx: &CallCtx,
@@ -156,7 +182,7 @@ impl Backups {
             Some(_) => {
                 return Err(invalid(records::NO_SUCH_DRIVE, trace));
             }
-            None => records.iter().map(|r| r.id.clone()).collect(),
+            None => self.to_back_up(records).await,
         };
         ctx.workspace()?;
         let token = self.reserve(&destinations[0], trace)?;

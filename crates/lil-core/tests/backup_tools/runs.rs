@@ -60,6 +60,91 @@ fn a_run_is_a_job_and_the_status_follows_it() {
     fx.stop();
 }
 
+/// Two drives used in turn. A run with no drive named leaves out the one that isn't connected:
+/// the job succeeds with the other's row, nothing is recorded of the one left out and the
+/// status is `ok`. Naming it still fails, and that failure makes the status `failed` only until
+/// the other drive has a later backup. With neither connected the job fails and the status says
+/// so. A copy of a drive on another volume is no drive in a drawer: it isn't left out, and its
+/// part fails.
+#[test] // spec: OPS-078, OPS-085, APP-134
+fn a_run_leaves_out_a_drive_that_isnt_connected_while_another_is() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let first = add_drive(&mut app)["destination"]["id"].clone();
+    // Its own repository id, as restic gives every repository: with the first's it would be a
+    // copy of that drive.
+    let made = json!({"message_type": "initialized", "id": "5f1e00bb", "repository": "x"});
+    fx.drive.script(&[row(&["init"], &[made.to_string()], 0)]);
+    let (added, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    let second = added["structured"]["destination"]["id"].clone();
+    let rows = |job: &Value| -> Vec<(Value, Value)> {
+        job["result"]["structured"]["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{job}"))
+            .iter()
+            .map(|r| (r["destination"].clone(), r["code"].clone()))
+            .collect()
+    };
+    let missing = json!("backup.destination_missing");
+    let failed = "Last backup failed: open the Backups panel to see why";
+    let job = run_backup(&mut app);
+    assert_eq!(
+        rows(&job),
+        [(first.clone(), Value::Null), (second.clone(), Value::Null)]
+    );
+    let before = status(&mut app)["destinations"][0]["last_run"].clone();
+
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.clock.advance(Duration::from_secs(3_600));
+    let job = run_backup(&mut app);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(rows(&job), [(second.clone(), Value::Null)]);
+    let s = status(&mut app);
+    assert_eq!(
+        (&s["state"], &s["line"]),
+        (&json!("ok"), &json!("Backed up just now"))
+    );
+    assert_eq!(s["destinations"][0]["seen"], false, "{s}");
+    assert_eq!(s["destinations"][0]["last_run"], before, "{s}");
+
+    fx.clock.advance(Duration::from_secs(3_600));
+    let job = run_backup_with(&mut app, json!({"destination": first}));
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(job["error"]["code"], missing, "{job}");
+    assert_eq!(status(&mut app)["line"], failed);
+    fx.clock.advance(Duration::from_secs(60));
+    assert_eq!(run_backup(&mut app)["status"], "succeeded");
+    assert_eq!(status(&mut app)["line"], "Backed up just now");
+
+    fx.drive.mounted2.store(false, Ordering::SeqCst);
+    fx.clock.advance(Duration::from_secs(3_600));
+    let job = run_backup(&mut app);
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(job["error"]["code"], missing, "{job}");
+    let s = status(&mut app);
+    assert_eq!(
+        (&s["state"], &s["line"]),
+        (&json!("failed"), &json!(failed))
+    );
+    for d in s["destinations"].as_array().unwrap() {
+        assert_eq!(d["last_run"]["code"], missing, "none is left out: {s}");
+    }
+
+    fx.drive.mounted2.store(true, Ordering::SeqCst);
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    fx.drive.swapped.store(true, Ordering::SeqCst);
+    let job = run_backup(&mut app);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(rows(&job), [(first, missing), (second, Value::Null)]);
+    drop(app);
+    fx.stop();
+}
+
 /// The status line, and the doctor's last backup, are the session's workspace's: once w is
 /// backed up, w2, never backed up, reads the no-backup words and its doctor "none yet", though
 /// the drive's own last backup is w's; a session with no workspace reads the newest backup of
