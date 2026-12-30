@@ -270,6 +270,51 @@ fn command_words(line: &str) -> Vec<String> {
         .collect()
 }
 
+/// The folder a whole backup is restored into. restic gives a folder it restores the original's
+/// permissions, so the copy of `C:\Users` may be one its owner can't delete from: dropping this
+/// gives the folder's content its plain permissions back, so that the [`TestEnv`] can remove it.
+struct Restored(PathBuf);
+
+impl Drop for Restored {
+    fn drop(&mut self) {
+        if !self.0.is_dir() {
+            return;
+        }
+        let out = std::process::Command::new("icacls")
+            .arg(&self.0)
+            .args(["/reset", "/T", "/Q"])
+            .output();
+        if !out.as_ref().is_ok_and(|out| out.status.success()) {
+            eprintln!("{} keeps its permissions: {out:?}", self.0.display());
+        }
+    }
+}
+
+/// Whether a whole restore of folders under `root` ended as it may: with exit code 0, or, for a
+/// user who isn't an administrator, with 1 and no error but on folders above `root`, whose
+/// permissions and times such a user can't set on their copies.
+fn restored_whole(out: &std::process::Output, root: &Path) -> bool {
+    if out.status.success() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    let failed: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("ignoring error for "))
+        .collect();
+    let above = |line: &&str| {
+        root.ancestors().skip(1).any(|folder| {
+            let copy = folder.display().to_string().replacen(":\\", "\\", 1);
+            line.starts_with(&format!("\\{copy}: "))
+        })
+    };
+    let total = format!("Fatal: There were {} errors", failed.len());
+    out.status.code() == Some(1)
+        && !failed.is_empty()
+        && failed.iter().all(above)
+        && text.lines().any(|l| l.trim() == total)
+}
+
 /// Following the README's steps as they stand on the drive, with restic and the password alone,
 /// gives the work back: the backup is listed, restored into an empty folder with the old
 /// folders under the drive's letter, and each staged file, copied where `stage-map.json` says,
@@ -297,6 +342,7 @@ async fn restored_by_the_readme(real: &Real) {
     // Steps 1 and 2: the README's own commands, with their stand-ins filled in.
     let readme = std::fs::read_to_string(f.repo.with_file_name(README_FILE)).unwrap();
     let restored = f.env.root().join("restored");
+    let _plain_again = Restored(restored.clone());
     let steps: Vec<Vec<String>> = readme
         .lines()
         .filter_map(|line| line.trim().strip_prefix("restic -r "))
@@ -315,7 +361,11 @@ async fn restored_by_the_readme(real: &Real) {
     for (step, says) in steps.iter().zip([&id[..8], ""]) {
         let args: Vec<&str> = step.iter().map(String::as_str).collect();
         let out = real.restic(real.password.expose(), &args);
-        assert!(out.status.success(), "{step:?}: {out:?}");
+        let ended = match says {
+            "" => restored_whole(&out, f.env.root()),
+            _ => out.status.success(),
+        };
+        assert!(ended, "{step:?}: {out:?}");
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains(says), "{step:?}: {text}");
     }
