@@ -14,10 +14,15 @@
 // "loupe", "compare", "survey"]; each view but the grid is a Loader in the middle Item, made only
 // while `shownView` names it and there is something to show, and `_takeKeyboard()` gives it the
 // keyboard (also after Sign off or Override, pressed from the keyboard, turns off).
-//   showView({ref, view}, focus)   sets the asset (when `ref` names one) and stores `view`; any other
+//   showView({ref, view, run?}, focus) sets the asset (when `ref` names one) and stores `view`; any other
 //                                  `view` changes nothing (a warning says so). With `focus` the
 //                                  panel takes the keyboard (the view's own item, once it shows).
-//                                  As the Asset browser's setFilter. It ends versions mode.
+//                                  As the Asset browser's setFilter. It ends versions mode. With
+//                                  `ref` and a round's id as `run`, the grid shows that round from
+//                                  its heading, its first take current, once the asset's read holds
+//                                  it. A round recorded a moment ago may come with a later read, so
+//                                  the panel reads twice more; then it says that the round isn't
+//                                  open. The request is dropped as a compareVersions one is.
 //   compareVersions(arg, focus)    the Inspector's Compare of two sealed versions: `arg` is {ref:
 //                                  the asset's ref, versions: [first, second]}. It shows that asset
 //                                  when another is shown (compared without `@version` and `#…`),
@@ -302,6 +307,9 @@ ScopeKeys {
     property bool _noteSaving: false
     // A showNote waiting for its asset's read: {key, id, focus, workspace}, or null.
     property var _noteAsk: null
+    // A showView's round waiting for its asset's read: {key, run, workspace, asked}, `asked` how many
+    // reads the panel asked for it, or null.
+    property var _runAsk: null
 
     scope: "browser_review"
     bindings: JSON.parse(ShellState.shortcuts())
@@ -352,11 +360,40 @@ ScopeKeys {
         }
         const ref = arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
         _versionsAsk = null
+        _runAsk = null
         if (Rules.isAssetRef(ref))
             _assetRef = ref
         root.view = view
+        // After the asset changed, so its change doesn't drop the ask.
+        if (Rules.isAssetRef(ref) && typeof arg.run === "string" && arg.run !== "") {
+            _runAsk = {key: Rules.assetKey(ref), run: arg.run, workspace: _workspaceId(), asked: 0}
+            runAskLater.restart()
+        }
         if (focus)
             _takeKeyboard()
+    }
+
+    // A showView's round whose asset is read (above).
+    function _actOnRunAsk() {
+        const ask = _runAsk
+        if (!ask || ask.key !== _shownAsset || !detail.loaded || detail.gone || detail.error)
+            return
+        if (grid.showRun(ask.run)) {
+            _runAsk = null
+        } else if (ask.asked < 2) {
+            ask.asked++
+            detail.reload()
+        } else {
+            _runAsk = null
+            _say("That round isn't open any more.")
+        }
+    }
+
+    // After every handler of the read has run (the grid's rounds).
+    Timer {
+        id: runAskLater
+        interval: 0
+        onTriggered: root._actOnRunAsk()
     }
 
     // Compare of two sealed versions (above).
@@ -1113,6 +1150,7 @@ ScopeKeys {
             if (root.detail.gone) {
                 root._versionsAsk = null
                 root._noteAsk = null
+                root._runAsk = null
                 root._drop("the asset is gone", root._shownName)
             }
         }
@@ -1128,6 +1166,8 @@ ScopeKeys {
             readCurrentLater.restart()
             if (root._noteAsk)
                 noteAskLater.restart()
+            if (root._runAsk)
+                runAskLater.restart()
         }
     }
 
@@ -1163,6 +1203,8 @@ ScopeKeys {
                 root._versionsAsk = null
             if (root._noteAsk && root._noteAsk.workspace !== root._workspaceId())
                 root._noteAsk = null
+            if (root._runAsk && root._runAsk.workspace !== root._workspaceId())
+                root._runAsk = null
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
                 root._drop(BatchWords.reason("workspace_changed"))
             else if (root.connected)
@@ -1283,6 +1325,8 @@ ScopeKeys {
             _versionsAsk = null
         if (_noteAsk && _noteAsk.key !== _shownAsset)
             _noteAsk = null
+        if (_runAsk && _runAsk.key !== _shownAsset)
+            _runAsk = null
         selectedNoteId = ""
         // Another asset: the holds were for the one before.
         _endMarkHold()

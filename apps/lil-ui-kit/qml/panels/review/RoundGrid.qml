@@ -266,6 +266,16 @@ ListView {
         showCurrent()
     }
 
+    // Round `runId` from its heading on, with its first take current; false when it isn't open here.
+    function showRun(runId) {
+        const i = rounds.findIndex(r => r.run_id === runId)
+        if (i < 0)
+            return false
+        choose(runId, takeAt(rounds[i].first), false)
+        positionViewAtIndex(i, ListView.Beginning)
+        return true
+    }
+
     // The next (1) or previous (-1) take, across a round's end; the first and the last stay.
     function move(by) {
         if (takeCount === 0)
