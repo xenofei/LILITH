@@ -34,7 +34,7 @@ pub(super) fn run(
     }
     let app_method = tool.starts_with(lil_protocol::method::APP_PREFIX);
     if app_method && key.is_some() {
-        // Never dropped silently (CA-walk review M-6).
+        // Never dropped silently.
         return Err(cannot_run(format!(
             "{tool} takes no idempotency key: an app/* call is sent as that method, which has \
              none. Leave out --idempotency-key."
@@ -43,8 +43,8 @@ pub(super) fn run(
     let Some(client) = connect(global, UnknownCwdWorkspace::Fail)? else {
         return Ok(EXIT_OK);
     };
-    // An `app/*` name is that method, which the core answers for this caller (Checkpoint A
-    // walkthrough, ODD-2): never a tool it doesn't know.
+    // An `app/*` name is that method, which the core answers for this caller: never a tool it
+    // doesn't know.
     if app_method {
         let outcome = client
             .app_call(tool, Value::Object(args))

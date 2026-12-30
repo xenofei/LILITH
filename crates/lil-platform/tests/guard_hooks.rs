@@ -101,9 +101,9 @@ fn legacy_data_dir_hook_trips() {
 }
 
 /// The desktop group's remove and watch helpers refuse a stable or dev channel before they
-/// resolve a single name (I2 of the plan-4a Task 5 review): with the guard armed, any name
-/// this stable `Env` resolved would panic, so an `InvalidInput` error, and no panic, shows the
-/// refusal came first and nothing was read, written or deleted.
+/// resolve a single name: with the guard armed, any name this stable `Env` resolved would panic,
+/// so an `InvalidInput` error, and no panic, shows the refusal came first and nothing was read,
+/// written or deleted.
 #[test] // spec: QA-038, QA-040
 fn remove_helpers_refuse_a_real_channel_before_touching_anything() {
     use lil_platform::desktop::{

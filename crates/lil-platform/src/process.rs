@@ -256,7 +256,7 @@ fn scan_processes(
 pub use crate::sid::TokenTrust;
 
 /// A pipe peer as ARCH-027 judges it, every part read through the one handle opened first, so
-/// a pid reused between two reads can't mix two processes (Task 19 review M-19).
+/// a pid reused between two reads can't mix two processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub process: ProcessInfo,
@@ -1427,8 +1427,8 @@ pub fn terminate_self(code: u32) -> ! {
 mod tests {
     use super::*;
 
-    /// Ruling I2 of the Task 11 review: `spawn_no_activate` asks for the first window to be
-    /// shown without activation (APP-065); a plain spawn sets no show command.
+    /// `spawn_no_activate` asks for the first window to be shown without activation (APP-065); a
+    /// plain spawn sets no show command.
     #[test] // spec: APP-065
     fn spawn_no_activate_shows_without_activating() {
         let startup = startup_info(NO_ACTIVATE_SHOW);

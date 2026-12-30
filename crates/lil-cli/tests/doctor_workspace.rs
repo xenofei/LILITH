@@ -1,5 +1,5 @@
 //! `lil doctor` and the default workspace, against the real `lil` and `lil-core` (CORE-004,
-//! CORE-038; owner decision 5; plan-2b Minor 7, the rename's RN10 carry, owner question 1):
+//! CORE-038; owner decision 5; the rename's RN10 carry, owner question 1):
 //! - the workspace's `state.db` in its local folder: damaged, or `-wal`/`-shm`/`-journal` files
 //!   left without it, is set aside only after `y`, never with `--non-interactive`;
 //! - a plugin-era workspace (`worldwright.yaml`, `.worldwright\state.json`, `ww://` refs) is

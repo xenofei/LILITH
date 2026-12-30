@@ -421,8 +421,8 @@ fn percent_decoded(line: &str) -> std::borrow::Cow<'_, str> {
 /// character matching `delim`) and of the first `://` in that token. The questions "which
 /// token is this match in" and "does that token hold a URL scheme" then cost amortised O(1)
 /// per match, never a rescan back to the start of the line, so a line with thousands of
-/// matches stays linear (ruling R37, M5). Positions passed to [`TokenCursor::advance_to`] must
-/// be character boundaries and must not decrease.
+/// matches stays linear (ruling R37). Positions passed to [`TokenCursor::advance_to`] must be
+/// character boundaries and must not decrease.
 struct TokenCursor<'a> {
     line: &'a str,
     delim: fn(char) -> bool,
@@ -654,7 +654,7 @@ fn all_emails(line: &str) -> Vec<MailHit> {
             e -= 1;
         }
         // A hyphen glued to the end (`<local>@<domain>.com-x`): the address ends at the hyphen
-        // when the letters before it make a top-level domain (ruling R37, M2).
+        // when the letters before it make a top-level domain (ruling R37).
         if let Some(d) = line[at + 1..e].rfind('.').map(|d| at + 1 + d)
             && let Some(h) = line[d + 1..e].find('-')
             && line[d + 1..d + 1 + h]
@@ -882,7 +882,7 @@ enum EmailRule {
 }
 
 /// The shortest address reported from a blob with a NUL. Shorter printable matches turn up in
-/// random bytes (see the fix-round-3 report).
+/// random bytes.
 const MIN_BINARY_ADDRESS: usize = 8;
 
 /// A character that can stand right before or after an address embedded in binary data: a
@@ -893,8 +893,8 @@ fn delimits(c: char) -> bool {
 }
 
 /// A character that can stand right after an address embedded in binary data: anything that
-/// [`delimits`], or sentence and path punctuation (`.`, `!`, `?`, `/`, `-`; ruling R37, M2).
-/// The domain never ends in `.` or `-` (they are trimmed), so these always follow it.
+/// [`delimits`], or sentence and path punctuation (`.`, `!`, `?`, `/`, `-`; ruling R37). The
+/// domain never ends in `.` or `-` (they are trimmed), so these always follow it.
 fn ends_address(c: char) -> bool {
     delimits(c) || matches!(c, '.' | '!' | '?' | '/' | '-')
 }
@@ -914,7 +914,7 @@ fn scan_line_rule(line: &str, deny: &Denylist, rule: EmailRule) -> Vec<What> {
 
 /// A hash of the raw text a finding matched. Findings are deduplicated by it (with the line and
 /// kind), never by the masked text, so two different addresses that mask alike stay two
-/// findings (ruling R37, M3). The raw text itself is never kept or printed.
+/// findings (ruling R37). The raw text itself is never kept or printed.
 fn raw_key(kind: u8, raw: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1229,7 +1229,7 @@ const UTF16_READINGS: [(&str, bool, usize); 4] = [
 /// `true` for a blob that is read whole, in every reading ([`blob_findings`]): one with a NUL
 /// byte anywhere, or one that starts with a UTF-16 byte-order mark (`FF FE` or `FE FF`; UTF-16
 /// text of CJK or Cyrillic characters has no NUL). `--tree` and `--range` both decide with this
-/// one test (ruling R37, I2), so a BOM file is decoded in range mode as well.
+/// one test (ruling R37), so a BOM file is decoded in range mode as well.
 fn read_whole(bytes: &[u8]) -> bool {
     bytes.contains(&0) || has_utf16_mark(bytes)
 }
@@ -1789,7 +1789,7 @@ fn ident_findings(value: &str, role: Role, place: &str, deny: &Denylist, out: &m
         });
     }
     // The address itself gets the path and denylist rules: a no-reply address can still hold
-    // a profile path or an entry (a path before `@users.noreply.github.com`; R37, M1).
+    // a profile path or an entry (a path before `@users.noreply.github.com`; ruling R37).
     for what in scan_line_rule(&email, deny, EmailRule::Off) {
         out.push(Finding {
             place: format!("{place} e-mail"),
@@ -2103,7 +2103,7 @@ fn message_findings(
                 found.extend(scan_line_hits(line, deny, rule));
             }
             for hit in found {
-                // The UTF-16 readings overlap: one finding per kind and raw match (R37, M3).
+                // The UTF-16 readings overlap: one finding per kind and raw match (ruling R37).
                 if reading.is_some() && !wide_seen.insert(hit.clone()) {
                     continue;
                 }
@@ -3162,7 +3162,7 @@ mod tests {
         assert!(!has_commit(&r.dir, &"1".repeat(40)));
     }
 
-    // ---- fix round 1 (ruling R33) ------------------------------------------------------------
+    // ---- ruling R33 --------------------------------------------------------------------------
 
     #[test] // spec: QA-086
     fn deleted_files_add_nothing_and_do_not_stop_the_scan() {
@@ -3535,7 +3535,7 @@ mod tests {
         }
     }
 
-    // ---- fix round 2 (ruling R34) ------------------------------------------------------------
+    // ---- ruling R34 --------------------------------------------------------------------------
 
     /// Commits `files` on top of a base commit and returns the base, for tree and range scans.
     fn commit_files(r: &Repo, files: &[(&str, Vec<u8>)]) -> String {
@@ -3777,7 +3777,7 @@ mod tests {
         assert_eq!(paths_in(&line), 1, "{line:?}");
     }
 
-    // ---- fix round 3 (ruling R35) ------------------------------------------------------------
+    // ---- ruling R35 --------------------------------------------------------------------------
 
     /// Writes a raw commit object (`hash-object --literally`) and returns its id.
     fn raw_commit(r: &Repo, body: &str) -> String {
@@ -4108,7 +4108,7 @@ mod tests {
         assert!(ref_name_findings("refs/heads/feature/x", &d).is_empty());
     }
 
-    // ---- fix round 4 (ruling R37) ------------------------------------------------------------
+    // ---- ruling R37 --------------------------------------------------------------------------
 
     /// A well-formed id for pure commit and tag texts (never looked up).
     const SOME_ID: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -4142,7 +4142,7 @@ mod tests {
         let path = format!("C:\\{u}\\zed\\x");
         let jane = mail("jane.private", "gmail.com");
         let d = deny("quokka-zebra-77\nwombat-heron-12");
-        // (extra headers, findings): the key is scanned like the value (R37, I1).
+        // (extra headers, findings): the key is scanned like the value (ruling R37).
         let cases: Vec<(String, usize)> = vec![
             (format!("x-foo\t{path}\n"), 1),
             (format!("{path}\n"), 1),
@@ -4284,7 +4284,7 @@ mod tests {
             !le.contains(&0) && !be.contains(&0),
             "the vectors have no NUL"
         );
-        // One test picks whole-blob reading for --tree and --range alike (R37, I2).
+        // One test picks whole-blob reading for --tree and --range alike (ruling R37).
         assert!(read_whole(&le) && read_whole(&be));
         let base = commit_files(&r, &[("le.txt", le), ("be.txt", be)]);
         for mode in both_modes(&base) {
@@ -4336,7 +4336,7 @@ mod tests {
                 .map(|h| h.what.clone())
                 .collect()
         };
-        // Text: both, though they print alike (R37, M3).
+        // Text: both, though they print alike (ruling R37).
         let found = emails(&blob_findings(line.as_bytes(), &d));
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0], found[1]);
@@ -4355,9 +4355,9 @@ mod tests {
     #[test] // spec: QA-086
     fn a_line_with_thousands_of_addresses_or_paths_scans_in_linear_time() {
         // Every per-match question about "the token before this match" is answered by one
-        // forward walk of the line (R37, M5). The quadratic version took about a minute here
-        // in a debug build, this one well under a second (see the fix-round-4 report); the
-        // bound below is generous for slow, busy machines.
+        // forward walk of the line (ruling R37). The quadratic version took about a minute here
+        // in a debug build, this one well under a second; the bound below is generous for slow,
+        // busy machines.
         let start = std::time::Instant::now();
         let line = format!("{};", mail("u1", "y.zz")).repeat(12_000);
         assert_eq!(emails_in(&line), 12_000);

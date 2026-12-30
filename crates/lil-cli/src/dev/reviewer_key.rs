@@ -37,7 +37,7 @@ pub enum KeyError {
     /// Windows Hello couldn't unlock the key: a failed call, or a Hello file it doesn't open.
     Unavailable,
     /// You chose "Deny" in the LILITH window, closed it, or chose nothing in time: a refusal,
-    /// never a reason to ask for the passphrase instead (Task 28 fix round 2).
+    /// never a reason to ask for the passphrase instead.
     Denied,
 }
 

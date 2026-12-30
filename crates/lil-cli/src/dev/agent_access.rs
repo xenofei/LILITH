@@ -1077,7 +1077,7 @@ mod tests {
             &["api", "repos/x/y/issues", "--raw-field", "title=x"],
             &["api", "graphql", "--input", "body.json"],
             &["repo", "sync"],
-            // Fix round 1 (I1): bundled short flags and every spelling of a write flag.
+            // Bundled short flags and every spelling of a write flag.
             &["api", "-iX", "DELETE", "repos/x/y/git/refs/heads/main"],
             &["api", "-iXPUT", "repos/x/y/pulls/3"],
             &["api", "-iF", "query=@q.graphql", "graphql"],
@@ -1155,7 +1155,7 @@ mod tests {
             &["api", "--paginate", "repos/x/y/commits/abc/check-runs"],
             &["repo", "view"],
             &["--version"],
-            // Fix round 1: the read-only api flags, and the narrowed subcommands.
+            // The read-only api flags, and the narrowed subcommands.
             &["api", "repos/o/r/pulls/3", "--jq", ".head.sha"],
             &["api", "repos/o/r/pulls/3", "--jq=.mergeable"],
             &["api", "-q", ".x", "repos/o/r"],

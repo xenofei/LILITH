@@ -436,7 +436,7 @@ pub(crate) fn summary_display(head: &str, summary: &str) -> String {
     out
 }
 
-/// How the owner gave an approval, as its review body says (Task 28 review, M4).
+/// How the owner gave an approval, as its review body says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApprovedVia {
     /// `lil dev approve`, at a terminal.
@@ -687,8 +687,8 @@ pub(crate) fn withdraw_with_key(
         .context("reading the reviews before the withdrawal failed")?;
     let standing = merge::app_approved(&reviews, &login, head);
     if !standing {
-        // Review round 3, M-2: no approval to dismiss, but the check may still be green from
-        // one that was dismissed after it was read.
+        // No approval to dismiss, but the check may still be green from one that was dismissed
+        // after it was read.
         let green = matches!(gh.check(head, GUARD_CHECK), Ok(CheckState::Success));
         if !green {
             return Ok(format!(
@@ -715,7 +715,7 @@ pub(crate) fn withdraw_with_key(
     let checks = checks_url(cfg, pr);
     let line = if !open {
         // Reopening starts a fresh guard run that reads the dismissal, but until it exists the
-        // old green run is the only one: re-run it now (review re-review 3, M-1).
+        // old green run is the only one: re-run it now.
         let rerun = match &refusal {
             Some(refusal) => Err(format!(
                 "the reviewer App's token has no Actions write: {}",
@@ -768,8 +768,8 @@ pub(crate) fn withdraw_with_key(
         }
     };
     drop(token);
-    // Review re-review 3, M-3: a merge may have landed during the withdrawal (a stale read
-    // after an ambiguous merge call, or a merge in the gap before the dismissal).
+    // A merge may have landed during the withdrawal (a stale read after an ambiguous merge call,
+    // or a merge in the gap before the dismissal).
     if matches!(gh.pr(pr), Ok(info) if info.merged) {
         return Ok(format!(
             "PR #{pr} was merged during the withdrawal (GitHub shows it merged); its approval of {s} was dismissed after the merge, so the post-merge check will flag it: look at the PR on GitHub"
@@ -778,7 +778,7 @@ pub(crate) fn withdraw_with_key(
     Ok(line)
 }
 
-/// What every line that leaves the guard check not red yet says (re-review 3, M-2).
+/// What every line that leaves the guard check not red yet says.
 const ANYONE_CAN_MERGE: &str = "Until it is red, anyone who can call GitHub's merge API, the agent token included, can merge that commit";
 
 /// What [`turn_guard_red`] reached.
@@ -1247,7 +1247,7 @@ pub fn setup_with_work_factor(prompt: &dyn Prompt, key_path: &Path, log_n: u8) -
         "Saved the encrypted reviewer key to {}.",
         key_path.display()
     );
-    // A Windows Hello enrolment holds the old key, so it goes (Task 28 review, M3).
+    // A Windows Hello enrolment holds the old key, so it goes.
     if !super::reviewer_hello::discard_enrolment_beside(key_path)?.is_empty() {
         eprintln!(
             "Removed the Windows Hello enrolment, which held the old key; run `lil dev reviewer-hello enroll` again to use Windows Hello."
@@ -1392,9 +1392,9 @@ fn render_escaped(text: &str) -> String {
 /// audit (in the terminal and in the window that owns the Windows Hello prompt), then asks
 /// Windows Hello when you enrolled it, and the passphrase at the terminal otherwise or when
 /// Hello is cancelled, fails or can't come to the front. With `passphrase_only` (`--passphrase`,
-/// Task 28 fix round 4: for an owner who can't click "Merge"), Windows Hello is skipped and the
-/// passphrase is asked at the terminal after the same texts are shown. Local only: a missing
-/// key, or neither Hello nor a terminal, is refused before any network call.
+/// for an owner who can't click "Merge"), Windows Hello is skipped and the passphrase is asked
+/// at the terminal after the same texts are shown. Local only: a missing key, or neither Hello
+/// nor a terminal, is refused before any network call.
 pub(crate) fn with_owner_authenticator<T>(
     what: &str,
     passphrase_only: bool,
@@ -1618,8 +1618,8 @@ struct FlowSteps<'a, 'g> {
     tokens: &'a dyn InstallationTokens,
     /// How the CI wait sleeps: `std::thread::sleep` for real.
     pause: &'a dyn Fn(Duration),
-    /// The clock, as Unix seconds, read when the App JWT is made (re-review m4: not before the
-    /// waits, or a slow owner gets an expired JWT).
+    /// The clock, as Unix seconds, read when the App JWT is made (not before the waits, or a
+    /// slow owner gets an expired JWT).
     now_unix: &'a dyn Fn() -> i64,
     /// The fresh settings and the client `facts` built, for the later steps.
     state: std::cell::RefCell<Option<(MergeGuardConfig, Box<dyn GitHubApi + 'g>)>>,
@@ -1631,13 +1631,13 @@ struct FlowSteps<'a, 'g> {
     catch_interrupts: &'a dyn Fn(Wait),
     /// Undoes `catch_interrupts` once the wait before your authentication is over, so that
     /// Ctrl+C at the Merge window, Windows Hello or the passphrase prompt ends lil at once, as
-    /// it did before that wait existed (review I-1).
+    /// it did before that wait existed.
     release_interrupts: &'a dyn Fn(),
     /// How many times Ctrl+C came since then.
     interrupts: &'a dyn Fn() -> u32,
-    /// How long the waits before your authentication have waited so far: a second round
-    /// (review M-5) goes on from there, within the same [`CI_WAIT_BEFORE_AUTH`]. A batch's PRs
-    /// share it (owner decision 2026-11-29), so the whole batch waits at most that long.
+    /// How long the waits before your authentication have waited so far: a second round goes on
+    /// from there, within the same [`CI_WAIT_BEFORE_AUTH`]. A batch's PRs share it (owner
+    /// decision 2026-11-29), so the whole batch waits at most that long.
     before_auth_spent: std::rc::Rc<std::cell::Cell<Duration>>,
     /// Whether this PR's wait before your authentication already ran once.
     before_auth_started: std::cell::Cell<bool>,
@@ -1656,7 +1656,7 @@ impl FlowSteps<'_, '_> {
     }
 
     /// Sleeps `total` in short slices and says `false` as soon as Ctrl+C has come more than
-    /// `seen` times (review round 2, M-2: the flow answers Ctrl+C at once, not at its next poll).
+    /// `seen` times (the flow answers Ctrl+C at once, not at its next poll).
     fn sleep_watching(&self, total: Duration, seen: u32) -> bool {
         let mut slept = Duration::ZERO;
         while slept < total {
@@ -1677,8 +1677,8 @@ impl FlowSteps<'_, '_> {
 }
 
 /// `git diff --name-only --no-renames <base>...<head>` in `repo`, escaped for display. A rename
-/// lists both its paths (review I-1): the old path is a file the PR changes too, so a later PR
-/// of a batch that edits it is left out.
+/// lists both its paths: the old path is a file the PR changes too, so a later PR of a batch
+/// that edits it is left out.
 fn changed_files(repo: &Path, base: &str, head: &str) -> Result<Vec<String>> {
     let out = super::root::git_command()
         .arg("-C")
@@ -1809,7 +1809,7 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
         Ok(Facts {
             pr: self.pr,
             // Shown-only strings from the network, escaped one by one, so a newline or a bidi
-            // override in a title can't forge lil's own lines (re-review N2).
+            // override in a title can't forge lil's own lines.
             title: guard::escape_controls(&title),
             author: guard::escape_controls(&author),
             base_ref: guard::escape_controls(&base_ref),
@@ -1884,9 +1884,9 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
                 let spent = self.before_auth_spent.get();
                 if self.before_auth_started.get() {
                     // Back after the second read showed a check that isn't green again: look
-                    // after one poll, with what is left of the same budget (review M-5). With
-                    // the budget spent it stops before looking, so a check that flaps can't
-                    // keep the flow going (re-review N-1).
+                    // after one poll, with what is left of the same budget. With the budget
+                    // spent it stops before looking, so a check that flaps can't keep the flow
+                    // going.
                     if spent + CHECKS_POLL > limit {
                         let waiting: Vec<String> = facts
                             .checks
@@ -1928,7 +1928,7 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
                     match gh.check(&facts.head, name)? {
                         CheckState::Success => {}
                         // A failed guard check is waited on only while the re-run the approval
-                        // asked for may still turn it green (Task 28 review, M8).
+                        // asked for may still turn it green.
                         CheckState::Failure(c) if !rerun => bail!(
                             "CI check {name} finished as {c} on {}; {nothing}",
                             short(&facts.head)
@@ -1961,7 +1961,7 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
             (self.release_interrupts)();
         }
         // A push during the wait often ends it as the old head's cancelled run, or lets it run
-        // out: say the PR moved instead (review M-3).
+        // out: say the PR moved instead.
         if before && result.is_err() && (self.interrupts)() == 0 {
             let now = self
                 .with_gh(|_, gh| gh.pr(self.pr))
@@ -1984,7 +1984,7 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
     }
 
     fn merge(&self, gate: &dyn MergeGate) -> Result<String> {
-        // A Ctrl+C that came after the wait still stops the merge (review round 2, M-2).
+        // A Ctrl+C that came after the wait still stops the merge.
         if (self.interrupts)() > 0 {
             bail!("stopped by Ctrl+C before the merge; nothing was merged");
         }
@@ -2237,7 +2237,7 @@ fn run_batch(files: &[(u64, PathBuf, PathBuf)], passphrase_only: bool) -> i32 {
         return refuse(&explain(&[r]));
     }
     // Only the refusals before anything is read name every PR given; the passphrase prompt names
-    // the PRs left after the checks before your authentication (review m-1).
+    // the PRs left after the checks before your authentication.
     let what = format!("merge PRs {list}");
     let outcome = with_owner_authenticator(&what, passphrase_only, |key_file, auth| {
         let prs: Vec<u64> = files.iter().map(|&(pr, ..)| pr).collect();
@@ -2284,7 +2284,7 @@ fn run_batch(files: &[(u64, PathBuf, PathBuf)], passphrase_only: bool) -> i32 {
                     eprintln!("{}", message_lines(&line));
                 }
             }
-            // An internal error goes on as one, once every PR's outcome was told (review m-3).
+            // An internal error goes on as one, once every PR's outcome was told.
             if let Some(panic) = end.panic {
                 std::panic::resume_unwind(panic);
             }
@@ -3237,7 +3237,7 @@ mod tests {
         assert!(parse_token_response(201, &serde_json::json!({"token": ""})).is_err());
     }
 
-    // ---- fix round 1 -----------------------------------------------------------------------
+    // ---- failed tokens, damaged key files, failed saves ------------------------------------
 
     #[test]
     fn token_exchange_failure_posts_nothing() {
@@ -4239,7 +4239,7 @@ mod tests {
         assert!(fake.posted_reviews().is_empty());
     }
 
-    // ---- the real wiring: the authenticator, the flow's steps (Task 28 review, I3) -----------
+    // ---- the real wiring: the authenticator, the flow's steps --------------------------------
 
     use crate::dev::merge_flow::{MergeFlowSteps, merge_flow};
     use crate::dev::reviewer_hello::{self, HelloPlatform, Route};
@@ -4406,7 +4406,7 @@ mod tests {
         assert!(window.contains("SUMMARY"), "{window}");
         assert!(window.contains("AUDIT"), "{window}");
         assert!(!window.contains('\u{1b}'), "{window}");
-        // Fix round 2: the window asks "Merge" before Windows Hello.
+        // The window asks "Merge" before Windows Hello.
         assert_eq!(
             hello.accepts.borrow().last(),
             Some(&Some("Merge".to_string()))
@@ -4435,8 +4435,8 @@ mod tests {
         );
     }
 
-    /// Fix round 4 ruling: `--passphrase` skips Windows Hello even when it is enrolled, shows
-    /// the summary and the audit before asking, and refuses without a terminal.
+    /// `--passphrase` skips Windows Hello even when it is enrolled, shows the summary and the
+    /// audit before asking, and refuses without a terminal.
     #[test] // spec: QA-036, QA-088
     fn the_passphrase_flag_never_calls_windows_hello_and_needs_a_terminal() {
         let profile = profile_with_key(true);
@@ -4517,7 +4517,7 @@ mod tests {
             assert!(hello.shown.borrow().is_empty(), "Windows Hello was called");
             let said = prompt.said().join("\n");
             assert!(said.contains("face sign-in"), "{said}");
-            // I1: on removes LILITH's enrolment; unknown keeps it.
+            // On removes LILITH's enrolment; unknown keeps it.
             let enrolled = reviewer_hello::hello_file_path_in(profile.path()).exists()
                 && reviewer_hello::hello_age_path_in(profile.path()).exists();
             assert_eq!(enrolled, face != reviewer_hello::FaceSignIn::On, "{face:?}");
@@ -4666,7 +4666,7 @@ mod tests {
         let posted = fake.posted_reviews();
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].sha, protected);
-        // M4: the review says it came from the merge flow.
+        // The review says it came from the merge flow.
         assert!(
             posted[0].body.contains("lil dev merge-flow"),
             "{}",
@@ -4894,8 +4894,8 @@ mod tests {
         );
     }
 
-    /// Review round 3, I-1: only a merged PR keeps the approval. A closed, unmerged PR gets it
-    /// dismissed (a reopen would otherwise revive it), and an open one too.
+    /// Only a merged PR keeps the approval. A closed, unmerged PR gets it dismissed (a reopen
+    /// would otherwise revive it), and an open one too.
     #[test] // spec: QA-033, QA-036
     fn the_withdrawal_tells_merged_closed_and_open_prs_apart() {
         const BOT: &str = "lilith-reviewer[bot]";
@@ -4959,9 +4959,9 @@ mod tests {
         assert!(!merge::app_approved(&fake.reviews(43).unwrap(), BOT, &docs));
     }
 
-    /// Review round 3, M-1 and M-2: the line says a re-run is under way only when one is. A
-    /// refused re-run, and a token without Actions write, say the check couldn't be re-run and
-    /// where to do it. With no approval left to dismiss, a green guard check is still turned red.
+    /// The line says a re-run is under way only when one is. A refused re-run, and a token
+    /// without Actions write, say the check couldn't be re-run and where to do it. With no
+    /// approval left to dismiss, a green guard check is still turned red.
     #[test] // spec: QA-033, QA-036
     fn the_withdrawal_says_whether_the_check_was_re_run() {
         const BOT: &str = "lilith-reviewer[bot]";
@@ -5032,9 +5032,9 @@ mod tests {
         assert_eq!(fake.reruns(), [900]);
         assert!(!fake.events().contains(&"dismiss".to_string()));
 
-        // Re-review 3, M-1: a closed PR's green run is re-run once, and when it can't be, the
-        // line gives the reason and the address. A closed PR with no approval but a green
-        // check takes the same branch.
+        // A closed PR's green run is re-run once, and when it can't be, the line gives the
+        // reason and the address. A closed PR with no approval but a green check takes the same
+        // branch.
         for (approval, refuse) in [
             ("APPROVED", false),
             ("APPROVED", true),
@@ -5066,8 +5066,8 @@ mod tests {
             }
         }
 
-        // Re-review 3, M-2: nothing re-run while a run is still going: the line says that run
-        // may end green, and who can merge until the check is red.
+        // Nothing re-run while a run is still going: the line says that run may end green, and
+        // who can merge until the check is red.
         let (_tmp, work, _, docs) = glue_fixture();
         let fake = FakeGitHub::new();
         fake.add_pr(43, &docs, "main");
@@ -5087,7 +5087,7 @@ mod tests {
         );
         assert!(fake.reruns().is_empty());
 
-        // Re-review 3, M-3: a merge that lands during the withdrawal is reported as such.
+        // A merge that lands during the withdrawal is reported as such.
         let (_tmp, work, _, docs) = glue_fixture();
         let fake = FakeGitHub::new();
         fake.add_pr(43, &docs, "main");
@@ -5118,7 +5118,7 @@ mod tests {
         fake.set_pr_details(42, "Fix the thing", "someone", "feature-x");
         let facts = steps.facts().unwrap();
         assert_eq!(facts.head, protected);
-        // Fix round 2: the PR's title, author and branches come from GitHub.
+        // The PR's title, author and branches come from GitHub.
         assert_eq!(
             (
                 facts.title.as_str(),
@@ -5167,7 +5167,7 @@ mod tests {
         assert!(e.contains("Not authenticated"), "{e}");
         assert!(e.contains(short(&protected)), "{e}");
         assert_eq!(fake.posted_reviews()[0].sha, protected);
-        // Review round 1, I-3: the approval of the head you authenticated is withdrawn.
+        // The approval of the head you authenticated is withdrawn.
         assert!(e.contains("was withdrawn"), "{e}");
         assert!(!merge::app_approved(
             &fake.reviews(42).unwrap(),
@@ -5181,8 +5181,8 @@ mod tests {
         );
     }
 
-    /// Review round 2, M-2: Ctrl+C wakes the CI wait within one short slice, not at the next
-    /// 15-second poll, and a Ctrl+C that comes after the wait still stops the merge.
+    /// Ctrl+C wakes the CI wait within one short slice, not at the next 15-second poll, and a
+    /// Ctrl+C that comes after the wait still stops the merge.
     #[test] // spec: QA-036
     fn ctrl_c_wakes_the_wait_at_once_and_stops_the_merge() {
         let (_tmp, work, protected, _) = glue_fixture();
@@ -5263,7 +5263,7 @@ mod tests {
         steps
             .wait_for_checks(&facts, Wait::Guard { rerun: true })
             .unwrap();
-        // One poll, slept in short slices that look for Ctrl+C (review round 2, M-2).
+        // One poll, slept in short slices that look for Ctrl+C.
         assert_eq!(
             pauses.get(),
             (CHECKS_POLL.as_millis() / SLICE.as_millis()) as usize
@@ -5396,9 +5396,9 @@ mod tests {
         assert!(fake.posted_reviews().is_empty());
     }
 
-    /// Review I-1: Ctrl+C is caught during each CI wait, and released when the wait before your
-    /// authentication ends, so that Ctrl+C at the prompts ends lil at once. The waits after
-    /// your authentication keep it caught, so a stop can withdraw the approval.
+    /// Ctrl+C is caught during each CI wait, and released when the wait before your
+    /// authentication ends, so that Ctrl+C at the prompts ends lil at once. The waits after your
+    /// authentication keep it caught, so a stop can withdraw the approval.
     #[test] // spec: QA-033
     fn ctrl_c_is_released_after_the_wait_before_authentication() {
         let (_tmp, work, protected, _) = glue_fixture();
@@ -5441,9 +5441,9 @@ mod tests {
         assert_eq!(*log.borrow(), ["catch BeforeAuth"]);
     }
 
-    /// Review M-5: going back into the wait before your authentication (the second read showed
-    /// a check that isn't green again) uses what is left of the same 100 minutes, not a fresh
-    /// budget, and looks only after one poll.
+    /// Going back into the wait before your authentication (the second read showed a check that
+    /// isn't green again) uses what is left of the same 100 minutes, not a fresh budget, and
+    /// looks only after one poll.
     #[test] // spec: QA-033
     fn going_back_to_the_wait_before_authentication_keeps_its_budget() {
         let (_tmp, work, protected, _) = glue_fixture();
@@ -5510,7 +5510,7 @@ mod tests {
                 fake.set_check(&protected, "pr-ready", CheckState::Success);
             }
         };
-        // Review I-2 (M8): the batch's steps as `run_batch` makes them.
+        // The batch's steps as `run_batch` makes them.
         let steps = batch_flow_steps(&[42, 42, 42], || {
             flow_steps(&work, &checked, &key, &github, &exchange, &pause)
         });
@@ -5538,7 +5538,7 @@ mod tests {
         assert_eq!(slices.get(), 400 * slices_per_poll, "it looked at once");
     }
 
-    /// Review I-2: each batch step is for its own PR, in order.
+    /// Each batch step is for its own PR, in order.
     #[test] // spec: QA-036
     fn a_batch_has_one_step_per_pr_in_order() {
         let (checked, key, exchange) = (cfg(), key_file(), Exchange::default());
@@ -5553,8 +5553,8 @@ mod tests {
         assert_eq!(prs, [7, 3, 9]);
     }
 
-    /// Review I-1: a rename lists both its paths, so the overlap check of a batch sees that the
-    /// PR changes the old path too. Without `--no-renames`, git lists only the new one.
+    /// A rename lists both its paths, so the overlap check of a batch sees that the PR changes
+    /// the old path too. Without `--no-renames`, git lists only the new one.
     #[test] // spec: QA-036
     fn the_files_a_pr_changes_list_both_paths_of_a_rename() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5586,7 +5586,7 @@ mod tests {
         );
     }
 
-    /// Review m-2: the files that end a batch are the guard's own settings files.
+    /// The files that end a batch are the guard's own settings files.
     #[test] // spec: QA-036
     fn the_files_that_end_a_batch_are_the_guard_settings() {
         assert_eq!(
@@ -5631,9 +5631,9 @@ mod tests {
         }
     }
 
-    /// Re-review N-1: once the 100 minutes before your authentication are spent, going back
-    /// into the wait stops before it looks, so a check that flaps (green at every look of the
-    /// wait, pending at every read of the facts) can't keep the flow looping. Nothing is asked.
+    /// Once the 100 minutes before your authentication are spent, going back into the wait stops
+    /// before it looks, so a check that flaps (green at every look of the wait, pending at every
+    /// read of the facts) can't keep the flow looping. Nothing is asked.
     #[test] // spec: QA-033
     fn a_flapping_check_cannot_keep_the_wait_before_authentication_going() {
         let (_tmp, work, protected, _) = glue_fixture();
@@ -5675,9 +5675,9 @@ mod tests {
         assert!(exchange.calls.borrow().is_empty(), "the key was used");
     }
 
-    /// Review M-3: when the wait before your authentication stops on a failure or runs out, it
-    /// looks at the PR's head once more and says the PR moved if it did, not the old head's
-    /// (often cancelled) result.
+    /// When the wait before your authentication stops on a failure or runs out, it looks at the
+    /// PR's head once more and says the PR moved if it did, not the old head's (often cancelled)
+    /// result.
     #[test] // spec: QA-033
     fn a_stop_of_the_wait_before_authentication_says_when_the_head_moved() {
         let (_tmp, work, protected, _) = glue_fixture();
@@ -5872,10 +5872,9 @@ mod tests {
         assert_eq!(fake.pr(42).unwrap().state, "open");
     }
 
-    /// ci-time review I-1, through the real steps: a `pr-ready` that failed on an earlier run
-    /// reads as pending while a newer run of its workflow is in progress on the same commit, so
-    /// the flow waits for it instead of stopping; without a newer run the failure stops it, and
-    /// nothing is asked.
+    /// Through the real steps: a `pr-ready` that failed on an earlier run reads as pending while
+    /// a newer run of its workflow is in progress on the same commit, so the flow waits for it
+    /// instead of stopping; without a newer run the failure stops it, and nothing is asked.
     #[test] // spec: QA-033
     fn a_failure_with_a_newer_run_in_progress_is_waited_for() {
         let failed = |docs: &str| {
@@ -5958,7 +5957,7 @@ mod tests {
         assert!(key_path.exists());
     }
 
-    /// Re-review N2: a PR title with a newline and a bidi override can't forge lil's own lines.
+    /// A PR title with a newline and a bidi override can't forge lil's own lines.
     #[test] // spec: QA-036
     fn a_pr_title_cannot_forge_lils_own_lines() {
         let (_tmp, work, protected, _) = glue_fixture();
@@ -6004,8 +6003,8 @@ mod tests {
         );
     }
 
-    /// Re-review m4: the App JWT's time is read when the approval is posted, not when the flow
-    /// started (an owner who takes minutes must not get an expired JWT).
+    /// The App JWT's time is read when the approval is posted, not when the flow started (an
+    /// owner who takes minutes must not get an expired JWT).
     #[test] // spec: QA-020
     fn the_jwt_clock_is_read_when_the_approval_is_posted() {
         let (_tmp, work, protected, _) = glue_fixture();

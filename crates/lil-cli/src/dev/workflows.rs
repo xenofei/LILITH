@@ -311,8 +311,8 @@ fn collect_uses(y: &Yaml, out: &mut Vec<String>) {
 }
 
 /// Every string in `y`, keys and values at any depth, that names `--package`. A tree-builder
-/// job builds its own tree, which has only `lil-cli`, and names it with `-p` (B2 review). The
-/// crate's name before the rename is caught anywhere in the repo by `no_stale_names`.
+/// job builds its own tree, which has only `lil-cli`, and names it with `-p`. The crate's name
+/// before the rename is caught anywhere in the repo by `no_stale_names`.
 fn package_flag(y: &Yaml, out: &mut Vec<String>) {
     match y {
         Yaml::String(text) => {
@@ -412,8 +412,8 @@ fn workflow_pin_check_rejects_tags_and_short_shas() {
     }
 }
 
-/// Task 9 Minor 4: `check()` takes the latest run by name, so each required check name must
-/// come from exactly one job in exactly one workflow, or another job's result could stand in.
+/// `check()` takes the latest run by name, so each required check name must come from exactly
+/// one job in exactly one workflow, or another job's result could stand in.
 #[test]
 fn workflow_check_names_are_unique() {
     let all = all();
@@ -809,7 +809,7 @@ fn workflow_post_merge_check_is_the_only_writer() {
     assert!(all_scripts.contains("dev revert-pr --before \"$BEFORE\" --after \"$AFTER\""));
     assert!(all_scripts.contains("git worktree add --detach"));
 
-    // I4: the judge runs even when the tests failed or were cancelled.
+    // The judge runs even when the tests failed or were cancelled.
     assert_eq!(s(&check["if"]), "${{ always() }}");
     let by_name = |name: &str| {
         steps(check)

@@ -295,8 +295,8 @@ fn notification(input: &Value) {
     if let Some(title) = title.filter(|t| !t.is_empty()) {
         args.insert("title".into(), json!(cut(title, NOTICE_TITLE_MAX)));
     }
-    // A core that hangs keeps no `lil` waiting past the deadline (review M8): the hook returns
-    // and the process exits, ending the call's thread with it.
+    // A core that hangs keeps no `lil` waiting past the deadline: the hook returns and the
+    // process exits, ending the call's thread with it.
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(client) = BlockingClient::connect(&cfg) {

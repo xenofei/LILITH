@@ -61,7 +61,7 @@
 //!
 //! **`suite.toml`** (ARCH-056, CORE-008). A path is guarded when, read as Windows reads it, it
 //! is a `suite.toml` directly in a folder named `LILITH` or `LILITH-<channel>` (or the legacy
-//! `Worldwright`/`Worldwright-<channel>` the suite still reads, M2): `.` and `..`
+//! `Worldwright`/`Worldwright-<channel>` the suite still reads): `.` and `..`
 //! are resolved, trailing dots and spaces dropped, an alternate data stream (`::$DATA`)
 //! dropped, case ignored. An 8.3 short name (`SUITE~1.TOM`, `LILITH~1`) or a wildcard in the
 //! last two segments is resolved through the file system when the file is there (the long
@@ -273,8 +273,8 @@ fn normalized(path: &str) -> Vec<String> {
 
 /// A folder a guarded `suite.toml` sits directly in (lower-cased): `LILITH` or
 /// `LILITH-<channel>`, and the legacy `Worldwright` or `Worldwright-<channel>` the suite still
-/// reads when the new file is missing (M2, R4), so a write to the legacy `suite.toml` is guarded
-/// the same way.
+/// reads when the new file is missing (ruling R4 of the rename), so a write to the legacy
+/// `suite.toml` is guarded the same way.
 fn is_guarded_folder(seg: &str) -> bool {
     for base in ["lilith", "worldwright"] {
         if seg == base {
@@ -324,7 +324,7 @@ fn single(pattern: &[char], c: char) -> Option<usize> {
 
 /// Whether the wildcard pattern `pattern` (`*`, `?`, `[…]`, `[!…]`, `[^…]`) matches `text`.
 /// Iterative, with one backtrack point for the last `*`, so it takes time linear in the
-/// pattern times the text (final review M1), never exponential.
+/// pattern times the text, never exponential.
 fn glob(pattern: &[char], text: &[char]) -> bool {
     let (mut p, mut t) = (0, 0);
     // Where to go on after the last `*`: the pattern after it, and the text it took up to.

@@ -1070,12 +1070,12 @@ pub fn verdict(repo: &Path, base: &str, head: &str) -> Result<Verdict> {
 /// overrides and isolates (U+202A-U+202E, U+2066-U+2069), the zero-width characters and
 /// direction marks (U+200B-U+200F), the line and paragraph separators (U+2028, U+2029), the
 /// byte-order mark (U+FEFF), the soft hyphen (U+00AD) and the Arabic letter mark (U+061C).
-/// Plan 4a Task 28 (re-review m7) adds the other characters that hide or pad text: the word
-/// joiner and invisible operators (U+2060-U+2064), the deprecated format characters
-/// (U+206A-U+206F), the Mongolian vowel separator (U+180E), the combining grapheme joiner
-/// (U+034F), the variation selectors (U+FE00-U+FE0F, U+E0100-U+E01EF), the tag characters
-/// (U+E0000-U+E007F) and the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0); to be aligned
-/// with Appendix G's `shown_text` list when Task 4 lands.
+/// Plan 4a Task 28 adds the other characters that hide or pad text: the word joiner and
+/// invisible operators (U+2060-U+2064), the deprecated format characters (U+206A-U+206F), the
+/// Mongolian vowel separator (U+180E), the combining grapheme joiner (U+034F), the variation
+/// selectors (U+FE00-U+FE0F, U+E0100-U+E01EF), the tag characters (U+E0000-U+E007F) and the
+/// Hangul fillers (U+115F, U+1160, U+3164, U+FFA0); to be aligned with Appendix G's `shown_text`
+/// list when Task 4 lands.
 /// The one list every escape and every path check uses.
 pub(crate) fn is_dangerous_char(c: char) -> bool {
     c.is_control()
@@ -2010,7 +2010,7 @@ Binary files a/bin.png and b/bin.png differ\n";
         assert_eq!(spec_files_added(&changes), vec![SPEC_TEST.to_string()]);
     }
 
-    // ---- fix round 1: binding, symlinks, attributes, verdict ----
+    // ---- binding, symlinks, attributes, verdict ----
 
     fn spec_added(rel: &str) -> String {
         format!("crates/lil-spec-tests/{rel}")
@@ -2357,7 +2357,7 @@ Binary files a/bin.png and b/bin.png differ\n";
         assert!(v.needs_approval.is_empty(), "{v:?}");
     }
 
-    // ---- fix round 2: exact-case binding, case collisions, build scripts ----
+    // ---- exact-case binding, case collisions, build scripts ----
 
     #[test]
     fn case_variant_binary_does_not_bind_existing_name() {
@@ -2508,7 +2508,7 @@ Binary files a/bin.png and b/bin.png differ\n";
         );
     }
 
-    // ---- fix round 3: 8.3 aliases, new manifests, Unicode case folding ----
+    // ---- 8.3 aliases, new manifests, Unicode case folding ----
 
     fn alias_component(v: &Verdict) -> Vec<String> {
         v.needs_approval
@@ -2841,7 +2841,7 @@ Binary files a/bin.png and b/bin.png differ\n";
         }
     }
 
-    /// Task 28 (re-review m7): the other characters that hide or pad text.
+    /// The other characters that hide or pad text.
     #[test]
     fn hiding_and_padding_characters_are_dangerous_too() {
         for c in [

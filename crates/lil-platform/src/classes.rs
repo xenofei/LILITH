@@ -832,8 +832,8 @@ pub(crate) fn state(env: &Env, exe: &Path) -> HandlerState {
     handler_parts(env, exe).state()
 }
 
-/// Each key `writes` marks is marked before any other value is written under it or below it
-/// (review M4): `Err` names the first write that comes before its key's marker.
+/// Each key `writes` marks is marked before any other value is written under it or below it:
+/// `Err` names the first write that comes before its key's marker.
 #[cfg(test)]
 pub(crate) fn markers_come_first(writes: &[KeyWrite]) -> Result<(), String> {
     let marked: Vec<&str> = writes

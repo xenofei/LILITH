@@ -132,9 +132,9 @@ fn call_rejects_non_object_args_with_exit_2() {
     );
 }
 
-/// Checkpoint A walkthrough (ODD-2): an `app/*` name is sent as that method, so `lil call`
-/// gets the core's `caller.not_allowed` ("… is for LILITH apps only."), never `tool.unknown`;
-/// `app/confirmations.list`, which a script may call, lists.
+/// An `app/*` name is sent as that method, so `lil call` gets the core's `caller.not_allowed`
+/// ("… is for LILITH apps only."), never `tool.unknown`; `app/confirmations.list`, which a
+/// script may call, lists.
 #[test] // spec: ARCH-016, APP-043
 fn call_sends_an_app_name_as_that_method() {
     let env = TestEnv::new();
@@ -158,8 +158,8 @@ fn call_sends_an_app_name_as_that_method() {
     assert_eq!(stdout_json(&listed)["status"], "ok", "{listed:?}");
 }
 
-/// Review M-6: an `app/*` call takes no idempotency key, so `--idempotency-key` with one is a
-/// usage error (exit 2) before any core is involved, never a key dropped silently.
+/// An `app/*` call takes no idempotency key, so `--idempotency-key` with one is a usage error
+/// (exit 2) before any core is involved, never a key dropped silently.
 #[test] // spec: ARCH-016, APP-043
 fn call_refuses_an_idempotency_key_for_an_app_name() {
     let env = TestEnv::new();
@@ -266,8 +266,8 @@ fn events_since_from_another_instance_starts_at_zero() {
         "{line}"
     );
 
-    // Review L-2: the same instance keeps the cursors, so a script passing its own instance
-    // back gets only what came after them.
+    // The same instance keeps the cursors, so a script passing its own instance back gets only
+    // what came after them.
     let emit = env.lil(&["call", "test.emit", "{\"topic\":\"a\",\"data\":{\"n\":2}}"]);
     assert_eq!(emit.code, 0, "{emit:?}");
     let mut same = Spawned::new(env.lil_spawn(&[
@@ -580,10 +580,10 @@ fn a_registered_workspace_the_core_doesnt_serve_is_handled_by_where_it_came_from
     }
 }
 
-/// M-5: whatever stops the `cli` chain from naming a workspace the core can use (here a default
-/// whose folder is gone), `lil status` with a core running warns once and shows the status
-/// without a workspace, exit 0, so a skill's `lil status --no-start` still tells a running core;
-/// with no core, `--no-start` gives 3.
+/// Whatever stops the `cli` chain from naming a workspace the core can use (here a default whose
+/// folder is gone), `lil status` with a core running warns once and shows the status without a
+/// workspace, exit 0, so a skill's `lil status --no-start` still tells a running core; with no
+/// core, `--no-start` gives 3.
 #[test] // spec: ARCH-102, AI-109, ARCH-016
 fn status_with_an_unusable_default_still_tells_a_running_core() {
     let env = TestEnv::new();
@@ -615,9 +615,9 @@ fn status_with_an_unusable_default_still_tells_a_running_core() {
     assert_eq!(call.code, 2, "{call:?}");
 }
 
-/// N-3: `status` warns and shows the status without a workspace for a default the core refuses
-/// too, `workspace.unknown` or `workspace.unsupported`. A relative `default_workspace` names a
-/// folder from `lil`'s current folder (the TestEnv root) but not from the core's.
+/// `status` warns and shows the status without a workspace for a default the core refuses too,
+/// `workspace.unknown` or `workspace.unsupported`. A relative `default_workspace` names a folder
+/// from `lil`'s current folder (the TestEnv root) but not from the core's.
 #[test] // spec: ARCH-102, AI-109, ARCH-030
 fn status_with_a_default_the_core_refuses_still_tells_a_running_core() {
     let env = TestEnv::new();

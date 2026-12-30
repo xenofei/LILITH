@@ -288,7 +288,7 @@ fn another_copy_of_the_plugin_is_named_with_its_removal_steps_and_never_removed(
     );
 }
 
-#[test] // spec: ARCH-108; ruling P3-R28 (I7)
+#[test] // spec: ARCH-108; ruling P3-R28
 fn piped_answers_are_refused_outside_tests() {
     let env = TestEnv::new();
     // `LIL_TEST_DOCTOR_STDIN` other than `1`: the doctor reads answers only from a terminal.
@@ -315,7 +315,7 @@ fn piped_answers_are_refused_outside_tests() {
     );
 }
 
-#[test] // spec: AI-117; review M3
+#[test] // spec: AI-117
 fn a_lilith_marketplace_from_another_folder_is_a_problem_and_left_alone() {
     let env = TestEnv::new();
     let markets = json!([{"name": "lilith", "source": "directory",
@@ -338,7 +338,7 @@ fn a_lilith_marketplace_from_another_folder_is_a_problem_and_left_alone() {
     assert!(claude_log(&env).is_empty(), "{:?}", claude_log(&env));
 }
 
-#[test] // spec: AI-117; ruling P3-R28 (I6)
+#[test] // spec: AI-117; ruling P3-R28
 fn the_hooks_are_checked_to_run() {
     let env = TestEnv::new();
     let folder = ensure_built().dir.display().to_string();

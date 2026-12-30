@@ -502,7 +502,7 @@ pub fn classify(e: &io::Error) -> RetryClass {
 /// 5 (`ERROR_ACCESS_DENIED`) while any handle is open anywhere in its subtree, whatever that
 /// handle's share mode (MS-FSA 2.1.5.15.12): the index reading a file, Defender, Search or
 /// Explorer can hold one. So for a folder 5 is a [`RetryClass::SharingViolation`], retried
-/// under the store's budget (plan 2b ruling Q19). For a file, 5 stays `Other`: a real denial.
+/// under the store's budget. For a file, 5 stays `Other`: a real denial.
 pub fn classify_move(e: &io::Error, folder: bool) -> RetryClass {
     match e.raw_os_error() {
         Some(5) if folder => RetryClass::SharingViolation,
@@ -864,15 +864,15 @@ pub const HRESULT_NO_CLOUD_FILTER: i32 = ERROR_INVALID_FUNCTION.to_hresult().0;
 ///   `HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)` (1: no cloud filter on the volume);
 /// - any other failure is `false` on a remote volume or one that is neither NTFS nor ReFS (FAT
 ///   and exFAT sticks and SMB shares have no cloud filter), and an error on local NTFS or ReFS,
-///   the volumes where stable ids could otherwise be trusted (ruling Q4: unreadable volume
-///   facts mean no stable ids).
+///   the volumes where stable ids could otherwise be trusted (unreadable volume facts mean no
+///   stable ids).
 pub fn sync_root_from(cf: Result<(), i32>, fs_name: &str, remote: bool) -> io::Result<bool> {
     match cf {
         Ok(()) => Ok(true),
         // 390 is the documented "not under a sync root". 1 is what local NTFS returns when no
         // cloud filter is attached: observed for every system-volume path on the plan-2b test
-        // machine (2026-10-16). Plan 2b ruling Q3 maps both to `false`; any other failure on
-        // local NTFS (or ReFS, ruling Q4) stays an error.
+        // machine (2026-10-16). Both map to `false`; any other failure on local NTFS or ReFS
+        // stays an error.
         Err(hr) if hr == HRESULT_NOT_UNDER_SYNC_ROOT || hr == HRESULT_NO_CLOUD_FILTER => Ok(false),
         Err(_)
             if remote
@@ -1576,7 +1576,7 @@ mod tests {
                 "{label}"
             );
             let got = sync_root_from(Err(other), fs_name, remote);
-            // Ruling Q4: ReFS is treated like NTFS.
+            // ReFS is treated like NTFS.
             if (fs_name == "NTFS" || fs_name == "ReFS") && !remote {
                 assert!(got.is_err(), "{label}: {got:?}");
             } else {
@@ -1587,16 +1587,15 @@ mod tests {
         assert_eq!(HRESULT_NO_CLOUD_FILTER as u32, 0x8007_0001);
     }
 
-    /// Ruling Q3 (plan 2b): exactly two failure codes mean "not under a sync root" on local
-    /// NTFS, pinned by their raw HRESULT values so neither mapping can be dropped silently.
+    /// Exactly two failure codes mean "not under a sync root" on local NTFS, pinned by their raw
+    /// HRESULT values so neither mapping can be dropped silently.
     #[test] // spec: CORE-041, ARCH-089
     fn sync_root_not_under_codes_390_and_1_are_false_on_local_ntfs() {
         let not_under = 0x8007_0186_u32 as i32; // HRESULT_FROM_WIN32(390)
         let no_filter = 0x8007_0001_u32 as i32; // HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)
         assert!(!sync_root_from(Err(not_under), "NTFS", false).unwrap());
         assert!(!sync_root_from(Err(no_filter), "NTFS", false).unwrap());
-        // Neighbouring codes are not mapped: on local NTFS (and ReFS, ruling Q4) they stay
-        // errors.
+        // Neighbouring codes are not mapped: on local NTFS (and ReFS) they stay errors.
         for other in [0x8007_0002_u32, 0x8007_0032, 0x8007_0185, 0x8000_4005] {
             for fs_name in ["NTFS", "ReFS"] {
                 assert!(
@@ -1756,8 +1755,8 @@ mod tests {
         for code in [0, 2, 5, 87, 1178] {
             assert_eq!(class(code), RetryClass::Other, "{code}");
         }
-        // Error 5 is retried for a folder move only (ruling Q19); a file operation never
-        // retries it, and every other code classifies as `classify` says.
+        // Error 5 is retried for a folder move only; a file operation never retries it, and
+        // every other code classifies as `classify` says.
         let moving = |code, folder| classify_move(&io::Error::from_raw_os_error(code), folder);
         assert_eq!(moving(5, true), RetryClass::SharingViolation);
         assert_eq!(moving(5, false), RetryClass::Other);
@@ -1865,8 +1864,8 @@ mod tests {
         set_readonly(&to, false).unwrap();
     }
 
-    /// Review M-1: a sharing violation (32, 33) is tried again after each of
-    /// `COPY_SHARE_PAUSES`, and no more; any other error at once.
+    /// A sharing violation (32, 33) is tried again after each of `COPY_SHARE_PAUSES`, and no
+    /// more; any other error at once.
     #[test] // spec: ARCH-074
     fn a_sharing_violation_is_tried_again_a_bounded_number_of_times() {
         let mut tries = 0;
@@ -1899,11 +1898,11 @@ mod tests {
         assert_eq!((tries, err.raw_os_error()), (1, Some(5)));
     }
 
-    /// Review M-1: another program holds the fresh copy without write sharing (a scanner's
-    /// read handle), so neither the flush nor the removal can open it. After the bounded tries
-    /// the caller gets an error with no Windows code that names the copy left there: not a
-    /// sharing violation that `fs_retry` would try again (meeting the copy as an existing
-    /// target), and not a name clash.
+    /// Another program holds the fresh copy without write sharing (a scanner's read handle), so
+    /// neither the flush nor the removal can open it. After the bounded tries the caller gets an
+    /// error with no Windows code that names the copy left there: not a sharing violation that
+    /// `fs_retry` would try again (meeting the copy as an existing target), and not a name
+    /// clash.
     #[test] // spec: ARCH-074
     fn a_held_fresh_copy_is_named_as_left_there() {
         let dir = tempfile::tempdir().unwrap();

@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     /// One field the GPU doesn't support is unknown; it doesn't fail the sample, and other
-    /// errors still do (Task 5 review M4).
+    /// errors still do.
     #[test] // spec: CORE-059
     fn a_not_supported_field_is_unknown_not_an_error() {
         assert_eq!(supported::<u32>(Ok(7)).unwrap(), Some(7));
@@ -220,7 +220,7 @@ mod tests {
 
     /// A GeForce may answer NotSupported for any one of power, temperature, clocks and throttle
     /// reasons: each in turn leaves the sample whole (so the GPU is never read as lost), with
-    /// that field unknown (0, or `None` for power) and the others as read (Task 9 review I1).
+    /// that field unknown (0, or `None` for power) and the others as read.
     #[test] // spec: CORE-059
     fn any_one_unsupported_optional_field_leaves_the_sample_whole() {
         let id = ("GPU", "1.0");

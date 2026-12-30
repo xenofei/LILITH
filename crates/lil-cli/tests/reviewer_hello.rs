@@ -113,13 +113,13 @@ enum Answer {
     Cancel,
     Fail,
     /// Windows kept its window behind, and nobody brought it forward within the 120 s
-    /// (`lil_platform::hello::front_or_wait`, `ask_then`; Phase B ruling).
+    /// (`lil_platform::hello::front_or_wait`, `ask_then`).
     NeverBroughtForward,
     /// Nobody answered in time (`lil_platform::hello::wait_bounded`).
     TimedOut,
 }
 
-/// What the owner clicks in the LILITH window that asks before Windows Hello (fix round 2).
+/// What the owner clicks in the LILITH window that asks before Windows Hello.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Click {
     Accept,
@@ -140,7 +140,7 @@ struct FakeHello {
     /// Whether the key credential is there when `kek_remove` is asked (it reports that).
     credential_left: bool,
     face: RefCell<FaceSignIn>,
-    /// Face sign-in from the click on: turned on while the window waited (Phase B review m2).
+    /// Face sign-in from the click on: turned on while the window waited.
     face_after_click: Option<FaceSignIn>,
     /// What the window that owns each prompt showed.
     shown: RefCell<Vec<String>>,
@@ -553,8 +553,8 @@ fn approve_falls_back_to_the_passphrase_when_hello_is_cancelled_or_fails() {
     assert_eq!(events(&l).last().unwrap(), "passphrase:asked");
 }
 
-/// QA-088 (I1, Phase B ruling): a Merge window Windows keeps behind flashes and waits; never
-/// brought forward in time, it is a refusal, and the passphrase is not asked instead.
+/// QA-088: a Merge window Windows keeps behind flashes and waits; never brought forward in time,
+/// it is a refusal, and the passphrase is not asked instead.
 #[test] // spec: QA-088
 fn a_window_that_cannot_take_the_front_waits_and_then_refuses_without_the_passphrase() {
     let home = Home::with_key();
@@ -578,8 +578,8 @@ fn a_window_that_cannot_take_the_front_waits_and_then_refuses_without_the_passph
     assert!(said.contains("nothing was approved or merged"), "{said}");
 }
 
-/// QA-088 (I1): a prompt nobody answers in time makes Windows Hello unavailable: the
-/// passphrase prompt is used instead; with no terminal, nothing is unlocked.
+/// QA-088: a prompt nobody answers in time makes Windows Hello unavailable: the passphrase
+/// prompt is used instead; with no terminal, nothing is unlocked.
 #[test] // spec: QA-088
 fn an_unanswered_prompt_falls_back_or_refuses() {
     {
@@ -617,8 +617,8 @@ fn an_unanswered_prompt_falls_back_or_refuses() {
     }
 }
 
-/// P4a-R38 (I2): the window that owns the Windows Hello prompt shows the summary and the audit,
-/// as the authenticator's renderer made them, the agent's lines quoted.
+/// P4a-R38: the window that owns the Windows Hello prompt shows the summary and the audit, as
+/// the authenticator's renderer made them, the agent's lines quoted.
 #[test] // spec: QA-036, QA-088
 fn the_window_that_owns_the_prompt_shows_the_summary_and_the_audit() {
     let home = Home::with_key();
@@ -655,8 +655,8 @@ fn the_window_that_owns_the_prompt_shows_the_summary_and_the_audit() {
     );
 }
 
-/// Review m-1: a batch's passphrase prompt names what the batch merges, the PRs left after the
-/// checks before your authentication; the one-PR flow keeps the label it was given.
+/// A batch's passphrase prompt names what the batch merges, the PRs left after the checks before
+/// your authentication; the one-PR flow keeps the label it was given.
 #[test] // spec: QA-036
 fn a_batch_passphrase_prompt_names_the_prs_left() {
     let home = Home::with_key();
@@ -683,7 +683,7 @@ fn a_batch_passphrase_prompt_names_the_prs_left() {
     );
 }
 
-/// M9: the agent's summary and the audit can't pass for lil's own lines.
+/// The agent's summary and the audit can't pass for lil's own lines.
 #[test] // spec: QA-036
 fn the_agents_texts_are_quoted_so_they_cannot_imitate_lils_facts() {
     let text = presentation(
@@ -1052,7 +1052,7 @@ fn status_names_the_route_and_whether_the_key_is_hardware_held() {
     enroll_kek(&home, &FakeHello::new(&log()));
     let with_tpm = text(&home, &FakeHello::new(&l));
     assert!(with_tpm.contains("KEK"), "{with_tpm}");
-    // A TPM's presence doesn't prove this key is in it (Task 28 review, M1).
+    // A TPM's presence doesn't prove this key is in it.
     assert!(with_tpm.contains("hardware-held: probably"), "{with_tpm}");
     assert!(with_tpm.contains("TPM"), "{with_tpm}");
     let no_tpm = text(
@@ -1074,10 +1074,10 @@ fn status_names_the_route_and_whether_the_key_is_hardware_held() {
 }
 
 /// Owner decision 2026-10-24: Windows Hello unlocks the reviewer key only while face sign-in is
-/// off. On (Phase B review I1): at approve or merge time LILITH removes its enrolment (both
-/// files and the credential; the passphrase file stays), uses the passphrase and says how to
-/// re-enrol. Unknown: nothing is removed, the passphrase is used with a warning. `enroll`
-/// refuses before asking anything, and `status` shows it.
+/// off. On: at approve or merge time LILITH removes its enrolment (both files and the
+/// credential; the passphrase file stays), uses the passphrase and says how to re-enrol.
+/// Unknown: nothing is removed, the passphrase is used with a warning. `enroll` refuses before
+/// asking anything, and `status` shows it.
 #[test] // spec: QA-088
 fn windows_hello_is_used_only_while_face_sign_in_is_off() {
     for face in [FaceSignIn::On, FaceSignIn::Unknown("WinBio said no".into())] {
@@ -1151,9 +1151,9 @@ fn windows_hello_is_used_only_while_face_sign_in_is_off() {
     assert_eq!(events(&l), [format!("hello:kek_remove {CREDENTIAL}")]);
 }
 
-/// Phase B re-review N1: face sign-in on, but removing the credential fails. The passphrase is
-/// still used and the advice is to run `remove`; that `remove` then removes the credential left
-/// behind although both files are already gone.
+/// Face sign-in on, but removing the credential fails. The passphrase is still used and the
+/// advice is to run `remove`; that `remove` then removes the credential left behind although
+/// both files are already gone.
 #[test] // spec: QA-088
 fn a_credential_left_behind_by_a_failed_removal_is_removed_by_remove() {
     let home = Home::with_key();
@@ -1194,9 +1194,9 @@ fn a_credential_left_behind_by_a_failed_removal_is_removed_by_remove() {
     assert_eq!(events(&l), [format!("hello:kek_remove {CREDENTIAL}")]);
 }
 
-/// Phase B review m2: the face check runs again right before Windows Hello is raised. Face
-/// sign-in turned on while the window waited: the enrolment is removed, Windows Hello isn't
-/// raised, and the passphrase is asked.
+/// The face check runs again right before Windows Hello is raised. Face sign-in turned on while
+/// the window waited: the enrolment is removed, Windows Hello isn't raised, and the passphrase
+/// is asked.
 #[test] // spec: QA-088
 fn face_sign_in_is_checked_again_right_before_the_prompt() {
     let home = Home::with_key();
@@ -1233,8 +1233,8 @@ fn remove_deletes_the_hello_files_and_the_credential_and_keeps_the_passphrase_fi
     assert!(home.hello_files().is_empty());
     assert_eq!(events(&l), [format!("hello:kek_remove {CREDENTIAL}")]);
     assert_eq!(home.key_bytes(), before);
-    // Removing again is fine: the credential is still asked for (re-review N1), finds none,
-    // and nothing is reported.
+    // Removing again is fine: the credential is still asked for, finds none, and nothing is
+    // reported.
     let l = log();
     assert!(
         remove(&home.profile, &FakeHello::new(&l))
@@ -1243,7 +1243,7 @@ fn remove_deletes_the_hello_files_and_the_credential_and_keeps_the_passphrase_fi
     );
     assert_eq!(events(&l), [format!("hello:kek_remove {CREDENTIAL}")]);
 
-    // M5: a credential that can't be removed doesn't keep the files.
+    // A credential that can't be removed doesn't keep the files.
     let home = Home::with_key();
     let before = home.key_bytes();
     enroll_kek(&home, &FakeHello::new(&log()));
@@ -1257,7 +1257,7 @@ fn remove_deletes_the_hello_files_and_the_credential_and_keeps_the_passphrase_fi
     assert_eq!(home.key_bytes(), before);
 }
 
-/// M3: a new key from `reviewer-setup` takes the old enrolment's files with it.
+/// A new key from `reviewer-setup` takes the old enrolment's files with it.
 #[test] // spec: QA-088
 fn a_new_reviewer_key_discards_the_old_enrolment() {
     let home = Home::with_key();
@@ -1346,7 +1346,7 @@ fn merge_flow_shows_the_summary_and_the_audit_before_authenticating() {
         assert!(summary.contains("1234567"), "{summary}");
         assert!(summary.contains("README.md"), "{summary}");
         assert!(summary.contains("every-push"), "{summary}");
-        // Fix round 2: the title, author, base and head branch, as GitHub reports them.
+        // The title, author, base and head branch, as GitHub reports them.
         for detail in ["Add the thing", "an-agent", "main", "p4a-t28-hello"] {
             assert!(summary.contains(detail), "{detail}: {summary}");
         }
@@ -1363,7 +1363,7 @@ fn merge_flow_shows_the_summary_and_the_audit_before_authenticating() {
         );
         assert_eq!(e.last().unwrap(), "steps:merge");
         // The approval is posted on every merge, protected files or not (owner decision
-        // 2026-10-26), and a failed guard check is waited on after its re-run was asked for (M8).
+        // 2026-10-26), and a failed guard check is waited on after its re-run was asked for.
         assert!(e.contains(&"steps:post_approval 42".to_string()), "{e:?}");
         assert!(
             e.contains(&"steps:wait guard rerun=true".to_string()),
@@ -1497,9 +1497,9 @@ fn every_merge_posts_the_approval_of_the_head_you_authenticated() {
     }
 }
 
-/// Review round 1, I-3: an approval is a standing grant for its commit, so the flow asks for
-/// nothing while another required check has already failed. A failed guard check alone, and
-/// checks still running or not yet reported, don't stop it.
+/// An approval is a standing grant for its commit, so the flow asks for nothing while another
+/// required check has already failed. A failed guard check alone, and checks still running or
+/// not yet reported, don't stop it.
 #[test] // spec: QA-033, QA-036
 fn a_failed_check_stops_the_flow_before_anything_is_asked() {
     for alone in [false, true] {
@@ -1578,10 +1578,9 @@ fn a_bug_fix_lacking_its_trailers_stops_the_flow_before_anything_is_asked() {
     }
 }
 
-/// Review round 2, I-2: the approval comes at the last moment. Every other required check is
-/// waited on first, after your authentication; only once they are green is the approval posted
-/// and the guard check waited on. A failure or the wait running out before that posts nothing
-/// and withdraws nothing.
+/// The approval comes at the last moment. Every other required check is waited on first, after
+/// your authentication; only once they are green is the approval posted and the guard check
+/// waited on. A failure or the wait running out before that posts nothing and withdraws nothing.
 #[test] // spec: QA-033, QA-036
 fn the_approval_is_posted_only_after_the_other_checks_are_green() {
     for alone in [false, true] {
@@ -1671,8 +1670,8 @@ fn a_stop_during_the_wait_before_authentication_asks_nothing() {
     }
 }
 
-/// Review I-1: a Ctrl+C that comes during the second read, after the wait for CI, stops the flow
-/// before you are asked; the authenticator is never called.
+/// A Ctrl+C that comes during the second read, after the wait for CI, stops the flow before you
+/// are asked; the authenticator is never called.
 #[test] // spec: QA-033
 fn a_ctrl_c_during_the_second_read_never_asks() {
     for alone in [false, true] {
@@ -1768,9 +1767,9 @@ fn a_change_seen_after_the_wait_for_ci_asks_nothing() {
     }
 }
 
-/// Review M-5: you are asked only when the second read shows every other required check green.
-/// A check pending or unreported again sends the flow back to the wait (within what is left of
-/// its 100 minutes); a failure by then still stops it, asking nothing.
+/// You are asked only when the second read shows every other required check green. A check
+/// pending or unreported again sends the flow back to the wait (within what is left of its 100
+/// minutes); a failure by then still stops it, asking nothing.
 #[test] // spec: QA-033
 fn a_check_that_is_not_green_again_sends_the_flow_back_to_the_wait() {
     for alone in [false, true] {
@@ -1858,8 +1857,8 @@ fn the_authentication_shows_the_facts_read_after_the_wait() {
     assert!(!shown.contains("pending"), "{shown}");
 }
 
-/// Review round 2, M-1: a failed post (GitHub may have created the review and lost the answer)
-/// and a panic after the post both withdraw too; the panic still ends the flow.
+/// A failed post (GitHub may have created the review and lost the answer) and a panic after the
+/// post both withdraw too; the panic still ends the flow.
 #[test] // spec: QA-033, QA-036
 fn a_failed_post_or_a_panic_withdraws_the_approval_too() {
     let l = log();
@@ -1880,9 +1879,9 @@ fn a_failed_post_or_a_panic_withdraws_the_approval_too() {
     assert_eq!(events(&l).last().unwrap(), "steps:withdraw 1234567");
 }
 
-/// Review round 1, I-3: every exit that doesn't merge, once the approval is posted, withdraws
-/// it and says so: a CI failure or the wait running out, a gate refusal (a moved head), a failed
-/// merge call. A failed withdrawal says the approval still stands. A merge withdraws nothing.
+/// Every exit that doesn't merge, once the approval is posted, withdraws it and says so: a CI
+/// failure or the wait running out, a gate refusal (a moved head), a failed merge call. A failed
+/// withdrawal says the approval still stands. A merge withdraws nothing.
 #[test] // spec: QA-033, QA-036
 fn every_exit_without_a_merge_after_the_approval_withdraws_it() {
     type Setup = fn(&mut FakeSteps);
@@ -1975,10 +1974,10 @@ fn dev_merge_asks_for_authentication_on_every_merge() {
     }
 }
 
-/// Fix round 2: Windows Hello Face can complete a prompt with no deliberate act, so the LILITH
-/// window asks first ("Merge" / "Approve", or "Deny"). "Deny", closing the window or no choice in
-/// time refuses outright: Windows Hello is never raised, the passphrase is never asked, and
-/// nothing is approved or merged.
+/// Windows Hello Face can complete a prompt with no deliberate act, so the LILITH window asks
+/// first ("Merge" / "Approve", or "Deny"). "Deny", closing the window or no choice in time
+/// refuses outright: Windows Hello is never raised, the passphrase is never asked, and nothing
+/// is approved or merged.
 #[test] // spec: QA-036, QA-088
 fn deny_close_or_no_choice_refuses_and_never_raises_windows_hello() {
     for click in [Click::Deny, Click::Close, Click::Nothing] {
@@ -2051,8 +2050,8 @@ fn subject(pr: u64, head: &str) -> merge_flow::MergeSubject<'_> {
     }
 }
 
-/// Re-review m3 and n1: a long agent summary is cut, by lines and by characters, so it can't
-/// bury the audit; the cut is said in lil's own words, outside the agent's quote.
+/// A long agent summary is cut, by lines and by characters, so it can't bury the audit; the cut
+/// is said in lil's own words, outside the agent's quote.
 #[test] // spec: QA-036
 fn a_long_summary_is_cut_before_the_audit() {
     let shown = |summary: &str| {
@@ -2355,7 +2354,7 @@ fn a_pr_that_fails_before_authentication_is_left_out_and_the_rest_merge() {
             "{what}: {shown}"
         );
         assert!(!shown.contains("=== PR #102"), "{what}: {shown}");
-        // Review m-1: the passphrase prompt names only the PRs left.
+        // The passphrase prompt names only the PRs left.
         assert_eq!(
             *auth.batch_what.borrow(),
             ["merge PRs #101, #103"],
@@ -2394,8 +2393,8 @@ fn a_pr_that_changes_a_file_an_earlier_pr_changes_is_left_out() {
     assert!(!events(&l).contains(&"steps:post_approval 103".to_string()));
     assert_one_approval_at_a_time(&events(&l));
 
-    // Review I-1: PR 101 renames src/a.rs to src/b.rs, and the listing names both paths
-    // (`--no-renames`, tested in reviewer.rs); PR 102 edits src/a.rs, so it is left out.
+    // PR 101 renames src/a.rs to src/b.rs, and the listing names both paths (`--no-renames`,
+    // tested in reviewer.rs); PR 102 edits src/a.rs, so it is left out.
     let l = log();
     let auth = FakeAuth::new(&l, Ok(()));
     let mut steps = three(&l);
@@ -2420,8 +2419,8 @@ fn a_pr_that_changes_a_file_an_earlier_pr_changes_is_left_out() {
     }
     assert_eq!(outcomes[2], (103, merged(103)));
 
-    // Audit L-1: paths that differ only in letter case are one file on Windows, so PR 102,
-    // which adds Crates/x/A.rs after PR 101 added crates/x/a.rs, is left out.
+    // Paths that differ only in letter case are one file on Windows, so PR 102, which adds
+    // Crates/x/A.rs after PR 101 added crates/x/a.rs, is left out.
     let l = log();
     let auth = FakeAuth::new(&l, Ok(()));
     let mut steps = three(&l);
@@ -2446,9 +2445,9 @@ fn a_pr_that_changes_a_file_an_earlier_pr_changes_is_left_out() {
     }
     assert_eq!(outcomes[2], (103, merged(103)));
 
-    // Review I-2: a PR left out, however it was, claims no files: PR 103 changes a file of PR
-    // 101 (left out at the first read, during the wait or by a moved head) or of PR 102 (left
-    // out for its overlap with PR 101), and merges.
+    // A PR left out, however it was, claims no files: PR 103 changes a file of PR 101 (left out
+    // at the first read, during the wait or by a moved head) or of PR 102 (left out for its
+    // overlap with PR 101), and merges.
     type Setup = fn(&mut [FakeSteps]);
     let cases: [(&str, Setup); 4] = [
         ("a check that already failed", |s| {
@@ -2487,9 +2486,9 @@ fn a_pr_that_changes_a_file_an_earlier_pr_changes_is_left_out() {
     }
 }
 
-/// Audit L-4: before any PR's section, the header says, for each PR left, how many protected
-/// files it changes, from the lines its facts show, so a protected change deep in a long batch
-/// is named at the top. These lines are never cut.
+/// Before any PR's section, the header says, for each PR left, how many protected files it
+/// changes, from the lines its facts show, so a protected change deep in a long batch is named
+/// at the top. These lines are never cut.
 #[test] // spec: QA-036
 fn the_batch_header_says_which_prs_change_protected_files() {
     let l = log();
@@ -2523,10 +2522,10 @@ fn the_batch_header_says_which_prs_change_protected_files() {
     assert!(at < shown.find("=== PR #101").unwrap(), "{shown}");
 }
 
-/// Review m-2: a PR that changes which files are protected, or the merge guard's settings, is
-/// the last PR of its batch: once it merges, a later PR's protected changes may be more than you
-/// were shown, so every later PR is left out, to merge in a later batch, after rebasing. A PR
-/// that changes them but is left out itself ends nothing.
+/// A PR that changes which files are protected, or the merge guard's settings, is the last PR of
+/// its batch: once it merges, a later PR's protected changes may be more than you were shown, so
+/// every later PR is left out, to merge in a later batch, after rebasing. A PR that changes them
+/// but is left out itself ends nothing.
 #[test] // spec: QA-036
 fn a_pr_that_changes_the_guard_settings_is_the_last_of_its_batch() {
     for file in GUARD_SETTINGS {
@@ -2667,9 +2666,9 @@ fn a_panic_in_a_batch_withdraws_that_approval_and_stops() {
     assert_one_approval_at_a_time(&e);
 }
 
-/// Review m-3: a batch stopped by a panic tells every PR's outcome before the panic goes on.
-/// When the withdrawal itself didn't finish, it says the approval may still stand, and how to
-/// dismiss it, as the single flow does.
+/// A batch stopped by a panic tells every PR's outcome before the panic goes on. When the
+/// withdrawal itself didn't finish, it says the approval may still stand, and how to dismiss it,
+/// as the single flow does.
 #[test] // spec: QA-036
 fn a_panic_in_a_batch_reports_what_holds_of_the_approval() {
     let stopped = Outcome::NotApproved("lil stopped on an internal error at PR #102".into());
@@ -2737,7 +2736,7 @@ fn the_batch_gate_refuses_a_pr_or_a_head_outside_what_you_authenticated() {
             "you authenticated PR #101 at 0000101, PR #102 at 0000102, PR #103 at 0000103, not PR #102 at 0000000; nothing was merged",
         ),
         (
-            // Audit L-5 (MU-I): the whole head counts, not its first 7 digits.
+            // The whole head counts, not its first 7 digits.
             "a head sharing the shown head's first 7 digits",
             |s| s[1].merge_head = Some(format!("{}{}", &head_of(102)[..7], "f".repeat(33))),
             "not PR #102 at 0000102; nothing was merged",
@@ -2886,7 +2885,7 @@ fn a_batch_with_nothing_left_or_no_authentication_approves_nothing() {
     );
     assert!(!events(&l).contains(&"auth".to_string()));
 
-    // One PR left: the passphrase prompt names it alone (review m-1).
+    // One PR left: the passphrase prompt names it alone.
     let l = log();
     let auth = FakeAuth::new(&l, Ok(()));
     let mut steps = three(&l);
