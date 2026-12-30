@@ -148,14 +148,14 @@ fn first_node(graph: &Value) -> (String, String) {
 }
 
 /// Whether the run of `job` may go on: `false` when the fake restarted or the prompt was
-/// cancelled (then ended here, on the node `at`).
+/// cancelled (then ended here, on the node `at`, unless the test holds cancels back).
 fn still_running(st: &mut State, job: &Job, at: &(String, String)) -> bool {
     if st.generation != job.generation {
         return false;
     }
     match st.prompt(&job.id) {
         None => false,
-        Some(p) if p.cancel => {
+        Some(p) if p.cancel && !st.hold_cancels => {
             st.interrupt(&job.id, at.clone());
             false
         }

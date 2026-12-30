@@ -182,6 +182,31 @@ impl FakeComfy {
         self.shared.hang.notify_waiters();
     }
 
+    /// While on, there is no websocket: the open ones are closed and new ones are answered 503.
+    /// HTTP goes on.
+    pub fn refuse_ws(&self, on: bool) {
+        let mut st = self.shared.lock();
+        st.refuse_ws = on;
+        if on {
+            // Dropping the senders ends the connections.
+            st.clients.clear();
+        }
+    }
+
+    /// While on, a cancel of a running prompt is answered as usual and the prompt stays running
+    /// until this is turned off: ComfyUI in the middle of a long step. A prompt that waits after an
+    /// output ([`FakeComfy::hold_next_after`]) stops there, with that output made.
+    pub fn hold_cancels(&self, on: bool) {
+        self.shared.lock().hold_cancels = on;
+        self.shared.wake.notify_one();
+    }
+
+    /// While on, a prompt that ended has left `/queue` and is not in `/history` or
+    /// `/api/jobs/{id}` yet; its last events were sent.
+    pub fn hold_history(&self, on: bool) {
+        self.shared.lock().hold_history = on;
+    }
+
     /// The next `POST /queue {"delete"}` is carried out and answered, and then the fake stops
     /// answering as `how` says ([`Stall`]): what a withdrawal sees when ComfyUI takes its delete
     /// and then goes quiet. Undo it with [`FakeComfy::refuse_http`] or [`FakeComfy::hang_http`].

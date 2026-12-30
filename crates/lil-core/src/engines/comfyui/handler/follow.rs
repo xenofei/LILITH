@@ -11,9 +11,9 @@ use super::ending::{Ended, ended_from_history};
 use super::ingest::succeeded;
 use super::live::send_cancel;
 use super::run::PromptRun;
-use super::{Attempt, cancel_set};
+use super::{Attempt, Keep, cancel_set};
 use crate::engines::EngineClass;
-use crate::engines::comfyui::client::RemoteState;
+use crate::engines::comfyui::client::{ComfyError, RemoteState};
 use crate::engines::comfyui::ws::{ComfyEvent, ComfySocket, MAX_PREVIEW_BYTES};
 use crate::jobs::{JobFailure, Substatus, cancelled_error};
 
@@ -23,8 +23,11 @@ pub(super) const POLL_EVERY: Duration = Duration::from_secs(2);
 /// How long a still-connected websocket must stay open after its prompt disappeared for the
 /// disappearance to count as an outside cancel rather than a restart.
 const RESTART_GRACE: Duration = Duration::from_secs(1);
-/// How long a cancelled job waits for ComfyUI to drop its prompt.
+/// How long a job told to end waits for ComfyUI to drop its prompt.
 const CANCEL_WAIT: Duration = Duration::from_secs(10);
+/// How long a cancelled job that keeps what was made waits for it: ComfyUI looks for a cancel only
+/// between two steps, and gives the prompt's outputs only once it has stopped.
+const KEPT_CANCEL_WAIT: Duration = Duration::from_secs(60);
 
 /// The phase of a node of class type `class` (Appendix G "Phase"), the first match winning:
 /// `Loader` → `loading_models`; `TextEncode` → `encoding`; `Sampler` → `sampling`; `Decode` →
@@ -81,7 +84,8 @@ impl Attempt<'_> {
                     }
                 },
                 _ = poll.tick() => match self.client.state(prompt_id).await {
-                    Ok(RemoteState::Queued | RemoteState::Running) => {
+                    Ok(state @ (RemoteState::Queued | RemoteState::Running)) => {
+                        self.ran |= state == RemoteState::Running;
                         silent = false;
                         if socket.is_none() {
                             socket = self.client.connect_ws().await.ok();
@@ -121,6 +125,8 @@ impl Attempt<'_> {
                 () = cancel_set(&mut cancel) => {}
             }
         };
+        // With no websocket it may have run between two looks.
+        self.ran |= socket.is_none();
         self.ended(prompt_id, ended).await
     }
 
@@ -220,10 +226,20 @@ impl Attempt<'_> {
         None
     }
 
+    /// How long the attempt, told to end, waits for ComfyUI to drop its prompt. One that gives way
+    /// or is paused keeps nothing, so it waits no longer than any other.
+    fn stop_wait(&self) -> Duration {
+        if self.keep == Keep::WhatWasMade && self.job.cancelling() {
+            KEPT_CANCEL_WAIT
+        } else {
+            CANCEL_WAIT
+        }
+    }
+
     /// The job was cancelled: the per-job cancel is (being) sent by `cancel_in_engine`; the
     /// attempt ends once ComfyUI no longer has the prompt queued or running, or after
-    /// [`CANCEL_WAIT`]. A cancel that came after the last output finds a prompt that worked: a job
-    /// that keeps what was made ends with it.
+    /// [`Attempt::stop_wait`]. A cancel that came after the last output finds a prompt that worked:
+    /// a job that keeps what was made ends with it.
     async fn cancel_wait(
         &mut self,
         prompt_id: &str,
@@ -232,8 +248,16 @@ impl Attempt<'_> {
         // `cancel_in_engine` sends it; should it have come before the prompt was known, it is
         // sent here, still once.
         send_cancel(&self.live, &self.client, self.job.id.as_str()).await;
-        let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
+        let began = tokio::time::Instant::now();
+        // Whether ComfyUI has let the prompt go.
+        let mut let_go = false;
         loop {
+            // A core that stops keeps nothing.
+            if self.keep == Keep::WhatWasMade && self.shut() {
+                break;
+            }
+            // Read each time: a job that gives way may be cancelled meanwhile.
+            let wait = self.stop_wait();
             tokio::select! {
                 event = next_event(&mut socket) => match event {
                     None => socket = None,
@@ -244,26 +268,35 @@ impl Attempt<'_> {
                                 | ComfyEvent::Error { .. }
                                 | ComfyEvent::Interrupted { .. })
                         {
+                            let_go = true;
                             break;
                         }
                     }
                 },
                 () = tokio::time::sleep(Duration::from_millis(250)) => {
-                    if !matches!(
-                        self.client.state(prompt_id).await,
-                        Ok(RemoteState::Queued | RemoteState::Running)
-                    ) {
-                        break;
+                    match self.client.state(prompt_id).await {
+                        Ok(RemoteState::Queued) => {}
+                        Ok(RemoteState::Running) => self.ran = true,
+                        Ok(RemoteState::Done(_) | RemoteState::Cancelled | RemoteState::Gone) => {
+                            let_go = true;
+                            break;
+                        }
+                        // Busy with a step, it may miss one answer. With no connection it is gone,
+                        // and the history with it.
+                        Err(e) if wait > CANCEL_WAIT && !matches!(e, ComfyError::Refused(_)) => {}
+                        Err(_) => break,
                     }
                 }
-                () = tokio::time::sleep_until(deadline) => {
+                () = tokio::time::sleep_until(began + wait) => {
                     tracing::warn!(prompt_id, "ComfyUI still has the cancelled job's prompt");
                     break;
                 }
             }
         }
         let failure = JobFailure::Final(cancelled_error(&self.job.trace_id));
-        let stopped = self.stopped(prompt_id, &failure).await;
+        // With no websocket it may have run between two looks.
+        self.ran |= socket.is_none();
+        let stopped = self.stopped(prompt_id, &failure, let_go).await;
         if let Some(stopped) = &stopped
             && succeeded(&stopped.history)
         {

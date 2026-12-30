@@ -128,6 +128,10 @@ async fn handle(
         released.await;
     }
     let response = match (&method, segments.as_slice()) {
+        (&Method::GET, ["ws"]) if shared.lock().refuse_ws => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"error": "the fake ComfyUI takes no websocket"}),
+        ),
         (&Method::GET, ["ws"]) => upgrade_ws(&shared, &mut req, &query),
         (&Method::GET, ["system_stats"]) => {
             let argv = shared
@@ -163,7 +167,11 @@ async fn handle(
         (&Method::POST, ["api", "jobs", "cancel"]) => cancel_batch(&shared, &bytes),
         (&Method::GET, ["api", "jobs", id]) => {
             let st = shared.lock();
-            match st.prompt(id) {
+            // ComfyUI knows a finished job from its history.
+            let found = st
+                .prompt(id)
+                .filter(|p| !p.finished() || st.in_history(id).is_some());
+            match found {
                 Some(p) => {
                     let mut job = p.job(true);
                     if let (true, Some(fields)) = (p.finished(), job.as_object_mut()) {
@@ -183,7 +191,7 @@ async fn handle(
             let all: Map<String, Value> = st
                 .prompts
                 .iter()
-                .filter(|p| p.finished())
+                .filter(|p| st.in_history(&p.id).is_some())
                 .map(|p| (p.id.clone(), p.history()))
                 .collect();
             json_response(StatusCode::OK, &Value::Object(all))
@@ -191,8 +199,7 @@ async fn handle(
         (&Method::GET, ["history", id]) => {
             let st = shared.lock();
             let one: Map<String, Value> = st
-                .prompt(id)
-                .filter(|p| p.finished())
+                .in_history(id)
                 .map(|p| (p.id.clone(), p.history()))
                 .into_iter()
                 .collect();

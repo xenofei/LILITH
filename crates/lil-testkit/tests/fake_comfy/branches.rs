@@ -274,6 +274,53 @@ fn a_stopped_prompt_keeps_the_outputs_it_made() {
 }
 
 #[test] // spec: QA-066
+fn a_cancel_and_the_history_after_it_come_late_when_held() {
+    let fake = FakeComfy::start();
+    let id = uuid(61);
+    fake.hold_next_after(1);
+    fake.hold_cancels(true);
+    fake.hold_history(true);
+    post(&fake, &id, &pictures(&[1, 2]));
+    wait_until("the first output is saved", || {
+        get(&fake, &format!("/api/jobs/{id}"))["outputs_count"] == 1
+    });
+    let (_, answer) = http(fake.port(), "POST", &format!("/api/jobs/{id}/cancel"), None);
+    assert_eq!(answer, json!({"cancelled": true}));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(queue_ids(&fake), (vec![id.clone()], vec![]), "it runs on");
+
+    fake.hold_cancels(false);
+    wait_until("it left the queue", || queue_ids(&fake).0.is_empty());
+    assert_eq!(get(&fake, &format!("/history/{id}")), json!({}));
+    assert_eq!(get(&fake, "/history"), json!({}));
+    let (status, _) = http(fake.port(), "GET", &format!("/api/jobs/{id}"), None);
+    assert_eq!(status, 404);
+
+    fake.hold_history(false);
+    let entry = ended(&fake, &id);
+    assert_eq!(entry["outputs"].as_object().unwrap().len(), 1, "{entry}");
+}
+
+#[test] // spec: QA-066
+fn the_websocket_can_be_taken_away() {
+    let fake = FakeComfy::start();
+    let mut ws = Ws::connect(&fake, "suite");
+    fake.refuse_ws(true);
+    let Ws { rt, stream } = &mut ws;
+    rt.block_on(async {
+        let end = async { while let Some(Ok(_)) = stream.next().await {} };
+        tokio::time::timeout(DEADLINE, end)
+            .await
+            .expect("the connection ends");
+    });
+    let (status, _) = http(fake.port(), "GET", "/ws?clientId=suite", None);
+    assert_eq!(status, 503);
+    get(&fake, "/queue");
+    fake.refuse_ws(false);
+    Ws::connect(&fake, "suite");
+}
+
+#[test] // spec: QA-066
 fn the_classes_that_make_pictures_are_served_once_set() {
     let fake = FakeComfy::start();
     fake.set_object_info(node_classes::for_pictures(&ModelFiles {

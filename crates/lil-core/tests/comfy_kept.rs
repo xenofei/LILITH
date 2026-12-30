@@ -1,7 +1,8 @@
 //! One ComfyUI prompt run by a job kind of its own (`run_prompt`, `cancel_prompt`), which keeps
 //! what was made before the prompt was stopped (`Keep::WhatWasMade`): a cancel, an error that
 //! ends the job, one that is retried first, giving way, a pause; what earlier attempts left in
-//! ComfyUI's folder; and the models such a job's environment record names.
+//! ComfyUI's folder; and the models such a job's environment record names. How long a job waits for
+//! ComfyUI to stop is in `comfy_kept/stops.rs`.
 //!
 //! Each test drives the jobs and the engines in process against the in-process `FakeComfy`, as
 //! `comfy_client.rs` does; wall-clock durations are failure deadlines and poll pauses only.
@@ -35,6 +36,9 @@ use lil_protocol::{CallerKind, ErrorBody, RetryPolicy};
 use lil_testkit::{FakeClock, FakeComfy, FakeFailure, SeqIds, TestEnv};
 use serde_json::{Value, json};
 
+#[path = "comfy_kept/stops.rs"]
+mod stops;
+
 /// How long a test waits for something before it fails (never a pass condition).
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Pause between polls of a state that changes on its own.
@@ -53,11 +57,14 @@ struct Ran {
 /// The attempts of the kept jobs, in order; `None` for one that ended without a result.
 type Attempts = Arc<Mutex<Vec<Option<Ran>>>>;
 
-/// Runs the prompt of its arguments and keeps what was made. Its arguments are `{graph}`, or
-/// `{models}` with no graph in them: it then makes one of its own.
+/// Runs the prompt of its arguments and keeps what was made. Its arguments are `{graph}`, with
+/// `input` too when that node of the graph gets a file of the job's cache folder; or `{models}`
+/// with no graph in them: it then makes one of its own.
 struct Kept {
     engines: Weak<Engines>,
     attempts: Attempts,
+    /// The folder of the jobs' cache folders.
+    jobs_cache: PathBuf,
 }
 
 impl JobHandler for Kept {
@@ -68,9 +75,16 @@ impl JobHandler for Kept {
     fn run<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, Result<JobDone, JobFailure>> {
         Box::pin(async move {
             let graph = job.spec.args.get("graph").cloned();
-            let args: PromptArgs =
-                serde_json::from_value(json!({"graph": graph.unwrap_or_else(|| saves(1))}))
-                    .unwrap();
+            let inputs = job.spec.args.get("input").map(|node| {
+                let path = self.jobs_cache.join(job.id.as_str()).join("input.png");
+                lil_testkit::files::write_file(&path, b"an input");
+                json!({"node": node, "input": "image", "path": path})
+            });
+            let args: PromptArgs = serde_json::from_value(json!({
+                "graph": graph.unwrap_or_else(|| saves(1)),
+                "inputs": inputs.into_iter().collect::<Vec<Value>>(),
+            }))
+            .unwrap();
             let run = run_prompt(&self.engines, job, args, Keep::WhatWasMade).await;
             let seen = run.as_ref().ok().map(|run| Ran {
                 files: run.files.clone(),
@@ -156,6 +170,7 @@ impl Rig {
         jobs.register(Arc::new(Kept {
             engines: Arc::downgrade(&engines),
             attempts: attempts.clone(),
+            jobs_cache: env.env.local_dir().join("cache").join("jobs"),
         }));
         Rig {
             jobs,

@@ -22,7 +22,8 @@ pub enum Keep {
     /// says why it stopped ([`PromptRun::stopped`]); with none, the attempt ends with its error.
     /// An attempt that ends for another reason (the job gives way or is paused, the error is
     /// retried, ComfyUI lost the prompt) keeps nothing. Once the job ends, what its earlier
-    /// attempts left in ComfyUI's output folder is removed.
+    /// attempts left in ComfyUI's output folder is removed. ComfyUI gives the outputs once it has
+    /// stopped, so a cancelled job waits up to a minute for that.
     WhatWasMade,
 }
 
@@ -55,19 +56,21 @@ impl Attempt<'_> {
     }
 
     /// The end of a prompt that `failure` stopped, when the job ends with it, keeps what was made
-    /// and ComfyUI has a history of the prompt. One that never ran has none, and isn't waited
-    /// for.
+    /// and ComfyUI has a history of the prompt. It is waited for only when ComfyUI has let the
+    /// prompt go (`let_go`) and the prompt may have run: one that never ran has none, and made
+    /// nothing.
     pub(super) async fn stopped(
         &mut self,
         prompt_id: &str,
         failure: &JobFailure,
+        let_go: bool,
     ) -> Option<Stopped> {
         let error = self.ends_with(failure)?;
-        let history = if self.ran {
+        let history = if self.ran && let_go {
             self.wait_history(prompt_id).await.ok()?
         } else {
             let history = self.client.history(prompt_id).await.ok()?;
-            if history.is_none() {
+            if history.is_none() && let_go {
                 self.listed = Some(HashSet::new());
             }
             history?

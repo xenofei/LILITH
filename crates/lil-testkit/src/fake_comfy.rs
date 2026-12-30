@@ -42,6 +42,8 @@
 //! **Stopping.** A prompt that is cancelled or fails keeps the outputs it had saved, in its
 //! `/history` entry too. [`FakeComfy::hold_next_after`] keeps a prompt waiting after an output,
 //! for a cancel at a known point; [`FakeComfy::fail_next_after`] lets it fail there.
+//! [`FakeComfy::hold_cancels`] makes a cancel take its time, and [`FakeComfy::hold_history`] the
+//! history of a prompt that ended.
 //!
 //! Prompts are never real work: no time passes in the fake except what the scheduling of its
 //! own task takes.

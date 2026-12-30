@@ -224,9 +224,9 @@ struct Attempt<'a> {
     graph: Value,
     /// What becomes of the outputs made before the prompt was stopped.
     keep: Keep,
-    /// ComfyUI said something of the prompt's run: it has `/history` once it ended.
+    /// The prompt ran, or may have run unseen: ComfyUI has `/history` of it once it ended.
     ran: bool,
-    /// The files the prompt's `/history` lists, once it was read.
+    /// The files the prompt's `/history` lists, once it was read; none for a prompt that never ran.
     listed: Option<HashSet<String>>,
 }
 

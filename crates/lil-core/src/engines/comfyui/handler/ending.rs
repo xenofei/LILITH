@@ -132,7 +132,7 @@ impl Attempt<'_> {
                 ))
             }
         };
-        let stopped = self.stopped(prompt_id, &failure).await;
+        let stopped = self.stopped(prompt_id, &failure, true).await;
         self.keep_made(prompt_id, failure, stopped).await
     }
 

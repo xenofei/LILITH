@@ -50,6 +50,9 @@ pub(super) struct State {
     pub(super) refuse_http: bool,
     pub(super) hold_uploads: bool,
     pub(super) hang_http: bool,
+    pub(super) refuse_ws: bool,
+    pub(super) hold_cancels: bool,
+    pub(super) hold_history: bool,
     pub(super) stall_after_delete: Option<Stall>,
     pub(super) drop_after_accept: bool,
     pub(super) restart_after: Option<u32>,
@@ -78,6 +81,12 @@ impl State {
 
     pub(super) fn prompt(&self, id: &str) -> Option<&Prompt> {
         self.prompts.iter().find(|p| p.id == id)
+    }
+
+    /// The finished prompt `id`, once `/history` has it.
+    pub(super) fn in_history(&self, id: &str) -> Option<&Prompt> {
+        self.prompt(id)
+            .filter(|p| p.finished() && !self.hold_history)
     }
 
     /// A canonical lowercase UUID no prompt of this fake has.
