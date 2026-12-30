@@ -62,7 +62,7 @@
 //! snapshot likewise, and the emptied folder is removed; anything that can't go back stays in
 //! the sealing folder, which is then an orphan. A half-filled `v<version>/` never exists.
 //! Those removals are hard deletes of the core's own just-written duplicates (CORE-110; the
-//! `crates/lil-core/tests/trash.rs` scan allows them here).
+//! `crates/lil-core/tests/trash/hard_deletes.rs` scan allows them here).
 //!
 //! The caller passes its guard of the asset's version lock, and a seal under any other lock
 //! is refused.

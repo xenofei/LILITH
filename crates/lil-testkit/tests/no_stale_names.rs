@@ -150,7 +150,7 @@ const ALLOW: &[Allow] = &[
     },
     // Plan 3, Global Constraints "Old names", the Task 1 `trash.rs` row and the Task 3 row.
     Allow {
-        globs: &["crates/lil-core/tests/trash.rs"],
+        globs: &["crates/lil-core/tests/trash/restore.rs"],
         lines_with: &["\".worldwright\""],
         why: "tests that `.worldwright\\` stays reserved, by its literal name",
         until: "kept: `.worldwright\\` stays reserved (no planned end)",
