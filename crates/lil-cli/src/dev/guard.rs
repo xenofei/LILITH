@@ -180,7 +180,7 @@ impl Protected {
     }
 }
 
-/// Added and removed lines of one file, across all its hunks.
+/// The added and removed lines of one hunk: with `-U0`, lines that stand together in the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hunk {
     pub path: String,
@@ -592,6 +592,33 @@ fn is_test_path(path: &str) -> bool {
         || file.ends_with("_tests.rs")
 }
 
+/// Whether a line holds code that says something: a letter or a digit, outside a `//` comment.
+fn is_telling(line: &str) -> bool {
+    !line.trim_start().starts_with("//") && line.contains(char::is_alphanumeric)
+}
+
+/// A line without a `pub` or `pub(…)` at its start.
+fn without_visibility(line: &str) -> &str {
+    let Some(rest) = line.strip_prefix("pub") else {
+        return line;
+    };
+    let to = rest.strip_prefix('(').and_then(|r| r.split_once(')'));
+    to.map_or(rest, |(_, rest)| rest)
+        .strip_prefix(' ')
+        .unwrap_or(line)
+}
+
+/// What stands before and after a line ([`neighbours`]).
+type Beside<'a> = [Option<&'a str>; 2];
+
+/// The next telling lines before and after line `i` of a hunk's added or removed lines, without
+/// their visibility, which a move into a module changes.
+fn neighbours(lines: &[String], i: usize) -> Beside<'_> {
+    let before = lines[..i].iter().rev().find(|l| is_telling(l));
+    let after = lines[i + 1..].iter().find(|l| is_telling(l));
+    [before, after].map(|l| l.map(|l| without_visibility(l.trim())))
+}
+
 /// The names of some tests by what `key` says of each.
 fn names_by<'t, T: 't, K: Ord>(
     tests: &'t [T],
@@ -607,7 +634,8 @@ fn names_by<'t, T: 't, K: Ord>(
 
 /// The warnings of a change, and what only moved. The tests are compared as whole functions
 /// ([`compared`]); sleeps, retries and lint suppressions are looked for in the added lines of
-/// `.rs` files, where a line counts as moved when the same line left another file, one for one.
+/// `.rs` files, where a line isn't new when the same line left a hunk, one for one, and the next
+/// telling line before or after it is the same in both; it moved when that was in another file.
 fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
     let mut out = Vec::new();
     for t in &tests.removed {
@@ -680,23 +708,21 @@ fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
         })
         .map(|h| normalize_path(&h.path))
         .collect();
-    // The files each line left, once per time it did.
-    let mut left: HashMap<&str, Vec<String>> = HashMap::new();
+    // The files each line left and what stood beside it there, once per time it did.
+    let mut left: HashMap<&str, Vec<(String, Beside)>> = HashMap::new();
     for h in hunks.iter().filter(|h| is_rs(h)) {
-        for line in &h.removed {
+        for (i, line) in h.removed.iter().enumerate() {
             left.entry(line.trim())
                 .or_default()
-                .push(normalize_path(&h.path));
+                .push((normalize_path(&h.path), neighbours(&h.removed, i)));
         }
     }
+    out.extend(removed_event_kinds(hunks));
 
     for h in hunks.iter().filter(|h| is_rs(h)) {
         let path = normalize_path(&h.path);
         let test_file = is_test_path(&path) || mod_tests_files.contains(&path);
-        if path == EVENT_KINDS_FILE {
-            out.extend(removed_event_kinds(h));
-        }
-        for line in &h.added {
+        for (i, line) in h.added.iter().enumerate() {
             let s = squash(line);
             let trimmed = line.trim().to_string();
             let mut found = Vec::new();
@@ -719,14 +745,17 @@ fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
             if found.is_empty() {
                 continue;
             }
-            let from = left.get_mut(trimmed.as_str()).and_then(|files| {
-                let other = files.iter().position(|f| *f != path)?;
-                Some(files.swap_remove(other))
+            let beside = neighbours(&h.added, i);
+            let from = left.get_mut(trimmed.as_str()).and_then(|places| {
+                let same = places.iter().position(|(_, there)| {
+                    let mut pairs = beside.iter().zip(there);
+                    pairs.any(|(here, there)| here.is_some() && here == there)
+                })?;
+                Some(places.swap_remove(same).0)
             });
-            if from.is_some() {
-                moved.lines += 1;
-            } else {
-                out.extend(found);
+            match from {
+                Some(from) => moved.lines += usize::from(from != path),
+                None => out.extend(found),
             }
         }
     }
@@ -735,10 +764,14 @@ fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
 
 /// The rows `("<topic>", "<kind>"),` that left the list of every event kind ever declared and
 /// didn't come back at another place in it.
-fn removed_event_kinds(h: &Hunk) -> Vec<Warning> {
-    let mut added: Vec<&str> = h.added.iter().map(|l| l.trim()).collect();
+fn removed_event_kinds(hunks: &[Hunk]) -> Vec<Warning> {
+    let in_list = || {
+        let is_it = |h: &&Hunk| normalize_path(&h.path) == EVENT_KINDS_FILE;
+        hunks.iter().filter(is_it)
+    };
+    let mut added: Vec<&str> = in_list().flat_map(|h| &h.added).map(|l| l.trim()).collect();
     let mut out = Vec::new();
-    for row in h.removed.iter().map(|l| l.trim()) {
+    for row in in_list().flat_map(|h| &h.removed).map(|l| l.trim()) {
         if !(row.starts_with("(\"") && row.ends_with("),") && row.matches(',').count() == 2) {
             continue;
         }
@@ -895,7 +928,7 @@ fn header_path(rest: &str) -> Option<String> {
     Some(normalize_path(p))
 }
 
-/// Parses `git diff -U0 --src-prefix=a/ --dst-prefix=b/` output into one [`Hunk`] per file.
+/// Parses `git diff -U0 --src-prefix=a/ --dst-prefix=b/` output into its [`Hunk`]s.
 /// Header lines are only recognised before a file's first `@@`; after that, a line starting
 /// with `---` or `+++` is content. `\ No newline at end of file` markers are skipped. Files
 /// with no text changes (pure renames, mode changes, binaries) produce no hunk.
@@ -903,7 +936,7 @@ fn parse_diff(text: &str) -> Vec<Hunk> {
     let mut out: Vec<Hunk> = Vec::new();
     let mut in_hunk = false;
     let mut minus: Option<String> = None;
-    let mut cur: Option<usize> = None;
+    let mut cur: Option<String> = None;
 
     for line in text.lines() {
         if line.starts_with("diff --git ") {
@@ -912,33 +945,26 @@ fn parse_diff(text: &str) -> Vec<Hunk> {
             cur = None;
             continue;
         }
-        if !in_hunk {
-            if let Some(rest) = line.strip_prefix("--- ") {
-                minus = header_path(rest);
-            } else if let Some(rest) = line.strip_prefix("+++ ") {
-                if let Some(path) = header_path(rest).or_else(|| minus.take()) {
-                    cur = Some(match out.iter().position(|h| h.path == path) {
-                        Some(i) => i,
-                        None => {
-                            out.push(Hunk {
-                                path,
-                                added: Vec::new(),
-                                removed: Vec::new(),
-                            });
-                            out.len() - 1
-                        }
-                    });
-                }
-            } else if line.starts_with("@@") {
-                in_hunk = true;
+        if !in_hunk && let Some(rest) = line.strip_prefix("--- ") {
+            minus = header_path(rest);
+        } else if !in_hunk && let Some(rest) = line.strip_prefix("+++ ") {
+            cur = header_path(rest).or_else(|| minus.take());
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+            out.extend(cur.clone().map(|path| Hunk {
+                path,
+                added: Vec::new(),
+                removed: Vec::new(),
+            }));
+        } else if in_hunk
+            && cur.is_some()
+            && let Some(h) = out.last_mut()
+        {
+            if let Some(l) = line.strip_prefix('+') {
+                h.added.push(l.to_string());
+            } else if let Some(l) = line.strip_prefix('-') {
+                h.removed.push(l.to_string());
             }
-            continue;
-        }
-        let Some(i) = cur else { continue };
-        if let Some(l) = line.strip_prefix('+') {
-            out[i].added.push(l.to_string());
-        } else if let Some(l) = line.strip_prefix('-') {
-            out[i].removed.push(l.to_string());
         }
     }
     out.retain(|h| !h.added.is_empty() || !h.removed.is_empty());
@@ -947,7 +973,7 @@ fn parse_diff(text: &str) -> Vec<Hunk> {
 
 /// Files changed on `head` since its merge-base with `base` (`git diff base...head`), with
 /// renames detected (`-M`, and `-l0`: no limit, which is otherwise a setting of the PC) and file
-/// modes read from `--raw`, plus the added and removed text lines per file (`-U0 -a`). Prefer
+/// modes read from `--raw`, plus the added and removed text lines per hunk (`-U0 -a`). Prefer
 /// [`verdict`], which pins the revisions first.
 pub(crate) fn collect_changes(
     repo: &Path,
@@ -1638,6 +1664,62 @@ mod tests {
         );
     }
 
+    #[test] // spec: QA-021
+    fn an_equal_line_that_left_another_file_hides_no_new_one() {
+        let of = |removed: &[&[&str]], added: &[&[&str]]| {
+            let from = removed.iter().map(|lines| hunk("src/a.rs", &[], lines));
+            let to = added.iter().map(|lines| hunk("tests/b.rs", lines, &[]));
+            let hunks: Vec<Hunk> = from.chain(to).collect();
+            let v = evaluate(&protected(), &[], &hunks, &Compared::default(), &[], &[]);
+            (v.moved.lines, v.warnings.len())
+        };
+        let gone: &[&str] = &["", "#[allow(dead_code)]", "fn gone() {}", "}"];
+        // The line after it, or the one before it, came along; comments and blank lines between
+        // them don't matter.
+        let moved = ["#[allow(dead_code)]", "", "// Why.", "    fn gone() {}"];
+        assert_eq!(of(&[gone], &[&moved]), (1, 0));
+        assert_eq!(
+            of(
+                &[&["one();", "sleep(TICK);", "two();"]],
+                &[&["one();", "sleep(TICK);"]]
+            ),
+            (1, 0)
+        );
+        // Another item, only a brace beside both, and the right line in another hunk.
+        assert_eq!(
+            of(&[gone], &[&["#[allow(dead_code)]", "fn new() {}"]]),
+            (0, 1)
+        );
+        assert_eq!(
+            of(
+                &[&["one();", "sleep(TICK);", "}"]],
+                &[&["two();", "sleep(TICK);", "}"]]
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            of(&[gone], &[&["#[allow(dead_code)]"], &["fn gone() {}"]]),
+            (0, 1)
+        );
+        // What a split makes of the line beside it: the module's parent may see it now.
+        assert_eq!(
+            of(
+                &[gone],
+                &[&["#[allow(dead_code)]", "pub(super) fn gone() {}"]]
+            ),
+            (1, 0)
+        );
+        // A line that only changed its place in its own file is neither new nor moved.
+        let hunks = [
+            hunk("tests/b.rs", &[], gone),
+            hunk("tests/b.rs", &moved, &[]),
+        ];
+        let v = evaluate(&protected(), &[], &hunks, &Compared::default(), &[], &[]);
+        assert_eq!((v.moved.lines, v.warnings), (0, vec![]));
+        // One for one.
+        assert_eq!(of(&[gone], &[&moved, &moved]), (1, 1));
+    }
+
     #[test]
     fn sleep_and_retry_only_warn_in_test_files() {
         let src = hunk(
@@ -1814,12 +1896,13 @@ Binary files a/bin.png and b/bin.png differ\n";
             vec![
                 Hunk {
                     path: "src/a.rs".into(),
-                    added: vec![
-                        "    #[ignore]".into(),
-                        "    let y = 1;".into(),
-                        "++ also looks like a header".into()
-                    ],
-                    removed: vec!["    #[test]".into(), "-- a SQL-style comment".into()],
+                    added: vec!["    #[ignore]".into(), "    let y = 1;".into()],
+                    removed: vec!["    #[test]".into()],
+                },
+                Hunk {
+                    path: "src/a.rs".into(),
+                    added: vec!["++ also looks like a header".into()],
+                    removed: vec!["-- a SQL-style comment".into()],
                 },
                 Hunk {
                     path: "gone.rs".into(),
