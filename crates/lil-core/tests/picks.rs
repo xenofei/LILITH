@@ -20,7 +20,7 @@ use lil_core::interchange::thumbs::{ThumbOptions, ThumbService};
 use lil_core::projects::Redirect;
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
-use lil_core::store::{FailPoints, append_local_line, fsops};
+use lil_core::store::{FailPoints, StoreError, append_local_line, fsops};
 use lil_core::tools::pick_log::{
     APPEND_BUDGET, Decision, PICKS_FILE, PickLine, forget_asset_copies,
 };
@@ -1191,12 +1191,16 @@ async fn lines_are_whole_under_concurrent_appends() {
                     recipe_body: None,
                 };
                 let text = format!("{}\n", serde_json::to_string(&line).unwrap());
-                // The pick log's own append, with the store's usual 10 s budget: eight writers
-                // without pause can starve one past the pick log's 1 s, which `log_pick`
-                // reports as `pick_log.append_failed` (`a_held_log_delays_a_mark_by_...`).
-                append_local_line(log.clone(), text, Duration::from_secs(10))
-                    .await
-                    .unwrap();
+                // The pick log's own append. Eight writers without pause can starve one past any
+                // budget, so a busy one tries again: it wrote nothing, or a line would be there
+                // twice below.
+                loop {
+                    match append_local_line(log.clone(), text.clone(), APPEND_BUDGET).await {
+                        Ok(()) => break,
+                        Err(StoreError::Busy(_)) => {}
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
             }
         }));
     }
