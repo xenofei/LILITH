@@ -3,6 +3,8 @@
 //! live-topic snapshot providers in `tools/` call them without a module cycle. Only the
 //! direction `tools` → `pipeline` exists.
 //!
+//! - [`candidate`]: a candidate run made of staged files, whoever made them ([`open_run`],
+//!   [`plan_run`]);
 //! - [`detail`]: `asset.get`'s [`AssetDetail`] and `assets.query`'s [`AssetSummary`];
 //! - [`record`]: the Record stage's [`RecordPlan`] and [`apply_record`], and
 //!   [`start_candidate_run`];
@@ -13,12 +15,14 @@
 //!   `actor` of a caller's work;
 //! - [`collections`]: `registry/collections.yaml`'s saved searches and collections (CORE-155).
 
+pub mod candidate;
 pub mod collections;
 pub mod detail;
 pub mod record;
 pub mod signoff;
 pub mod status;
 
+pub use candidate::{NewRun, Opened, StagedFile, open_run, plan_run};
 pub use collections::QUICK_COLLECTION_ID;
 pub use detail::{
     AssetDetail, AssetSummary, DisplayEntry, FileEntry, LastChange, NextVersions, UseEntry,

@@ -9,6 +9,8 @@
 //! The tests are in `assets/`, one file per subject. This file holds the fixture and the helpers
 //! that more than one of them uses.
 
+#[path = "assets/candidate.rs"]
+mod candidate;
 #[path = "assets/events.rs"]
 mod events;
 #[path = "assets/failures.rs"]

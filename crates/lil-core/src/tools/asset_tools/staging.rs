@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use lil_protocol::codes::REF_HASH_MISMATCH;
 use lil_protocol::{CallerKind, ErrorBody};
-use lil_schema::{AssetRef, Manifest, TrustRecord, TrustSource, TrustSourceKind, TrustState};
-use serde_json::{Value, json};
+use lil_schema::{Manifest, TrustRecord, TrustSource, TrustSourceKind, TrustState};
+use serde_json::{Map, json};
 
 use super::args::NamedFile;
 use super::import::InboxOrigin;
-use super::shared::{Asset, invalid, read_manifest};
-use crate::pipeline::{RecordBranch, RecordPlan, actor_of, start_candidate_run, status_by};
-use crate::store::{CommitOp, ManifestEdit, OutputMove, StoreError, Writer, WsPath, path_key};
+use super::shared::{Asset, invalid};
+use crate::pipeline::{NewRun, StagedFile, actor_of, open_run, plan_run, status_by};
+use crate::store::{ManifestEdit, StoreError, Writer, WsPath, path_key};
 use crate::tools::registry::CallCtx;
 use crate::tools::services::AssetServices;
 
@@ -149,31 +149,16 @@ pub(super) async fn stage_candidate_run(
     who: Writer,
     inbox: Option<&InboxOrigin>,
 ) -> Result<StagedRun, ErrorBody> {
-    let store = a.store().clone();
+    let store = a.store();
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
-    // The asset's version lock from the run id to the end of the Record stage: two runs of
-    // one asset started in the same minute never take the same id.
-    let guard = store
-        .version_lock(&a.project, &a.asset_id)
-        .lock_owned()
-        .await;
-    let current = read_manifest(&store, &a.manifest).await.map_err(error)?;
-    if current.as_ref().is_some_and(damaged) {
-        return Err(error(StoreError::NeedsRepair(a.manifest.clone())));
-    }
-    let now = store.now_utc();
-    let run_id = store
-        .next_run_id(&a.dir, current.as_ref(), now)
+    let opened = open_run(store, &a.project, &a.asset_id)
         .await
         .map_err(error)?;
-    let uuid = store.ids().uuid();
+    let run_id = opened.run_id().to_string();
     let handle = store.staging_handle().await.map_err(error)?;
-    let mut outputs = Vec::with_capacity(files.len());
-    let mut records = Vec::with_capacity(files.len());
-    let mut refs = Vec::with_capacity(files.len());
+    let mut staged = Vec::with_capacity(files.len());
     let mut names = Vec::with_capacity(files.len());
     let mut hashes = Vec::with_capacity(files.len());
-    let mut trust = Vec::with_capacity(files.len());
     let kind = if inbox.is_some() {
         TrustSourceKind::Inbox
     } else if remove_external {
@@ -182,9 +167,8 @@ pub(super) async fn stage_candidate_run(
         TrustSourceKind::Import
     };
     for (source, name) in files {
-        let staged = store.stage_copy(&handle, source, name, who).await;
-        let (staged, sha256) = match staged {
-            Ok(staged) => staged,
+        let (from, sha256) = match store.stage_copy(&handle, source, name, who).await {
+            Ok(copied) => copied,
             Err(e) => {
                 // What was staged stays in the handle as an orphan; nothing is deleted.
                 let _ = store.release_handle(handle).await;
@@ -204,16 +188,6 @@ pub(super) async fn stage_candidate_run(
             e.data = Some(json!({ "path": source.display().to_string() }));
             return Err(e);
         }
-        let to = a
-            .dir
-            .join(&format!("candidates/{run_id}/{name}"))
-            .map_err(error)?;
-        outputs.push(OutputMove { from: staged, to });
-        records.push(json!({
-            "path": format!("candidates/{run_id}/{name}"),
-            "role": "candidate",
-            "sha256": sha256,
-        }));
         // An import or collect names its source by file name and hash, never by the folder
         // it came from (ARCH-060); an inbox keep names the inbox ref.
         let (r#ref, source_sha256) = match inbox {
@@ -225,70 +199,28 @@ pub(super) async fn stage_candidate_run(
                 Some(sha256.clone()),
             ),
         };
-        hashes.push(sha256);
-        trust.push((
-            format!("candidates/{run_id}/{name}"),
-            TrustRecord {
+        names.push(name.clone());
+        hashes.push(sha256.clone());
+        staged.push(StagedFile {
+            from,
+            name: name.clone(),
+            sha256,
+            entry: Map::new(),
+            trust: Some(TrustRecord {
                 state: TrustState::Untrusted,
                 sources: vec![TrustSource { kind, r#ref }],
                 sha256: source_sha256,
                 marked_trusted: None,
-            },
-        ));
-        refs.push(
-            AssetRef::Candidate {
-                ws: a.open.ws.id.clone(),
-                project: a.project.clone(),
-                asset: a.asset_id.clone(),
-                run: run_id.clone(),
-                file: name.clone(),
-            }
-            .to_string(),
-        );
-        names.push(name.clone());
+            }),
+        });
     }
-    let mut run = json!({
-        "run_id": run_id,
-        "path": format!("candidates/{run_id}/"),
-        "status": "open",
-        "created": lil_schema::time::rfc3339(now),
-        "target_version": null,
-        "files": records,
-        "selected": null,
-        "signed_off": null,
-        "pinned": false,
-    });
-    if let Some(origin) = inbox {
-        run["recipe"] = origin.recipe.clone();
-    }
-    let (project, asset_id, asset_type) = (
-        a.project.clone(),
-        a.asset_id.clone(),
-        asset_type.to_string(),
-    );
-    let by = status_by(&ctx.session.caller);
-    let actor = actor_of(&ctx.session.caller);
-    let rel = a.manifest.clone();
-    let edit: ManifestEdit = Arc::new(move |m: &mut Manifest| {
-        if damaged(m) {
-            return Err(StoreError::NeedsRepair(rel.clone()));
-        }
-        if m.get("asset_id").is_none() {
-            *m = Manifest::new(&project, &asset_id, &asset_type, &uuid);
-        }
-        let Value::Object(run) = run.clone() else {
-            unreachable!("the run is an object");
-        };
-        start_candidate_run(m, run, &by, &actor, now)?;
-        for (path, record) in &trust {
-            m.set_trust(path, Some(record));
-        }
-        if remove_external {
+    let also: Option<ManifestEdit> = remove_external.then(|| {
+        Arc::new(|m: &mut Manifest| {
             m.remove("external");
-        }
-        Ok(())
+            Ok(())
+        }) as ManifestEdit
     });
-    let entry = if remove_external {
+    let progress = if remove_external {
         format!(
             "collected {} link-external file(s) into {} as candidate run {run_id}",
             files.len(),
@@ -301,39 +233,24 @@ pub(super) async fn stage_candidate_run(
             a.asset_id
         )
     };
-    ctx.record.set(RecordPlan {
-        branch: RecordBranch::CandidateRun {
-            run_id: run_id.clone(),
-        },
+    let run = NewRun {
         project: a.project.clone(),
         asset_id: a.asset_id.clone(),
-        commit: CommitOp {
-            outputs,
-            moved: Vec::new(),
-            removed: Vec::new(),
-            manifest: Some((a.manifest.clone(), edit)),
-            job_line: None,
-            progress: None,
-            who,
-        },
-        progress_entry: entry,
-        refs: refs.clone(),
-        version_guard: Some(guard),
-        writer: who,
-    });
+        asset_type: asset_type.to_string(),
+        files: staged,
+        recipe: inbox.map(|origin| origin.recipe.clone()),
+        also,
+        by: status_by(&ctx.session.caller),
+        actor: actor_of(&ctx.session.caller),
+        who,
+        progress,
+    };
+    let (plan, refs) = plan_run(&a.open.ws.id, opened, run).map_err(error)?;
+    ctx.record.set(plan);
     Ok(StagedRun {
         run_id,
         refs,
         names,
         hashes,
     })
-}
-
-/// Whether `m`, a manifest an import or a link would write, is damaged: it has keys but no
-/// `asset_id` (a hand edit, a bad merge or a partial write dropped it). Writing a new manifest
-/// over it would lose everything it holds, its trust records included, so the import is
-/// refused with `manifest.needs_repair` instead. A missing file or an empty map is a new
-/// asset's.
-pub(super) fn damaged(m: &Manifest) -> bool {
-    m.get("asset_id").is_none() && !m.as_map().is_empty()
 }

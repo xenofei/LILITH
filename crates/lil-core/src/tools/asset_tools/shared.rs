@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use lil_protocol::ErrorBody;
 use lil_protocol::codes::{ASSET_UNKNOWN, PARAMS_INVALID};
-use lil_schema::{Manifest, is_asset_id, is_slug};
+use lil_schema::{is_asset_id, is_slug};
 use serde_json::{Value, json};
 
 use crate::pipeline::asset_topic;
+pub(crate) use crate::pipeline::candidate::read_manifest;
 use crate::projects::{ProjectFile, read_project, unknown_project};
 use crate::store::{Store, StoreError, WsPath};
 use crate::tools::registry::CallCtx;
@@ -99,22 +100,6 @@ pub(crate) async fn asset_of(
         dir,
         manifest,
     })
-}
-
-/// The manifest at `rel`, parsed; `None` when there is none. One that doesn't parse is
-/// `manifest.needs_repair`.
-pub(crate) async fn read_manifest(
-    store: &Store,
-    rel: &WsPath,
-) -> Result<Option<Manifest>, StoreError> {
-    let Some(bytes) = store.read(rel).await? else {
-        return Ok(None);
-    };
-    std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|t| Manifest::parse(t).ok())
-        .map(|(m, _)| Some(m))
-        .ok_or_else(|| StoreError::NeedsRepair(rel.clone()))
 }
 
 pub(super) fn conflict(rel: &WsPath) -> StoreError {

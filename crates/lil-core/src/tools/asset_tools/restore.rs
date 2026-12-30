@@ -128,6 +128,8 @@ async fn restore_files(
 /// (CORE-177), writable, each checked against its SHA-256, as `who`. Each copy goes into
 /// `staged` as it is made, so a refusal can remove them ([`Store::discard_staged`]). Returns
 /// the moves into `candidates/<run_id>/`.
+///
+/// [`Store::discard_staged`]: crate::store::Store::discard_staged
 async fn stage_restore(
     a: &Asset,
     h: &StagingHandle,
