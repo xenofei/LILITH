@@ -117,7 +117,7 @@ pub struct ModelProfile {
     pub files: Vec<ProfileFile>,
     pub draft: PassSettings,
     pub size: SizeRules,
-    /// Whether add-ons work on this model.
+    /// Whether add-ons work on this model; without it there are none in `add_ons`.
     pub loras: bool,
     pub add_ons: Vec<AddOn>,
     pub licence: LicenceNote,
@@ -147,6 +147,13 @@ impl ModelProfile {
                     .refuse(&format!("has no file with the role `{role}`")));
             }
         }
+        let loras = data.key("loras").yes_or_no()?;
+        let add_ons = data.key("add_ons").list_or_none(add_on)?;
+        if !loras && !add_ons.is_empty() {
+            return Err(data
+                .key("add_ons")
+                .refuse("names add-ons, and `loras` says that none work on this model"));
+        }
         Ok(ModelProfile {
             adapter: name,
             dialect: data.key("dialect").text()?,
@@ -154,8 +161,8 @@ impl ModelProfile {
             files,
             draft: pass_settings(&data.key("draft"))?,
             size: size_rules(&data.key("size"))?,
-            loras: data.key("loras").yes_or_no()?,
-            add_ons: data.key("add_ons").list_or_none(add_on)?,
+            loras,
+            add_ons,
             licence: licence_note(&data.key("licence"))?,
         })
     }
@@ -468,6 +475,23 @@ mod tests {
         assert!(said.contains("`size.multiple`"), "{said}");
         let said = refusal(|d| d["size"]["min_side"] = json!(2048));
         assert!(said.contains("`size.min_side`"), "{said}");
+    }
+
+    /// It can't be sent, and it is never left out in silence.
+    #[test] // spec: IMG-099
+    fn an_add_on_on_a_model_that_takes_none_is_refused() {
+        let said = refusal(|d| {
+            d["loras"] = json!(false);
+            d["add_ons"] = json!([{"sha256": hash('d'), "size": 1, "name": "a", "strength": 1}]);
+        });
+        assert!(
+            said.contains("`add_ons`") && said.contains("`loras`"),
+            "{said}"
+        );
+        let mut none = sample();
+        none["loras"] = json!(false);
+        none["add_ons"] = json!([]);
+        assert!(!ModelProfile::parse(&none).unwrap().loras);
     }
 
     /// JSON has no infinity: it comes as null, or as the text YAML writes it with.
