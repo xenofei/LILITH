@@ -8,7 +8,9 @@
 //! **A Rust test** has an attribute `#[test]` or `#[<path>::test(...)]` in code, and runs from
 //! the first attribute of the function to its closing brace. **A QML test** is a
 //! `function test_<name>(` up to the closing brace at the same indentation (or on the same line);
-//! a `test_<name>_data` function beside it belongs to it, as its `attrs`. Comments and layout
+//! a `test_<name>_data` function beside it belongs to it, as its `attrs`. A `skip(` in it and a
+//! plain `when: false` on its test case switch it off, as an `ignore` does a Rust test; a
+//! `skip(` in a helper or in `init` isn't seen. Comments and layout
 //! don't count, all attributes and all texts in quotes do.
 //!
 //! **What can't be read is said** ([`Tests::unread`]): a file with a test that has no plain
@@ -49,6 +51,8 @@ pub(super) struct TestFn {
     pub module: String,
     /// The [`conditions`] in its file that a Rust test stands under.
     pub conditions: BTreeSet<String>,
+    /// What skips a QML test: each `skip(…)` in it, and its test case's `when: false`.
+    pub skips: Vec<String>,
     /// Whether a Rust test stands in a macro call or a block, where nothing says that it runs.
     pub enclosed: bool,
 }
@@ -267,7 +271,9 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
     for (n, i) in new.found.iter().zip(before) {
         let o = i.map(|i| &old.found[i]);
         let had = o.map(ignores).unwrap_or_default();
-        if ignores(n).iter().any(|a| !had.contains(a)) {
+        let has = ignores(n);
+        let count = |all: &[String], one| all.iter().filter(|a| *a == one).count();
+        if has.iter().any(|a| count(&has, a) > count(&had, a)) {
             out.switched_off.push(n.clone());
         }
         if n.enclosed && !o.is_some_and(|o| o.enclosed) {
@@ -318,10 +324,11 @@ fn new_conditions(old: &[BTreeSet<String>], new: &[BTreeSet<String>]) -> BTreeSe
     added.min_by_key(BTreeSet::len).unwrap_or_default()
 }
 
-/// The attributes of a Rust test that hold the word `ignore` in code (`cfg_attr` ones too).
+/// The attributes of a Rust test that hold the word `ignore` in code (`cfg_attr` ones too), or
+/// what skips a QML test.
 fn ignores(t: &TestFn) -> Vec<String> {
     if is_qml_test(&t.path) {
-        return Vec::new();
+        return t.skips.clone();
     }
     let tokens = tokens(&lex(&t.attrs));
     let mut all = attributes(&tokens);
@@ -624,6 +631,7 @@ fn read_rust(path: &str, text: &str) -> RustFile {
                     .chain(conditions(&attributes(&tokens[from..i])))
                     .collect(),
                 enclosed,
+                skips: Vec::new(),
             }),
             None => out.all_read = false,
         }
@@ -682,10 +690,21 @@ fn qml_tests(path: &str, text: &str) -> (Vec<TestFn>, bool) {
             data.push((scope, test.to_string(), body));
             continue;
         }
+        let within = (i..tokens.len()).take_while(|&j| tokens[j].at <= end);
+        let skip = |j| Some(join(&tokens[j..=close(&tokens, j + 1)?]));
+        let mut skips = Vec::from_iter(
+            within
+                .filter(|&j| is(&tokens, j, "skip") && is(&tokens, j + 1, "("))
+                .filter_map(skip),
+        );
+        if scope.is_some_and(|open| never_runs(&tokens, open)) {
+            skips.push("when: false".into());
+        }
         let test = TestFn {
             name: name.into(),
             path: path.into(),
             body,
+            skips,
             ..TestFn::default()
         };
         found.push((scope, test));
@@ -700,6 +719,28 @@ fn qml_tests(path: &str, text: &str) -> (Vec<TestFn>, bool) {
         }
     }
     (found.into_iter().map(|(_, t)| t).collect(), all_read)
+}
+
+/// Whether the QML object whose braces open at `open` has a plain `when: false` of its own.
+fn never_runs(tokens: &[Token], open: usize) -> bool {
+    let mut i = open + 1;
+    while let Some(token) = tokens.get(i).filter(|t| t.text != "}") {
+        if ["when", ":", "false"]
+            .iter()
+            .zip(i..)
+            .all(|(t, i)| is(tokens, i, t))
+        {
+            // An operator after it would go on with the expression.
+            let word = |t: &str| t.starts_with(|c: char| c.is_alphabetic() || c == '_');
+            let next = tokens.get(i + 3).map_or("", |t| &t.text);
+            return matches!(next, ";" | "}") || word(next);
+        }
+        i = match token.text.as_str() {
+            "{" | "(" | "[" => close(tokens, i).unwrap_or(tokens.len()),
+            _ => i,
+        } + 1;
+    }
+    false
 }
 
 /// Each character of a JavaScript or QML text and what it is part of, as [`lex`] does for Rust:
@@ -1161,6 +1202,65 @@ TestCase {
         ));
         assert!(!off("#[ignore]", ""));
         assert!(!off("", "#[should_panic(expected = \"ignore\")]"));
+    }
+
+    /// A `skip(` or its test case's `when: false`, each when it wasn't there before.
+    #[test] // spec: QA-021
+    fn a_qml_test_is_switched_off_by_a_new_skip_or_when_false() {
+        let case = |head: &str, body: &str| {
+            format!(
+                "Item {{\nTestCase {{\n    {head}\n    function test_a() {{\n        {body}\n    }}\n}}\nTestCase {{\n    function test_b() {{\n    }}\n}}\n}}\n"
+            )
+        };
+        let path = "ui/tst_a.qml";
+        let list = ("ui/CMakeLists.txt", "t(tst_*.qml)\n");
+        let change = |old: (&str, &str), new: (&str, &str)| {
+            let (old, new) = (case(old.0, old.1), case(new.0, new.1));
+            said(&[list, (path, &old)], &[(path, &new)])
+        };
+        let off = format!("Warning: a test was switched off in `{path}`: test_a");
+        let slow = "if (slow) skip(\"slow by \" + ms(late))";
+        for (old, new) in [
+            (("", "go()"), ("", "skip(\"later\")\n        go()")),
+            (("", "go()"), ("", slow)),
+            (("", slow), ("", "skip()\n        go()")),
+            (("", "skip(a)"), ("", "skip(a); skip(a)")),
+            (("", "go()"), ("when: false", "go()")),
+            (
+                ("when: windowShown", "go()"),
+                ("when: false; name: \"a\"", "go()"),
+            ),
+        ] {
+            assert_eq!(change(old, new), off, "{new:?}");
+        }
+        for (old, new) in [
+            (
+                ("", slow),
+                ("", "go(); if (slow) skip( \"slow by \" + ms(late) ) // so"),
+            ),
+            (("", slow), ("", "go()")),
+            (("when: false", "go()"), ("when:  false", "go(1)")),
+            (
+                ("", "go()"),
+                ("", "go(\"skip(\", skip, skipped(1)) // skip(a)"),
+            ),
+            // Not a plain `false`, or not the test case's.
+            (("", "go()"), ("when: false || shown", "go()")),
+            (("", "go()"), ("when: falsey", "go()")),
+            (("", "go()"), ("Binding { when: false }", "go()")),
+        ] {
+            assert_eq!(change(old, new), CLEAN, "{new:?}");
+        }
+        // Moved into a test case that never runs.
+        let (from, to) = (case("", "go()"), case("when: false", "go()"));
+        let text = said(
+            &[list, (path, &from)],
+            &[(path, "\n"), ("ui/tst_c.qml", &to)],
+        );
+        assert!(
+            text.starts_with("Warning: a test was switched off in `ui/tst_c.qml`: test_a\nMoved"),
+            "{text}"
+        );
     }
 
     /// On the real list, so a move of that file shows here.
