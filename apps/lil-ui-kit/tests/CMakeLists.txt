@@ -56,7 +56,7 @@ set_tests_properties(lil_qt_e2e PROPERTIES
     ENVIRONMENT "QMAKE=$<TARGET_FILE:Qt6::qmake>"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LIL_QT_BIN_DIR}")
 
-# lil_qt's own unit tests behind the qt feature (crates/lil-qt/src/qt/runtime.rs's mod tests: the
+# lil_qt's own unit tests behind the qt feature (crates/lil-qt/src/qt/runtime/tests.rs: the
 # GUI fold and its outcomes, the refused-hello cause, the core build id). The default-feature build
 # the other tiers run doesn't compile that module, so this is where they run. Label qml, so the qml
 # presets run it. One test at a time, as lil_qt_e2e.

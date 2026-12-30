@@ -3147,7 +3147,7 @@ TestCase {
 
     // PDF-R22, PDF-R23: "Run the check again" goes out as `diagnostics.fix` with the fix id
     // `run_check_again`, the key the app's runtime keeps out of the oldest call's 15 s (with
-    // `diagnostics.check_run`: runtime.rs `a_check_is_long_and_a_quick_fix_is_aged`). With no
+    // `diagnostics.check_run`: runtime/tests.rs `a_check_is_long_and_a_quick_fix_is_aged`). With no
     // answer after the slow-call wait the card says so, and "Stop waiting" drops the call, gives
     // the buttons back and reads the finding again. A quick fix is timed as any call: it gets no
     // line, however long it waits.
