@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(refused.data, Some(json!({"core_protocol": "2.0"})));
     }
 
-    /// PROTO-3: a protocol fault is not an unreachable core, so an agent isn't told to send the
+    /// A protocol fault is not an unreachable core, so an agent isn't told to send the
     /// same request again: too long to send (nothing was sent) or invalid is `params.invalid`,
     /// anything else `core.bug`.
     #[test] // spec: QA-010, QA-003

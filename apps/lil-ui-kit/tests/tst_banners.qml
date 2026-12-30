@@ -203,7 +203,7 @@ TestCase {
 
     function test_incompatible_with_a_newer_core_says_to_restart_the_app() { // spec: APP-036, ARCH-023
         // The core is newer: this app's own `lil` can't drain it (an older client never does), so
-        // `lil core stop` would not help. What helps is restarting LILITH on its newer build (PROTO-4).
+        // `lil core stop` would not help. What helps is restarting LILITH on its newer build.
         const t = load()
         const banner = t.shell.connectionBanner
         t.core.applyState({connection: "incompatible", coreProtocol: "2.0"})
@@ -387,7 +387,7 @@ TestCase {
     }
 
     function test_a_no_workspace_answer_that_lands_before_ready_is_not_lost() { // spec: APP-016
-        // Core.useDefaultWorkspace's hello answers before the state reaches `ready` again (SH-05).
+        // Core.useDefaultWorkspace's hello answers before the state reaches `ready` again.
         const t = load(null)
         const banner = t.shell.noWorkspaceBanner
         const lost = {workspaces: [{id: "ws1", path: "E:/art/harbor", name: "Harbor", default: true, served: false, missing: true}]}

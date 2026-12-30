@@ -620,8 +620,8 @@ function legacyVersion(project, id, version) {
             legacy: true}
 }
 
-// The same for a legacy version holding a cloud-only file: `cloud_only: true`, and its ref has no
-// `#sha256`.
+// The same for a legacy version holding a cloud-only file (ruling P2b-R32): `cloud_only: true`, and
+// its ref has no `#sha256`.
 function cloudOnlyVersion(project, id, version) {
     return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version, legacy: true,
             cloud_only: true}

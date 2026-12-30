@@ -2304,7 +2304,7 @@ mod tests {
         assert!(st.gone && st.waiting.is_empty());
     }
 
-    /// PROTO-2: a confirmations list the core can't send (over the line cap, -32603) would fail
+    /// A confirmations list the core can't send (over the line cap, -32603) would fail
     /// the same way at every read, so a pending call whose snapshot gets it ends with the error
     /// instead of reading again forever. A lost connection is still read again.
     #[test] // spec: APP-029, ARCH-025

@@ -273,14 +273,14 @@ pub fn reopened(
 ///
 /// - `Signoff` and `RequestSignoff` on an `approved`, `exported` or `released` asset with an
 ///   open run take [`reopened`]'s `CandidateRun` first; that inner step isn't logged, so the
-///   entry goes from the stored status to the final one (ruling PF-5).
-/// - `Block(note)` logs `{code: "blocked", note}`; a separate `reason` with it is refused
-///   (ruling PF-22). Any other event logs `reason` as given (`{code: "input_changed", ref}`
-///   when the core sets `stale`).
+///   entry goes from the stored status to the final one.
+/// - `Block(note)` logs `{code: "blocked", note}`; a separate `reason` with it is refused. Any
+///   other event logs `reason` as given (`{code: "input_changed", ref}` when the core sets
+///   `stale`).
 /// - `Deprecate` of an asset that is already `deprecated`, and `CandidateRun` on an asset
 ///   already `candidate` or with an `approved_version` (CORE-023), aren't status changes:
 ///   nothing is written and no entry is logged.
-///   Sign-off events always log their entry, `approved → approved` included (ruling PF-5).
+///   Sign-off events always log their entry, `approved → approved` included.
 ///
 /// # Errors
 /// The status machine's refusal, or a `reason` given with `Block`; the manifest is unchanged.
@@ -902,7 +902,7 @@ mod tests {
         );
     }
 
-    #[test] // spec: CORE-048, CORE-156 (ruling PF-22)
+    #[test] // spec: CORE-048, CORE-156
     fn change_status_refuses_block_without_a_reason() {
         let mut m = approved_manifest();
         let text = m.to_text();
@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(reopened(Stale, Some(Approved), None), Ok(Stale));
     }
 
-    #[test] // spec: CORE-156, CORE-053 (ruling PF-5)
+    #[test] // spec: CORE-156, CORE-053
     fn change_status_logs_one_entry_for_a_reopened_signoff() {
         use serde_json::json;
         let mut m = approved_manifest();

@@ -141,7 +141,7 @@ Rectangle {
     }
 
     // `ready` reads again only what hasn't landed: a read made while the core was starting
-    // failed at once, and a first connection brings no `resync_required` to say so (SHELL-1).
+    // failed at once, and a first connection brings no `resync_required` to say so.
     // A reconnect with every part in reads nothing; the topics' own marks do the rest.
     Connections {
         target: root.core

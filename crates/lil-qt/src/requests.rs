@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(shown.id(), None, "a hello without a workspace");
     }
 
-    /// PROTO-3: a protocol fault isn't an unreachable core, and the same request would only be
+    /// A protocol fault isn't an unreachable core, and the same request would only be
     /// faulted again. An invalid request, or one too long to send, is `params.invalid`; any other
     /// fault is `core.bug`. The fault's text is kept.
     #[test] // spec: APP-028, QA-010

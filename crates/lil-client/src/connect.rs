@@ -33,7 +33,7 @@
 //!    early close is [`ClientError::Closed`]. A server that cannot be inspected because it is
 //!    gone is the same race; one that cannot be inspected for any other reason (another
 //!    user's process) is [`ClientError::Untrusted`].
-//! 5. **Version direction** (controller ruling 4). On `protocol.incompatible` a client whose
+//! 5. **Version direction** (ARCH-023). On `protocol.incompatible` a client whose
 //!    major is greater than the core's sends `core/drain` on that connection, waits up to 60 s
 //!    for the pipe to go, starts a new core and says hello once more. Any other client, and
 //!    any client under [`StartPolicy::NoStart`] (it could not start the replacement), reports
@@ -123,9 +123,9 @@ impl Client {
                 conn,
             } => (core_protocol, conn),
         };
-        // Controller ruling 4: only a newer client replaces the core (ARCH-023); an older one
-        // leaves it running (ARCH-014). A client that may not start a core never stops one
-        // either: it could not put a new one in its place.
+        // Only a newer client replaces the core (ARCH-023); an older one leaves it running
+        // (ARCH-014). A client that may not start a core never stops one either: it could not put
+        // a new one in its place.
         let older_core = core_protocol
             .parse::<lil_protocol::ProtocolVersion>()
             .is_ok_and(|core| cfg.protocol.major > core.major);

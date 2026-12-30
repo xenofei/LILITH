@@ -309,8 +309,8 @@ TestCase {
         verify(Clipboard.serial === before + 1, "only the start's claim")
     }
 
-    // Ruling 4 of the re-review: every file up to 64 MiB is hashed at Copy and at the start of a
-    // drag, whatever its kind, so a hand-edited one is refused then and never "Copied.".
+    // Every file up to 64 MiB is hashed at Copy and at the start of a drag, whatever its kind, so a
+    // hand-edited one is refused then and never "Copied.".
     function test_a_hand_edited_file_of_any_kind_is_refused_at_copy_data() {
         return [{tag: "jpeg", inside: "a.jpg", render: "ready"}, {tag: "text", inside: "notes.md", render: ""}]
     }

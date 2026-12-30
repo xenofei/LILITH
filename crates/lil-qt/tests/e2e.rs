@@ -426,9 +426,9 @@ fn call_finishes_through_the_core_object() {
     });
 }
 
-/// A protocol fault is not an unreachable core (PROTO-3): a request the core faults as invalid,
-/// or that is too long to send, is `params.invalid`, and a method the core doesn't define is
-/// `core.bug`. Neither is `core.unreachable`, which tells a caller to send the same thing again.
+/// A protocol fault is not an unreachable core: a request the core faults as invalid, or that is
+/// too long to send, is `params.invalid`, and a method the core doesn't define is `core.bug`.
+/// Neither is `core.unreachable`, which tells a caller to send the same thing again.
 #[test] // spec: APP-028, QA-010
 fn a_protocol_fault_is_not_an_unreachable_core() {
     launch("a_protocol_fault_is_not_an_unreachable_core", || {
@@ -473,9 +473,9 @@ fn a_protocol_fault_is_not_an_unreachable_core() {
     });
 }
 
-/// DG-07: `endSession` ends the app's session at once. `main.cpp` calls it once the event loop has
-/// ended, before it waits for the exports, so in those seconds an agent's `open_in` is told the
-/// app isn't running (and gets the launch command) rather than being sent to a window that's gone.
+/// `endSession` ends the app's session at once. `main.cpp` calls it once the event loop has ended,
+/// before it waits for the exports, so in those seconds an agent's `open_in` is told the app isn't
+/// running (and gets the launch command) rather than being sent to a window that's gone.
 #[test] // spec: APP-063, APP-064
 fn end_session_leaves_the_core_s_running_apps() {
     launch("end_session_leaves_the_core_s_running_apps", || {
@@ -1080,7 +1080,7 @@ fn a_refused_hello_shows_its_cause_and_the_default_gets_out() {
             assert!(reason.contains("lil workspace use"), "the fix: {reason}");
 
             // A workspace file above the app's data folder (in the user folder, say) is never
-            // what "Use the default workspace" opens (SH-07).
+            // what "Use the default workspace" opens.
             assert!(rig.env.env.local_dir().starts_with(rig.env.root()));
             std::fs::write(rig.env.root().join("lilith.yaml"), "name: above\n")
                 .expect("a workspace file above the data folder");
@@ -1237,7 +1237,7 @@ fn desktop_settings_answer_as_the_settings_panel_reads_them() {
             let Seen::Failed(_, error) = rig.probe.outcome(&id) else {
                 panic!("job_progress wasn't refused")
             };
-            // A -32602 reaches the app as a refusal, not as a lost core (PROTO-3).
+            // A -32602 reaches the app as a refusal, not as a lost core.
             assert_eq!(error["code"], "params.invalid", "{error}");
             assert_eq!(error["retry"], "after_resolve", "{error}");
             let message = error["message"].as_str().expect("a message");
@@ -1522,11 +1522,11 @@ fn a_toast_s_deny_leaves_the_app_s_cap_prompts_alone() {
     });
 }
 
-/// XT-01 M5: an app that switches workspace (its process has a session in another workspace when
-/// its old connection closes) has its old session's cap prompts cancelled at once, not when the
-/// process exits. The default moves by an edit of `suite.toml`, which leaves the old workspace open
-/// in the core, so the cancel is seen in its list (`workspace.set_default` closes it, and its
-/// rows can't be read until it opens again).
+/// An app that switches workspace (its process has a session in another workspace when its old
+/// connection closes) has its old session's cap prompts cancelled at once, not when the process
+/// exits. The default moves by an edit of `suite.toml`, which leaves the old workspace open in the
+/// core, so the cancel is seen in its list (`workspace.set_default` closes it, and its rows can't
+/// be read until it opens again).
 #[test] // spec: APP-029, ARCH-030
 fn a_switch_cancels_the_old_workspace_s_cap_prompts_at_once() {
     launch(
@@ -1596,10 +1596,10 @@ fn a_switch_cancels_the_old_workspace_s_cap_prompts_at_once() {
     );
 }
 
-/// GT-19: a raise sent as the cap prompt sends it, against the real core. The prompt takes the cap's
-/// name from the core's own view of the confirmation (`view.cap[i].cap`, CapPrompt.qml) and
-/// answers `{action: "raise", raise_to: {cap, amount}}`; the core sets the cap, and the call that
-/// asked is sent again once and runs once.
+/// A raise sent as the cap prompt sends it, against the real core. The prompt takes the cap's name
+/// from the core's own view of the confirmation (`view.cap[i].cap`, CapPrompt.qml) and answers
+/// `{action: "raise", raise_to: {cap, amount}}`; the core sets the cap, and the call that asked is
+/// sent again once and runs once.
 #[test] // spec: APP-029, CORE-008, CORE-091
 fn a_raise_sent_as_the_cap_prompt_sends_it_sets_the_cap_and_runs_the_call_once() {
     launch(

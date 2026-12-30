@@ -800,7 +800,7 @@ TestCase {
         compare(t.bar.notice.kind, "danger")
         compare(t.bar.notice.text, said)
 
-        // The core refuses every call of this session now, and the bar says so (SHELL-6): it is no
+        // The core refuses every call of this session now, and the bar says so: it is no
         // longer "Connected", and the way out is offered where the refusal is shown, with the focus.
         compare(t.bar.movedReason, "Quay became the default workspace, and this core serves only the default, so it refuses this one's calls.")
         compare(t.bar.connectionIndicator.text, "Workspace refused")
@@ -1534,7 +1534,7 @@ TestCase {
         compare(shell.eventLog.get(logged).topic, "jobs")
     }
 
-    // --- Batch C of the final review of plan 4a ---
+    // --- Unknown outcomes, spend that isn't known, a new workspace, refusals and the title ---
 
     Component {
         id: queueWindow
@@ -1559,7 +1559,7 @@ TestCase {
     }
 
     function test_a_job_with_an_unknown_outcome_is_in_neither_count() { // spec: APP-006, APP-114
-        // A crash left it `running` and nothing runs it (HM-03). Jobs and Home list it as such.
+        // A crash left it `running` and nothing runs it. Jobs and Home list it as such.
         const t = load({running: [Shapes.job("r1", "running"), unknownJob("u1")], queued: [Shapes.job("q1", "queued")]})
         tryCompare(t.bar.jobsIndicator, "text", "1 running · 1 queued")
 

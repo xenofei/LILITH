@@ -1535,8 +1535,8 @@ TestCase {
         verify(!button(t.panel, "Cancel all from this app"), "nothing of this app's to cancel")
     }
 
-    // An emptied list whose read failed doesn't know it is empty (JB-01): the note about the failed
-    // read is there, and the line that says nothing is running isn't.
+    // An emptied list whose read failed doesn't know it is empty: the note about the failed read is
+    // there, and the line that says nothing is running isn't.
     function test_a_failed_read_of_an_emptied_list_does_not_say_nothing_is_running() { // spec: APP-114
         const t = load({queue: [queued("j2", 0)]})
         verify(!t.panel.emptyText.visible, "a job is queued")
@@ -1553,8 +1553,8 @@ TestCase {
         tryVerify(() => t.panel.emptyText.visible, 2000, "and the line comes back")
     }
 
-    // A fresh read (after a core restart) that fails is asked again as a fresh one (JB-07): the
-    // job of a status this build doesn't know that the new core no longer lists must not stay.
+    // A fresh read (after a core restart) that fails is asked again as a fresh one: the job of a
+    // status this build doesn't know that the new core no longer lists must not stay.
     function test_a_failed_fresh_read_is_retried_as_a_fresh_one() { // spec: APP-114
         const odd = job("odd", {status: "paused_by_director", substatus: "waiting_quota", created: iso(1000)})
         const t = load({jobs: [odd], queue: [queued("q0", 0)]})
@@ -1571,8 +1571,8 @@ TestCase {
         compare(liveOrder(t.panel), ["q0"])
     }
 
-    // Reads made while the core was starting fail at once and a first connection brings no mark
-    // (SHELL-1): `ready` reads again what never landed.
+    // Reads made while the core was starting fail at once and a first connection brings no mark:
+    // `ready` reads again what never landed.
     function test_engines_and_caps_that_failed_before_ready_are_read_again_on_ready() { // spec: APP-114, APP-140
         const core = createTemporaryObject(fakeComponent, tc, {connection: "connecting"})
         const w = createTemporaryObject(panelWindow, tc, {core: core})
@@ -1630,7 +1630,7 @@ TestCase {
     }
 
     // ComfyUI's jobs started outside LILITH are jobs with no estimate ahead of the GPU queue
-    // (JB-05, owner decision OD-4): the ETA doesn't promise a finish the scheduler can't keep.
+    // (owner decision 2026-11-01): the ETA doesn't promise a finish the scheduler can't keep.
     function test_queued_etas_count_outside_jobs_as_jobs_with_no_estimate() { // spec: APP-114, CORE-161
         const a = queued("j2", 0, {estimate: wallEstimate(20)})
         const t = load({jobs: [a], queue: [a], engines: [comfy(1, 2)]})

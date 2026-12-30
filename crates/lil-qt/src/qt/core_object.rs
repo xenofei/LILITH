@@ -56,7 +56,7 @@
 //!   APP-134's leave-outs (since `lil_protocol::ALL_TOPICS_SINCE`; the event log follows it).
 //!   `topicSubscribed(topic)` says the session's subscribe of a followed topic came back ok (at
 //!   once for a topic already answered).
-//! - **What a model does with them** (ARCH-100, APP-033; Checkpoint A):
+//! - **What a model does with them** (ARCH-100, APP-033):
 //!   - it loads its state with the topic's tool, and applies every later event as the state it
 //!     carries: events can overtake one another within a topic (`throttle`), so none is a step
 //!     after the one before;

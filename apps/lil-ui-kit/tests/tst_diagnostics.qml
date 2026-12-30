@@ -524,7 +524,7 @@ TestCase {
         compare(callsOf(core, "diagnostics.recent").length, reads + 1)
     }
 
-    // PROTO-1: a refused session's read is recorded as an error, which is an event, which read again.
+    // A refused session's read is recorded as an error, which is an event, which read again.
     // After a failed read the card reads again for events only as its backoff allows (1 s, doubling to
     // a cap), requests inside the window coalesced into one read at its end, and it recovers by itself
     // once a read works. The windows are timed from each failure, which the test answers itself.

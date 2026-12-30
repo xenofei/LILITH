@@ -1713,7 +1713,7 @@ TestCase {
         tryVerify(() => !find(other, "takeTipLoader").item, 2000, "and let go after")
     }
 
-    // N1 (b): a ref of another workspace is no asset.
+    // A ref of another workspace is no asset.
     function test_an_asset_of_another_workspace_is_no_asset() { // spec: APP-145, APP-034
         const core = makeCore({workspace: {id: "0123456789abcdef", path: "D:/art/quay"}})
         const panel = makePanel(core)

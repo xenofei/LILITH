@@ -1049,8 +1049,8 @@ TestCase {
         compare(panel.list.historyModel.get(0).cid, crane.id)
     }
 
-    // PROTO-2: a history the core can't send (over its line cap, -32603) reaches the panel as the
-    // bridge maps it, core.bug; the History tab says it couldn't read, not an empty list.
+    // A history the core can't send (over its line cap, -32603) reaches the panel as the bridge
+    // maps it, core.bug; the History tab says it couldn't read, not an empty list.
     function test_history_tab_says_when_it_couldnt_read() { // spec: APP-046, ARCH-025
         failOnWarning(/Binding loop/)
         const panel = createTemporaryObject(panelComponent, tc)

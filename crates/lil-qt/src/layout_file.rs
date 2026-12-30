@@ -463,7 +463,7 @@ fn prune_set_aside(dir: &Path, name: &str, made: &Path) {
 mod tests {
     use super::*;
 
-    /// DG-10b: a hard link planted at the temporary file's name (in a shared folder, which needs no
+    /// A hard link planted at the temporary file's name (in a shared folder, which needs no
     /// privilege) is removed, not written through: the file it leads to stays as it was.
     #[test] // spec: ARCH-121
     fn a_hard_link_at_the_temporary_name_isnt_written_through() {

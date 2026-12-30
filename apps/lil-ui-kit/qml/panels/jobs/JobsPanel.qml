@@ -50,17 +50,17 @@
 // on `jobs`, applied as full states, at most one header update per frame; a read's lanes don't undo
 // a state of that lane that came after the read began. Outside jobs come from `engines.status` and
 // the `engines` topic, and go to the live rows, whose ETAs count each as a job with no estimate
-// ahead of the GPU lane's queue (OD-4). `ready` reads `engines.status` and `caps.get` again when
-// their last read failed or never landed: one made while the core was starting fails at once, and
-// a first connection brings no mark (SHELL-1). `caps.get` is read at load and again, at most once a
-// second, on `caps` and `usage` events and when a job ends, for the retry's cost chip. A fresh live
-// read that fails is retried as a fresh one (`_freshDue`). Writes wait until both lists have
-// loaded, and refusals show in the banner; Pause, Resume and Retry also wait for their own call,
-// so a double-click can't undo itself. A snapshot or a `resync_required` of `jobs` reads everything
-// again. `ready` reloads no model, but a read of the live rows follows it, since a same-core reconnect
-// gets no mark: `lanesCurrent` is false from a loss or a mark until a read made after it has landed,
-// and Pause and Resume wait for it, because a core restart ends a pause and the old state must not
-// decide which of them a press sends.
+// ahead of the GPU lane's queue (owner decision 2026-11-01). `ready` reads `engines.status` and
+// `caps.get` again when their last read failed or never landed: one made while the core was
+// starting fails at once, and a first connection brings no mark. `caps.get` is read at load and
+// again, at most once a second, on `caps` and `usage` events and when a job ends, for the retry's
+// cost chip. A fresh live read that fails is retried as a fresh one (`_freshDue`). Writes wait until
+// both lists have loaded, and refusals show in the banner; Pause, Resume and Retry also wait for
+// their own call, so a double-click can't undo itself. A snapshot or a `resync_required` of `jobs`
+// reads everything again. `ready` reloads no model, but a read of the live rows follows it, since a
+// same-core reconnect gets no mark: `lanesCurrent` is false from a loss or a mark until a read made
+// after it has landed, and Pause and Resume wait for it, because a core restart ends a pause and
+// the old state must not decide which of them a press sends.
 //
 // Everything from outside (messages, hints, fix labels, kinds, origins, classes, lanes, statuses,
 // substatuses, phases, reasons) is shown through Core.shownText (P4a-R8), and every Text is plain,
@@ -939,7 +939,8 @@ Rectangle {
             error: () => { root._enginesRead = false }})
     }
 
-    // ComfyUI's outside jobs go to the live rows too: their ETAs count them (OD-4).
+    // ComfyUI's outside jobs go to the live rows too: their ETAs count them (owner decision
+    // 2026-11-01).
     function applyEngines(engines) {
         for (const e of engines || []) {
             if (e && e.engine === "comfyui" && e.outside_jobs) {

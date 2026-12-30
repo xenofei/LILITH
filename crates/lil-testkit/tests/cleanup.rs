@@ -704,7 +704,7 @@ fn the_leftovers_log_is_trimmed_to_its_tail_over_the_limit() {
     assert_eq!(std::fs::read_to_string(&old).unwrap(), kept);
 }
 
-/// SC-05: a `TestEnv` removes its channel's Qt cache folder in the real local app-data folder,
+/// A `TestEnv` removes its channel's Qt cache folder in the real local app-data folder,
 /// `LILITH-test-<own id>`, when it closes; a folder of another id there stays.
 #[test] // spec: QA-038
 fn closing_a_test_env_removes_its_qt_cache_folder() {
