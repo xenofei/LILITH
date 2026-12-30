@@ -10,8 +10,9 @@
 //!    launch included; while the core this client started that way (the core it "spawned", below)
 //!    is still alive it extends up to `start_hard_cap`. When that
 //!    core has exited, code 3 (it lost the start race to another core) or 0 (it ran and was
-//!    stopped) means the search goes on, and a new core is spawned only if no other serves;
-//!    any other code is [`ClientError::StartFailed`].
+//!    stopped) means the search goes on, and a new core is spawned only if no other serves: its
+//!    launch gets `start_timeout` anew, within `start_hard_cap`. Any other code is
+//!    [`ClientError::StartFailed`].
 //! 2. **Verify** (ARCH-027): the pipe's server PID is opened at once; its user must be the
 //!    current user and its executable must be in `server_dirs`, else
 //!    [`ClientError::Untrusted`]. Nothing is sent to an untrusted server.
@@ -715,6 +716,8 @@ struct Finder<'a> {
     started: Instant,
     /// The core this client spawned, while it may still be the one starting.
     spawned: Option<ProcessHandle>,
+    /// This client has spawned a core: one it spawns now replaces a core that ended.
+    launched: bool,
 }
 
 impl<'a> Finder<'a> {
@@ -724,6 +727,7 @@ impl<'a> Finder<'a> {
             pipe_name: cfg.env.pipe_name(),
             started: Instant::now(),
             spawned: None,
+            launched: false,
         }
     }
 
@@ -740,21 +744,34 @@ impl<'a> Finder<'a> {
 
     /// `start_timeout`, extended up to `start_hard_cap` while the spawned core is alive.
     fn deadline(&self) -> Instant {
-        let budget = if self.spawned_alive() {
-            self.cfg.start_hard_cap.max(self.cfg.start_timeout)
+        if self.spawned_alive() {
+            self.hard_deadline()
         } else {
-            self.cfg.start_timeout
-        };
-        self.started + budget
+            self.started + self.cfg.start_timeout
+        }
+    }
+
+    /// The end of the start, whatever happens.
+    fn hard_deadline(&self) -> Instant {
+        self.started + self.cfg.start_hard_cap.max(self.cfg.start_timeout)
+    }
+
+    /// Until when a launch made at `now` may take. The first counts inside `start_timeout`. One
+    /// that follows a lost race gets that long anew: what the race left can be too little to start
+    /// anything.
+    fn launch_deadline(&self, now: Instant) -> Instant {
+        if self.launched {
+            self.hard_deadline().min(now + self.cfg.start_timeout)
+        } else {
+            self.deadline()
+        }
     }
 
     /// The hello may take until the start's hard cap when this client started the core
     /// serving `pid` (it may still be opening its state), else `start_timeout` from now.
     fn hello_deadline(&self, pid: u32) -> Instant {
         match &self.spawned {
-            Some(h) if h.pid() == pid => {
-                self.started + self.cfg.start_hard_cap.max(self.cfg.start_timeout)
-            }
+            Some(h) if h.pid() == pid => self.hard_deadline(),
             _ => Instant::now() + self.cfg.start_timeout,
         }
     }
@@ -798,12 +815,14 @@ impl<'a> Finder<'a> {
                     extra_env: self.cfg.spawn_env.clone(),
                     remove_env: Vec::new(),
                 };
-                let within = self.deadline().saturating_duration_since(Instant::now());
+                let now = Instant::now();
+                let within = self.launch_deadline(now).saturating_duration_since(now);
                 // The launch blocks, and `lil-mcp` has one runtime thread.
                 let launched = spawn_blocking(move || spawn_orphan(&launcher, within)).await;
                 match launched.unwrap_or_else(|e| Err(io::Error::other(e))) {
                     Ok(handle) => {
                         self.spawned = Some(handle);
+                        self.launched = true;
                         Ok(())
                     }
                     // The launch ran out of time; an error Windows gave has its code.
@@ -1030,6 +1049,63 @@ pub(crate) mod tests {
         }
         assert!(met > 0, "no round connected before the core exited");
         assert_eq!(sha256_file(&db), before, "{} was changed", db.display());
+    }
+
+    /// The time a start may take is over when this client's own core has lost the race and the
+    /// winner is gone too: the next core's launch gets that time anew, whichever way the lost race
+    /// was seen, and the core it started is waited for as the first one was.
+    #[test] // spec: ARCH-019
+    fn a_launch_after_a_lost_race_gets_the_time_of_a_start() {
+        const DEADLINE: std::time::Duration = Duration::from_secs(30);
+        let env = TestEnv::new();
+        let bins = ensure_built();
+        let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+        cfg.core_exe = bins.lil_core.clone();
+        cfg.server_dirs = vec![bins.dir.clone()];
+        cfg.spawn_env = env.child_env();
+        // The cores this starts end by themselves.
+        let db = env.env.suite_state_db();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, vec![0xAB_u8; 4096]).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let lost = SpawnRequest {
+            exe: std::env::var_os("ComSpec")
+                .expect("%ComSpec% is set")
+                .into(),
+            args: ["/d", "/c", "exit 3"].map(Into::into).to_vec(),
+            extra_env: Vec::new(),
+            remove_env: Vec::new(),
+        };
+
+        for closed_early in [false, true] {
+            let mut finder = Finder::new(&cfg);
+            let core = lil_platform::process::spawn_detached(&lost).unwrap();
+            let code = rt.block_on(async { timeout(DEADLINE, core.wait()).await });
+            assert_eq!(code.expect("it ends").unwrap(), LOST_RACE);
+            finder.spawned = Some(core);
+            finder.launched = true;
+            finder.started = Instant::now() - cfg.start_timeout;
+            if closed_early {
+                let closed = rt.block_on(finder.closed_early(None));
+                assert!(matches!(closed, ClientError::Closed), "{closed:?}");
+            }
+            rt.block_on(finder.not_found()).expect("another core");
+            let core = finder.spawned.take().expect("another core");
+            let code = rt.block_on(async { timeout(DEADLINE, core.wait()).await });
+            assert_eq!(code.expect("it ends").unwrap(), 5);
+        }
+
+        // Never past the hard cap; and the first launch has no more than the start's own time.
+        let mut finder = Finder::new(&cfg);
+        let (began, second) = (finder.started, Duration::from_secs(1));
+        let late = began + cfg.start_hard_cap - second;
+        assert_eq!(finder.launch_deadline(late), began + cfg.start_timeout);
+        finder.launched = true;
+        assert_eq!(finder.launch_deadline(late), late + second);
+        assert_eq!(finder.launch_deadline(began), began + cfg.start_timeout);
     }
 
     /// A `HelloResult` for a client whose connection goes to a fake server.
