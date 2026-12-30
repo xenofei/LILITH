@@ -5,7 +5,9 @@
 use serde_json::Value;
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::manifest::bare_sha256;
+use crate::manifest::{SchemaWarning, bare_sha256};
+use crate::model_profile::{Field, LicenceNote, licence_note};
+use crate::time::parse_date;
 use crate::workspace_yaml::to_json;
 
 /// One entry of `registry/models.yaml` as the model inventory reads it.
@@ -21,6 +23,94 @@ pub struct RegistryModel {
     /// Each file's name (the last part of its `path`, with `\\` or `/`) and its SHA-256 (bare
     /// lowercase hex) when it has one: what the diagnostics bundle numbers or keeps.
     pub file_names: Vec<(String, Option<String>)>,
+    /// Where the model stands with its maker.
+    pub status: Option<ModelStatus>,
+    /// Where the model came from, as text. A file's own `source` is a mapping ([`HubSource`]).
+    pub source: Option<String>,
+    /// When the entry was last checked, `YYYY-MM-DD`.
+    pub last_verified: Option<String>,
+    /// When the model stops, or stopped, `YYYY-MM-DD`.
+    pub shutdown_date: Option<String>,
+    /// The id of the model that takes its place.
+    pub replacement: Option<String>,
+    /// What is known of its licence (CORE-174).
+    pub licence: Option<LicenceNote>,
+    /// The fields above that were left out because their value isn't one they can have; each
+    /// points into the list.
+    pub warnings: Vec<SchemaWarning>,
+}
+
+/// Where a model stands with its maker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelStatus {
+    Current,
+    Preview,
+    Deprecated,
+    ShutDown,
+}
+
+/// Reads fields of the entry at `index` of the list, and keeps a warning for each one it
+/// leaves out.
+struct EntryFields<'a> {
+    entry: &'a Value,
+    index: usize,
+    warnings: Vec<SchemaWarning>,
+}
+
+impl EntryFields<'_> {
+    fn text(&self, key: &str) -> Option<String> {
+        self.entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    /// The field's value, when it is there and not null.
+    fn given(&self, key: &str) -> Option<&Value> {
+        self.entry.get(key).filter(|v| !v.is_null())
+    }
+
+    fn warn(&mut self, key: &str, message: String) {
+        self.warnings.push(SchemaWarning {
+            pointer: format!("/{}/{key}", self.index),
+            message,
+        });
+    }
+
+    fn status(&mut self) -> Option<ModelStatus> {
+        let status = match self.given("status")?.as_str() {
+            Some("current") => Some(ModelStatus::Current),
+            Some("preview") => Some(ModelStatus::Preview),
+            Some("deprecated") => Some(ModelStatus::Deprecated),
+            Some("shut_down") => Some(ModelStatus::ShutDown),
+            _ => None,
+        };
+        if status.is_none() {
+            let known = "`status` isn't one of current, preview, deprecated and shut_down.";
+            self.warn("status", known.to_string());
+        }
+        status
+    }
+
+    fn date(&mut self, key: &str) -> Option<String> {
+        let date = self.given(key)?.as_str();
+        let date = date.filter(|d| parse_date(d).is_some()).map(str::to_string);
+        if date.is_none() {
+            self.warn(key, format!("`{key}` isn't a date (YYYY-MM-DD)."));
+        }
+        date
+    }
+
+    /// The licence note. `unknown` is a licence nobody has read yet, so it is none.
+    fn licence(&mut self) -> Option<LicenceNote> {
+        let given = self.given("licence")?;
+        if given.as_str() == Some("unknown") {
+            return None;
+        }
+        licence_note(&Field::new(given, "licence"))
+            .map_err(|e| self.warn("licence", e.to_string()))
+            .ok()
+    }
 }
 
 /// Where a registered model file came from, as its `files[].source` records it: a hub.
@@ -76,7 +166,8 @@ fn hub_source(source: &Value) -> Option<HubSource> {
 /// The entries of `registry/models.yaml` (a YAML sequence; an empty document has none). An
 /// entry without a string `id` is left out; a `sha256` that isn't `<64 hex>` or
 /// `sha256:<64 hex>` (either case) is left out. A file's optional `source` is read as a
-/// [`HubSource`]; any other is none. A file's name is the last part of its string `path`.
+/// [`HubSource`]; any other is none. A file's name is the last part of its string `path`. A
+/// status, date or licence that isn't one is left out with a warning, and the entry stays.
 ///
 /// # Errors
 /// When the text isn't YAML, or its root isn't a sequence.
@@ -94,7 +185,8 @@ pub fn read_models_yaml(text: &str) -> Result<Vec<RegistryModel>, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|entry| {
+        .enumerate()
+        .filter_map(|(index, entry)| {
             let id = text_of(entry.get("id"))?;
             let all_files = || {
                 entry
@@ -121,6 +213,11 @@ pub fn read_models_yaml(text: &str) -> Result<Vec<RegistryModel>, String> {
                     Some((hash, f.get("source").and_then(hub_source)))
                 })
                 .collect();
+            let mut fields = EntryFields {
+                entry,
+                index,
+                warnings: Vec::new(),
+            };
             Some(RegistryModel {
                 id,
                 name: text_of(entry.get("name")),
@@ -130,6 +227,13 @@ pub fn read_models_yaml(text: &str) -> Result<Vec<RegistryModel>, String> {
                     .filter_map(|(h, source)| Some((h, source?)))
                     .collect(),
                 file_names,
+                status: fields.status(),
+                source: fields.text("source"),
+                last_verified: fields.date("last_verified"),
+                shutdown_date: fields.date("shutdown_date"),
+                replacement: fields.text("replacement"),
+                licence: fields.licence(),
+                warnings: fields.warnings,
             })
         })
         .collect())
@@ -169,6 +273,13 @@ mod tests {
                         ("a".into(), Some(hash.to_ascii_lowercase())),
                         ("b".into(), None),
                     ],
+                    status: None,
+                    source: None,
+                    last_verified: None,
+                    shutdown_date: None,
+                    replacement: None,
+                    licence: None,
+                    warnings: Vec::new(),
                 },
                 RegistryModel {
                     id: "bare".into(),
@@ -176,11 +287,93 @@ mod tests {
                     sha256: Vec::new(),
                     hub_files: Vec::new(),
                     file_names: Vec::new(),
+                    status: None,
+                    source: None,
+                    last_verified: None,
+                    shutdown_date: None,
+                    replacement: None,
+                    licence: None,
+                    warnings: Vec::new(),
                 },
             ]
         );
         assert_eq!(read_models_yaml(""), Ok(Vec::new()));
         assert!(read_models_yaml("a: 1").is_err());
+    }
+
+    #[test] // spec: CORE-174
+    fn an_entry_keeps_its_status_dates_and_licence() {
+        let text = "\
+- id: m
+  status: shut_down
+  source: hf:acme/sample-model
+  last_verified: 2026-12-30
+  shutdown_date: 2027-02-10
+  replacement: n
+  licence: {name: Sample licence, url: \"https://example.com/l\", note: Read it first., read: 2026-12-30}
+- {id: n, status: current, licence: unknown}
+- {id: o, status: preview}
+- {id: p, status: deprecated}
+";
+        let models = read_models_yaml(text).unwrap();
+        let m = &models[0];
+        assert_eq!(m.source.as_deref(), Some("hf:acme/sample-model"));
+        assert_eq!(m.last_verified.as_deref(), Some("2026-12-30"));
+        assert_eq!(m.shutdown_date.as_deref(), Some("2027-02-10"));
+        assert_eq!(m.replacement.as_deref(), Some("n"));
+        assert_eq!(
+            m.licence,
+            Some(LicenceNote {
+                name: "Sample licence".into(),
+                url: Some("https://example.com/l".into()),
+                note: "Read it first.".into(),
+                read: "2026-12-30".into(),
+            })
+        );
+        assert_eq!(models[1].licence, None, "a licence nobody has read yet");
+        let status: Vec<_> = models.iter().map(|m| m.status.unwrap()).collect();
+        assert_eq!(
+            status,
+            [
+                ModelStatus::ShutDown,
+                ModelStatus::Current,
+                ModelStatus::Preview,
+                ModelStatus::Deprecated,
+            ]
+        );
+        assert!(models.iter().all(|m| m.warnings.is_empty()));
+    }
+
+    /// The entry stays, with its other fields; only the field that can't be read goes.
+    #[test] // spec: CORE-174
+    fn an_unknown_status_or_a_date_that_is_not_one_is_dropped_with_a_warning() {
+        let text = "\
+- id: first
+- id: m
+  name: Sample
+  status: retired
+  last_verified: 2026-02-31
+  shutdown_date: soon
+  licence: {name: Sample licence, note: Read it first., read: last week}
+";
+        let models = read_models_yaml(text).unwrap();
+        assert!(models[0].warnings.is_empty());
+        let m = &models[1];
+        assert_eq!((m.id.as_str(), m.name.as_deref()), ("m", Some("Sample")));
+        assert_eq!(m.status, None);
+        assert_eq!(m.last_verified, None);
+        assert_eq!(m.shutdown_date, None);
+        assert_eq!(m.licence, None);
+        let at: Vec<&str> = m.warnings.iter().map(|w| w.pointer.as_str()).collect();
+        assert_eq!(
+            at,
+            [
+                "/1/status",
+                "/1/last_verified",
+                "/1/shutdown_date",
+                "/1/licence",
+            ]
+        );
     }
 
     /// A file's `source` is a hub only in one of the two shapes; any other,

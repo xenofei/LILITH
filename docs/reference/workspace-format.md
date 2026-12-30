@@ -366,19 +366,25 @@ Jobs that run without a workspace write no line.
 ```yaml
 - id: qwen-image-2512
   kind: image
+  status: current                 # current | preview | deprecated | shut_down
   source: hf:Qwen/Qwen-Image-2512
   files:
     - {path: ComfyUI/models/diffusion_models/qwen_image_2512.safetensors, sha256: "…", source: {hub: huggingface, repo: Qwen/Qwen-Image-2512, revision: main}}
   base_family: qwen-image
   license: Apache-2.0             # for reference only
+  licence: {name: Apache-2.0, url: "https://www.apache.org/licenses/LICENSE-2.0", note: "…", read: 2026-10-11}
   recommended: {steps: "…", cfg: "…", sampler: "…"}
   trigger_words: []
   vram_gb_min: "…"
   price: null                     # hosted models: e.g. {per_image: 0.03, currency: USD} or {input_per_mtok: 1, output_per_mtok: 4}
   last_verified: 2026-10-11
+  shutdown_date: null             # hosted models: the day the model stops, YYYY-MM-DD
+  replacement: null               # the id of the model that takes its place
   fallbacks: [z-image, flux2-klein-4b]
 ```
 
+- An entry's `source` is a text that says where the model came from. A file's `source` is a mapping, as described below.
+- `status`, `source`, `last_verified`, `shutdown_date`, `replacement` and `licence` are optional. `licence` is the licence note (spec CORE-174): `{name, url?, note, read}`, where `read` is the day the licence was read, or the word `unknown`. An unknown `status`, a date the calendar doesn't have, or a `licence` not of this shape is left out with a warning, and the entry stays.
 - A file's optional `source` records the hub it came from: `{hub: civitai, version_id: <the model version's id>}` or `{hub: huggingface, repo: <owner>/<name>, revision?: <a branch, tag or commit>}`. Any other, or one not of these shapes, counts as none. The shareable diagnostics bundle keeps a model file's name in its records only when its SHA-256 matches a file with a hub `source`, and in free text only a name that is wholly such a file's name (spec Appendix M); the suite never looks a hash up on a hub.
 
 `registry/providers.yaml`:
