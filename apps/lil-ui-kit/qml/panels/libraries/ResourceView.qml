@@ -2,7 +2,8 @@
 // name, kind, id, scope and when it was updated, Rename, Delete and "Show in Explorer", and its
 // `data` as read-only formatted JSON. It shows what the panel gives it and says what is pressed; the
 // panel makes the calls. Every string from the workspace goes through Core.shownText (the data line by
-// line, so its formatting stays) and is drawn as plain text.
+// line, so its formatting stays) and is drawn as plain text. What comes with LILITH has no file of
+// yours: it offers none of the three.
 import QtQuick
 import QtQuick.Controls.Basic as QQC
 import Lilith.UiKit
@@ -37,7 +38,9 @@ Item {
         return Words.shown(core, typeof name === "string" && name.trim() !== "" ? name : row.id, 200)
     }
     readonly property string scopeText: !row ? "" : row.scope === "workspace" ? "Workspace" : row.scope === "personal" ? "Personal"
-                                                    : Words.shown(core, row.scope, 40)
+                                                    : shipped ? "Comes with LILITH" : Words.shown(core, row.scope, 40)
+    // Part of LILITH itself: it can't be renamed or deleted, and there is no file to show.
+    readonly property bool shipped: !!row && row.scope === "shipped"
     // The data as it is shown.
     readonly property string dataText: detail ? formatted(detail.resource.data) : ""
     // The data holds an integer JavaScript can't hold exactly: it is shown rounded.
@@ -196,7 +199,7 @@ Item {
 
         Row {
             spacing: Theme.spacing
-            visible: !renameRow.visible
+            visible: !renameRow.visible && !root.shipped
 
             LButton {
                 id: renameButton
