@@ -95,7 +95,7 @@ struct Rig {
     hub: Arc<WorkspaceHub>,
     /// The workspace the rig's jobs run in ([`Rig::in_workspace`]); `None`: the suite's.
     open: Option<Arc<OpenWorkspace>>,
-    _telemetry: Arc<Telemetry>,
+    telemetry: Arc<Telemetry>,
 }
 
 /// The `WorkspaceRef` of the folder `ws`.
@@ -181,7 +181,7 @@ impl Rig {
             states,
             hub,
             open: None,
-            _telemetry: telemetry,
+            telemetry,
         }
     }
 
@@ -295,14 +295,25 @@ impl Rig {
 
     /// Closes the rig's databases (as a core's shutdown does), so another rig can open them.
     async fn close(mut self) {
-        let states = self.states.clone();
+        let (states, telemetry) = (self.states.clone(), self.telemetry.clone());
         if let Some(open) = self.open.take() {
             drop(open);
         }
         drop(self);
+        telemetry.shutdown().await.expect("telemetry.db closes");
         tokio::task::spawn_blocking(move || states.close())
             .await
             .unwrap();
+    }
+
+    /// [`Rig::close`], then removes the folder of `env`, the rig's, which nothing may hold a file
+    /// in any more: a task of the engines or the jobs that hasn't ended holds the databases open
+    /// past the test's end otherwise.
+    async fn shutdown(self, env: TestEnv) {
+        self.close().await;
+        if let Err(left) = env.close() {
+            panic!("the test's folder was left behind: {left:?}");
+        }
     }
 }
 
@@ -1681,6 +1692,7 @@ async fn agents_never_retry_interrupted_external_jobs() {
             .await
             .is_ok()
     );
+    rig.shutdown(env).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-069, CORE-120
@@ -1758,6 +1770,7 @@ async fn no_prompt_is_posted_once_the_shutdown_step_ran() {
         posted(&fake).is_empty(),
         "nothing was posted after the step"
     );
+    rig.shutdown(env).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-128, CORE-123
@@ -2599,6 +2612,7 @@ async fn withdrawn_then_restarted(clean: bool) {
     let bodies = posted(&fake);
     assert_eq!(bodies.len(), 2, "exactly one new POST /prompt: {bodies:?}");
     assert_ne!(bodies[1]["prompt_id"], old.as_str());
+    rig.shutdown(env).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-160, CORE-120, ARCH-021
@@ -2669,6 +2683,7 @@ async fn a_withdrawn_prompt_that_ran_after_all_is_taken_up_never_posted_again() 
         (after.external_id.as_deref(), after.withdrawn_id),
         (Some(old.as_str()), None)
     );
+    rig.shutdown(env).await;
 }
 
 /// Fix round 2, N1: a job held after its retry backoff (a pause came meanwhile) and then
@@ -3874,6 +3889,7 @@ async fn a_restart_holds_a_waiting_retry_only_without_external_side_effects() {
             "{case}: nothing of the retry's was posted"
         );
         fake.release(&outside);
+        rig.shutdown(env).await;
     }
 }
 

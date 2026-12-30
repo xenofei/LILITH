@@ -288,6 +288,25 @@ impl Rig {
         }
     }
 
+    /// Closes the telemetry's database and the states', then removes the test's folder, which
+    /// nothing may hold a file in any more: a task of the engines or the jobs that hasn't ended
+    /// holds them open past the test's end otherwise.
+    async fn shutdown(self) {
+        let Rig {
+            telemetry,
+            _states: states,
+            env,
+            ..
+        } = self;
+        telemetry.shutdown().await.expect("telemetry.db closes");
+        tokio::task::spawn_blocking(move || states.close())
+            .await
+            .unwrap();
+        if let Err(left) = env.close() {
+            panic!("the test's folder was left behind: {left:?}");
+        }
+    }
+
     /// Engines over the `suite.toml` written so far, reading sockets from `sockets`.
     fn engines(&self, sockets: Arc<dyn SocketTable>) -> Arc<Engines> {
         Engines::new(
@@ -828,6 +847,7 @@ async fn engines_status_shows_the_launch_profile_and_the_catalogue() {
             .filter(|r| r.path == "/api/features" || r.path.starts_with("/api/assets"))
             .count();
         assert_eq!(again, 1, "never /api/assets, and no second probe");
+        rig.shutdown().await;
     }
 
     // No engine runs: the profile an owned start would use, and no catalogue.
@@ -851,6 +871,7 @@ async fn engines_status_shows_the_launch_profile_and_the_catalogue() {
         "{shown}"
     );
     assert_eq!(shown["launch_profile"]["dynamic_vram"], false, "{shown}");
+    rig.shutdown().await;
 }
 
 #[test] // spec: ARCH-063, QA-032
@@ -1681,6 +1702,7 @@ async fn install_requires_an_exact_version_and_records_usage_and_restart_needed(
     rig.clock.advance(Duration::from_secs(1));
     engines.tick().await;
     assert!(!engines.status().await[0].restart_needed);
+    rig.shutdown().await;
 }
 
 /// A cancelled install is a `cancelled` usage record, timed in wall time.

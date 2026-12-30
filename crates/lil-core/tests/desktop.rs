@@ -153,6 +153,21 @@ impl Fx {
         }
     }
 
+    /// Closes the database, then removes the test's folder, which nothing may hold a file in any
+    /// more. A test with an auto-pause or keep-awake ends with it: their task holds the jobs, and
+    /// with them the database, until the runtime next polls it after its guard's drop.
+    async fn shutdown(self) {
+        let Fx {
+            _states: states,
+            env,
+            ..
+        } = self;
+        states.close();
+        if let Err(left) = env.close() {
+            panic!("the test's folder was left behind: {left:?}");
+        }
+    }
+
     fn caller(&self) -> JobCaller {
         JobCaller {
             idem_scope: "cli|none".into(),
@@ -346,6 +361,7 @@ async fn autopause_is_off_by_default() {
     assert!(!lane.paused, "{lane:?}");
     let id = fx.submit(Lane::GpuHeavy).await;
     fx.until_job(&id, running).await;
+    fx.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)] // spec: CORE-160
@@ -384,6 +400,7 @@ async fn autopause_adds_and_removes_the_fullscreen_reason() {
     assert!(fx.reasons().is_empty());
     fx.set(json!({"fullscreen_autopause": true})).await;
     assert_eq!(fx.reasons(), ["fullscreen"]);
+    fx.shutdown().await;
 }
 
 /// Review Focus 4: an automatic resume never undoes your own pause.
@@ -416,6 +433,7 @@ async fn fullscreen_reason_never_clears_a_manual_pause() {
 
     fx.jobs.resume(Lane::GpuHeavy, PauseReason::Manual).await;
     fx.until_job(&id, running).await;
+    fx.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)] // spec: CORE-160
@@ -440,6 +458,7 @@ async fn autopause_never_interrupts_the_executing_prompt() {
         .until_job(&second, |j| j.substatus.as_deref() == Some("queue_paused"))
         .await;
     assert_eq!(held.status, JobStatus::Queued);
+    fx.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -475,6 +494,7 @@ async fn keep_awake_is_held_only_while_a_gpu_heavy_job_runs() {
     fx.until_job(&cpu, finished).await;
     settle().await;
     assert!(!fx.fake.power_held());
+    fx.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)] // spec: ARCH-127
@@ -499,6 +519,7 @@ async fn keep_awake_off_releases_at_once() {
     fx.until_job(&gpu, finished).await;
     settle().await;
     assert!(!fx.fake.power_held());
+    fx.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)] // spec: ARCH-127
@@ -526,6 +547,7 @@ async fn keep_awake_unavailable_is_reported() {
         fx.until_job(&gpu, finished).await.status,
         JobStatus::Succeeded
     );
+    fx.shutdown().await;
 }
 
 /// Every report the route handed over: `(code, place)`.
@@ -604,6 +626,7 @@ async fn a_refused_hold_while_available_is_reported_once() {
     );
     fx.handler.open(&fourth);
     fx.until_job(&fourth, finished).await;
+    fx.shutdown().await;
 }
 
 /// Dropping keep-awake (the core's shutdown) releases a held request, and nothing holds it
@@ -657,6 +680,7 @@ async fn a_failed_release_is_tried_again() {
     fx.fake.set_power_available(true);
     fx.advance(RELEASE_RETRY_EVERY).await;
     assert!(!fx.fake.power_held(), "released on the retry");
+    fx.shutdown().await;
 }
 
 /// A log event: its message and its other fields, as `(name, value)` pairs.
