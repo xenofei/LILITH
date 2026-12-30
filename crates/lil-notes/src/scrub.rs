@@ -38,7 +38,7 @@
 //!    age secret keys (`AGE-SECRET-KEY-1…`), Slack (`xox[abpr]-…`), AWS key ids (`AKIA…`),
 //!    Google API keys (`AIza…`, `AQ.…`) and
 //!    JWT-shaped tokens (`eyJ….….…`): where a word starts, and glued to a word too
-//!    (`j_sk-ant-…`; Checkpoint A walkthrough) with a body of [`GLUED_BODY`] or more that
+//!    (`j_sk-ant-…`) with a body of [`GLUED_BODY`] or more that
 //!    looks like a secret ([`looks_secret`]; a JWT needs only the length). Each body is read
 //!    once, so the work grows linearly with the text. A token's placeholder also takes the rest
 //!    of the token one splitter cut off ([`tail_end`], PR #53 audit): a run of
@@ -65,8 +65,7 @@
 //!     closing parenthesis, or the word after it (two words after `Bearer`, `Basic`, `Digest`
 //!     or `Token`). A flag holding a scrub word (`--api-key`) takes the next argument as its
 //!     value, space-separated or the next element of an array; a `Debug` or tuple pair whose
-//!     quoted first element holds a scrub word (`("API_KEY", "…")`) its quoted second element
-//!     (Checkpoint A ruling).
+//!     quoted first element holds a scrub word (`("API_KEY", "…")`) its quoted second element.
 //!
 //! **Terminal control sequences** ([`strip_terminal`]): a CSI (`ESC [`, parameter and
 //! intermediate bytes, a final byte, or up to a placeholder the first round left), an OSC
@@ -365,7 +364,7 @@ struct Esc {
 }
 
 /// One text, with the length of the run of `\` that starts at each of its bytes, from a single
-/// backward pass, so no scan counts a run again at every byte of it (Checkpoint A ruling: a key
+/// backward pass, so no scan counts a run again at every byte of it (a key
 /// before a long run of `\` took quadratic time). The table borrows the text it was built from,
 /// and the helpers read both from it, so a table can never index another text.
 /// Each scan over a text builds one for that text.

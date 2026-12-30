@@ -66,8 +66,8 @@ const GIT_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long one check may take.
 const CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
 
-/// The sharing `log.jsonl` is opened with: read, write and delete (spike 14, question 4). A reader's
-/// handle never blocks the runner, and the runner's never blocks a reader.
+/// The sharing `log.jsonl` is opened with: read, write and delete (spike 14, question 4). A
+/// reader's handle never blocks the runner, and the runner's never blocks a reader.
 pub(crate) const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 
 /// The git commands the runner never runs, refused by name.

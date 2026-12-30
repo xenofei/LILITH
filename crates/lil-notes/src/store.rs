@@ -764,7 +764,7 @@ mod tests {
         let (_tmp, store) = store();
         let mut note = sample(Kind::Change, Size::Small);
         store.save_draft(&note).unwrap();
-        // Only `send` moves a draft out of `draft` (M2): a plain move is refused, naming `send`,
+        // Only `send` moves a draft out of `draft`: a plain move is refused, naming `send`,
         // and the note stays an editable draft.
         let err = store
             .set_state(&note.id, State::Queued, "app", None)
@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(store.get(&by_lil.id).unwrap().1.by, "lil");
 
         // A send that stopped after making note.json read-only, before the move, is finished
-        // by the next send (L1).
+        // by the next send.
         let mut halted = sample(Kind::Change, Size::Small);
         store.save_draft(&halted).unwrap();
         let halted_json = store.dir().join(halted.id.as_str()).join("note.json");

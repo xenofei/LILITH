@@ -39,8 +39,8 @@ pub fn shown_text(s: &str, max_chars: usize) -> String {
 }
 
 /// `s` without the Unicode `Default_Ignorable_Code_Point` characters (Unicode 16.0.0's
-/// `DerivedCoreProperties.txt`), which a reader can't see and which can split a word (CA-walk
-/// re-review, Appendix G "Toast XML"), except those that mean something shown:
+/// `DerivedCoreProperties.txt`), which a reader can't see and which can split a word
+/// (Appendix G "Toast XML"), except those that mean something shown:
 /// - the bidirectional controls [`shown_text`] shows as markers (U+200E, U+200F,
 ///   U+202A–U+202E, U+2066–U+2069);
 /// - the joiners of an emoji: a U+200D between pictographs (as [`shown_text`] keeps it), a
@@ -288,7 +288,7 @@ const EXTENDED_PICTOGRAPHIC: &[(char, char)] = &[
 mod tests {
     use super::*;
 
-    /// CA-walk re-review M-A: the invisible characters go, the shown bidi controls and the
+    /// The invisible characters go, the shown bidi controls and the
     /// joiners of an emoji stay.
     #[test] // spec: APP-022, ARCH-121
     fn default_ignorables_go_but_bidi_controls_and_emoji_joiners_stay() {

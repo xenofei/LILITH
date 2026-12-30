@@ -529,7 +529,7 @@ fn an_unregistered_workspace_folder_is_named_plainly() {
     );
 }
 
-/// PROTO-5: a registered workspace that isn't the default (`workspace.unsupported`) is handled by
+/// A registered workspace that isn't the default (`workspace.unsupported`) is handled by
 /// where it came from, as an unregistered one is. From its folder, `status` warns and shows the
 /// status without a workspace, exit 0 (a skill's `lil status --no-start` tells a running core by
 /// exit 0, ARCH-102); named with --workspace, it is never told to become the default.

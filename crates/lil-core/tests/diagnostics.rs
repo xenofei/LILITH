@@ -762,7 +762,7 @@ impl NetworkGuard {
     }
 }
 
-/// PROTO-1: a session whose workspace is no longer the default has every call refused with
+/// A session whose workspace is no longer the default has every call refused with
 /// `workspace.unsupported`. The Diagnostics panel's own `diagnostics.recent` read is one of
 /// them: recording it would publish a `diagnostics` event, which makes the panel read again,
 /// until the ring held nothing else. So is the app's probe, `caps.get`, sent every 15 s while only
