@@ -1,5 +1,5 @@
 //! The idle-time integrity pass (OPS-109; Appendix L "The integrity pass"): it re-hashes the
-//! files of every sealed version against their manifests and runs `PRAGMA quick_check` on the
+//! files of every sealed version against their manifests and runs `PRAGMA integrity_check` on the
 //! state databases, in small resumable steps, and reports what doesn't match. It reads; it never
 //! changes, moves or repairs anything.
 //!
@@ -16,7 +16,7 @@
 //! file's hash state ([`Partial`]: the SHA-256 state, the offset, and what tells an empty, all-zero
 //! or LFS-pointer file) with the cursor: the next step goes on from that offset when the file is
 //! still the same one (its file id, size and last write), and reads it from the start when it
-//! changed. A database is checked whole by `quick_check`: it waits for a step of its own when it
+//! changed. A database is checked whole by `integrity_check`: it waits for a step of its own when it
 //! doesn't fit what is left of one. Its reads run on a blocking thread, through the core's
 //! [`Probe`], and a database is checked through a read-only connection of its own, so no call
 //! ever waits for a step. `stop` is asked before each file and each block of [`BLOCK`] bytes, and
@@ -26,7 +26,7 @@
 //! **What a check finds** ([`Kind`]): a sealed file that isn't there is `missing`; one whose
 //! SHA-256 (an LFS pointer's `oid`) isn't its manifest's is `damaged` when it is empty or all
 //! zeros (the part of CORE-034's mark the file itself tells) and `changed` otherwise; a database
-//! whose `quick_check` fails, or that can't be read as a database, is `database`. A file that is
+//! whose `integrity_check` fails, or that can't be read as a database, is `database`. A file that is
 //! online-only in a synced folder (a cloud placeholder, [`FileIdentity::is_cloud_placeholder`])
 //! is never opened, so never downloaded: it is counted as skipped, and its finding, if it has
 //! one, stays; an online-only manifest is counted apart (`skipped_manifests`), and its files'
@@ -207,7 +207,7 @@ pub struct Status {
 pub struct DatabaseCheck {
     /// `suite state` or `workspace state`.
     pub role: String,
-    /// When its `quick_check` last ran to its end, RFC 3339 in UTC; `null` before the first.
+    /// When its `integrity_check` last ran to its end, RFC 3339 in UTC; `null` before the first.
     pub last_checked: Option<String>,
     /// It hasn't been checked whole for more than [`Timing::db_overdue`] (since the pass first
     /// knew it, when it never was).
@@ -1144,7 +1144,7 @@ fn walk(
             w.stopped = true;
             return w;
         }
-        let seen = match quick_check(&db.file, fp, stop) {
+        let seen = match check_database(&db.file, fp, stop) {
             DbCheck::Stopped { .. } => {
                 w.stopped = true;
                 return w;
@@ -1367,7 +1367,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What `PRAGMA quick_check` found.
+/// What [`check_database`] found.
 #[derive(Debug, PartialEq, Eq)]
 enum DbCheck {
     Ok,
@@ -1382,11 +1382,16 @@ enum DbCheck {
     },
 }
 
-/// `PRAGMA quick_check` on `file` through a read-only connection of its own, interrupted once
-/// `stop` says so. The watcher starts before the query, and once `stop` is true it interrupts
+/// SQLite's full check, `PRAGMA integrity_check`, on `file` through a read-only connection of its
+/// own, interrupted once `stop` says so. Unlike `quick_check`, it compares each index with its
+/// table. The watcher starts before the query, and once `stop` is true it interrupts
 /// again every millisecond until the query ends: SQLite forgets an interrupt that comes before
 /// a statement starts.
-fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + Sync)) -> DbCheck {
+fn check_database(
+    file: &Path,
+    fp: &FailPoints,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> DbCheck {
     use rusqlite::OpenFlags;
     if !file.is_file() {
         return DbCheck::Unread;
@@ -1424,7 +1429,7 @@ fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + S
             }
         });
         watching.wait();
-        let result = conn.prepare("PRAGMA quick_check").and_then(|mut stmt| {
+        let result = conn.prepare("PRAGMA integrity_check").and_then(|mut stmt| {
             stmt.query_map([], |r| r.get::<_, String>(0))
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
         });
@@ -1542,6 +1547,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use lil_platform::fs::{FileIdentity, SystemProbe, VolumeInfo};
+    use lil_testkit::damaged_index::{db_check, leave_a_job_out_of_its_index};
     use serde_json::json;
 
     use super::*;
@@ -1728,6 +1734,35 @@ mod tests {
         let conn = rusqlite::Connection::open(path).unwrap();
         let ok: Result<String, _> = conn.query_row("PRAGMA quick_check", [], |r| r.get(0));
         assert!(!matches!(ok, Ok(ref s) if s == "ok"), "{ok:?}");
+    }
+
+    /// An index that misses a row is damage only SQLite's full check sees: `quick_check` says
+    /// `ok`, and the pass finds the database all the same.
+    #[tokio::test] // spec: OPS-109
+    async fn a_database_whose_index_misses_a_row_is_found() {
+        let fx = fx();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let fatal: crate::state::OnFatal = Arc::new(|_: &str| {});
+        drop(StateDb::open(&db, crate::state::StateScope::Workspace, fatal).unwrap());
+        leave_a_job_out_of_its_index(&db);
+        assert_eq!(db_check(&db, "quick_check"), "ok");
+        assert_eq!(
+            db_check(&db, "integrity_check"),
+            "row 1 missing from index jobs_idem"
+        );
+        let t = Target {
+            scope: "0123456789abcdef".into(),
+            files: None,
+            databases: vec![Database {
+                path: WORKSPACE_DB_PATH.into(),
+                file: db,
+            }],
+        };
+        let pass = fx.pass(Arc::new(SystemProbe));
+        let report = run_cycle(&pass, &t, Start::Begin).await;
+        assert_eq!(report.found, [Kind::Database], "{report:?}");
+        fx.states.close();
     }
 
     async fn run_cycle(pass: &Pass, target: &Target, start: Start) -> Report {
@@ -2402,10 +2437,10 @@ mod tests {
         fx.states.close();
     }
 
-    /// A `stop` that is true while `quick_check` runs interrupts it: the query ends with
+    /// A `stop` that is true while a database is checked interrupts it: the query ends with
     /// SQLite's interrupted result, not by finishing, and the check says it was stopped.
     #[test] // spec: OPS-109
-    fn a_stop_during_quick_check_interrupts_it() {
+    fn a_stop_during_a_database_check_interrupts_it() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("small.db");
         rusqlite::Connection::open(&file)
@@ -2418,9 +2453,9 @@ mod tests {
             )
             .unwrap();
         let fp = FailPoints::none();
-        assert_eq!(quick_check(&file, &fp, &|| false), DbCheck::Ok);
+        assert_eq!(check_database(&file, &fp, &|| false), DbCheck::Ok);
         assert_eq!(
-            quick_check(&file, &fp, &|| true),
+            check_database(&file, &fp, &|| true),
             DbCheck::Stopped { interrupted: true }
         );
     }

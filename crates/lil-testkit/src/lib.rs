@@ -4,7 +4,7 @@
 //! with the watcher fence ([`RawPipe`]), the fake clock and ids for in-process tests
 //! ([`FakeClock`], [`SeqIds`]), fixture workspaces and isolated git ([`workspace`],
 //! [`gitops`]), open-handle holders ([`HandleHolder`]), folders nobody can list
-//! ([`Unlistable`]), fail points ([`failpoints`]), the
+//! ([`Unlistable`]), a state database with a damaged index ([`damaged_index`]), fail points ([`failpoints`]), the
 //! owner's test parameters ([`params`]), UTC date helpers ([`utc`]) and the owner-words check
 //! ([`owner_words`]); and the plan-3 fakes
 //! (QA-066): an in-process ComfyUI ([`FakeComfy`], also served by `lil-fake-comfyui`) and the
@@ -20,6 +20,7 @@ pub mod cleanup;
 pub mod clock;
 pub mod comfy_shapes;
 pub mod core;
+pub mod damaged_index;
 pub mod diagnostics_allow;
 pub mod env;
 pub mod failpoints;

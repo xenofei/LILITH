@@ -176,7 +176,7 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in an integrity step, after a file's first block is read: the step waits while
     // it errs, a minute at most (a test holds a step here, mid-hash).
     "integrity.mid_hash",
-    // Plan 6c: in an integrity step, as a database's `quick_check` starts: the step waits while
+    // Plan 6c: in an integrity step, as a database's check starts: the step waits while
     // it errs, a minute at most (a test holds a step here, in its database phase).
     "integrity.mid_check",
     // Plan 6c: in the integrity pass's idle look, once it found nothing holding the pass off

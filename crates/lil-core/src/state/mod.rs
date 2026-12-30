@@ -35,7 +35,7 @@
 //! **Parked for a backup** (ARCH-084, OPS-074). A backup's stage parks an actor
 //! ([`StateDb::park`]): after the jobs queued before it, the actor runs only the copies it is
 //! given ([`Parked::vacuum_into`]: `VACUUM INTO` on its own connection, then
-//! `PRAGMA quick_check` on the copy), and every other job waits in its queue until the
+//! `PRAGMA integrity_check` on the copy), and every other job waits in its queue until the
 //! [`Parked`] is dropped.
 //!
 //! **Stale rows.** On a read-write open, `running` idempotency rows (calls that died with an
@@ -1002,7 +1002,7 @@ impl std::fmt::Debug for ParkOrder {
 
 impl Parked {
     /// Copies the database, on the parked connection, to `path` (a file that must not exist
-    /// yet) with `VACUUM INTO`, then runs `PRAGMA quick_check` on the copy, opened read-only
+    /// yet) with `VACUUM INTO`, then runs `PRAGMA integrity_check` on the copy, opened read-only
     /// (OPS-071, OPS-074).
     ///
     /// # Errors
@@ -1039,17 +1039,17 @@ fn vacuum_checked(conn: &Connection, path: &Path) -> Result<(), StateError> {
     let copy =
         sqlite_files::open_untouched(path, true).map_err(|e| coded("opening the copy", &e))?;
     let report = copy
-        .prepare("PRAGMA quick_check")
+        .prepare("PRAGMA integrity_check")
         .and_then(|mut q| {
             q.query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
-        .map_err(|e| coded("the copy's quick_check", &e));
+        .map_err(|e| coded("the copy's integrity_check", &e));
     copy.close()
         .map_err(|(_, e)| coded("closing the copy", &e))?;
     let report = report?;
     if report != ["ok"] {
-        // quick_check names pages, tables and indexes, never the file.
+        // integrity_check names pages, tables and indexes, never the file.
         return Err(StateError::Corrupt(report.join("; ")));
     }
     Ok(())
@@ -1699,6 +1699,7 @@ fn open_workspace_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lil_testkit::damaged_index::{db_check, leave_a_job_out_of_its_index};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -1809,6 +1810,27 @@ mod tests {
             .unwrap();
         assert_eq!(json, "{}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// `VACUUM INTO` copies an index as it is, without building it anew, so the copy of a
+    /// database whose index misses a row misses it too. Such a database opens (the check at the
+    /// start is the quick one), and its copy for a backup is refused.
+    #[test] // spec: OPS-071, OPS-074
+    fn a_copy_whose_index_misses_a_row_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, to) = (dir.path().join("state.db"), dir.path().join("copy.db"));
+        let on_fatal: OnFatal = Arc::new(|_: &str| {});
+        drop(StateDb::open(&file, StateScope::Workspace, on_fatal.clone()).unwrap());
+        leave_a_job_out_of_its_index(&file);
+        let missing = "row 1 missing from index jobs_idem";
+        assert_eq!(db_check(&file, "quick_check"), "ok");
+        assert_eq!(db_check(&file, "integrity_check"), missing);
+
+        let db = StateDb::open(&file, StateScope::Workspace, on_fatal).unwrap();
+        let copied = runtime().block_on(async { db.park().await.unwrap().vacuum_into(&to).await });
+        assert_eq!(db_check(&to, "quick_check"), "ok");
+        assert_eq!(db_check(&to, "integrity_check"), missing);
+        assert_eq!(copied, Err(StateError::Corrupt(missing.to_string())));
     }
 
     /// A database whose actor is held inside a job until the returned sender is used, with

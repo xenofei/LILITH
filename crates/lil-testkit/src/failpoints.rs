@@ -98,7 +98,7 @@ pub const NAMES: &[&str] = &[
     "restore.before_fill_rename",
     // Plan 6c: in an integrity step, after a file's first block is read (it waits while it errs).
     "integrity.mid_hash",
-    // Plan 6c: in an integrity step, as a database's `quick_check` starts (it waits while it errs).
+    // Plan 6c: in an integrity step, as a database's check starts (it waits while it errs).
     "integrity.mid_check",
     // Plan 6c: an idle look that found nothing holding the pass off; a cycle's end saved.
     "integrity.idle_look",
