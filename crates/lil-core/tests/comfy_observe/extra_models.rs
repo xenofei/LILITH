@@ -6,6 +6,7 @@ use super::*;
 use lil_core::diagnostics::{Finding, State as FindingState};
 use lil_core::engines::comfyui::InventoryHandler;
 use lil_core::events::Reporter;
+use lil_platform::fs::{DriveKind, drive_kind};
 use lil_testkit::files::{remove_file, write_file};
 
 /// The real probe, but for a file with a `.held` one beside it: Windows won't say what it is.
@@ -170,9 +171,10 @@ async fn what_cannot_be_read_is_one_finding_until_a_scan_reads_everything() {
     }
 }
 
-/// Example files name a folder for every kind; most people have a few of them.
+/// Example files name a folder for every kind; most people have a few of them. One that isn't
+/// there holds nothing, so the model check goes on; one whose drive is off may hold the model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-130, QA-106
-async fn an_extra_folder_that_is_not_there_is_no_finding() {
+async fn an_extra_folder_that_is_not_there_is_no_finding_and_holds_nothing() {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     attach(&env, &fake, true);
@@ -182,9 +184,21 @@ async fn an_extra_folder_that_is_not_there_is_no_finding() {
     );
     let watched = Watched::new(&env).await;
     assert_eq!(watched.findings(), []);
-    // The model check can't tell, though: the folder's drive may be off.
-    let (done, _) = run_lora(&watched.rig, &fake, "gone.safetensors").await;
-    assert_eq!(done.status, JobStatus::Succeeded);
+    let (done, posted) = run_lora(&watched.rig, &fake, "gone.safetensors").await;
+    assert_eq!((done.status, posted), (JobStatus::Failed, 0));
+
+    let off = ('D'..='Z')
+        .rev()
+        .find(|l| drive_kind(*l) == DriveKind::NoRootDir);
+    let yaml = format!(
+        "a:\n  loras: {}:/loras\n",
+        off.expect("a free drive letter")
+    );
+    write_file(&fake.root().join("extra_model_paths.yaml"), yaml.as_bytes());
+    watched.scan_again().await;
+    assert_eq!(watched.findings(), []);
+    let (done, posted) = run_lora(&watched.rig, &fake, "gone.safetensors").await;
+    assert_eq!((done.status, posted), (JobStatus::Succeeded, 1));
 }
 
 /// Runs a graph with the LoRA `name`; how its job ended, and how many graphs ComfyUI has now.

@@ -134,7 +134,7 @@ pub fn inventory_spec(epoch: u64) -> JobSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scan {
     pub files: Vec<ModelFile>,
-    /// The folders and model files that are there and couldn't be read.
+    /// The folders and model files that couldn't be read or are away.
     pub unread: Vec<Unread>,
 }
 
@@ -297,9 +297,10 @@ pub async fn scan(
             .map_err(|e| ScanError::State(e.to_string()))?;
     }
     files.sort_by(|a, b| (&a.path, a.hidden).cmp(&(&b.path, b.hidden)));
-    let mut unread = walked.unreadable;
-    unread.retain(|u| u.why.is_some());
-    Ok(Scan { files, unread })
+    Ok(Scan {
+        files,
+        unread: walked.unreadable,
+    })
 }
 
 /// The paths ([`ModelFile::path`]) of the model files of the ComfyUI in `root` with the command
@@ -310,7 +311,7 @@ pub async fn scan(
 pub(super) fn list_paths(root: &Path, args: &[String]) -> Option<Vec<String>> {
     let folders = model_folders(root, args);
     let walked = walk_all(&root.join("models"), &folders, &SystemProbe);
-    let all_read = folders.unread.is_empty() && walked.unreadable.iter().all(|u| u.why.is_none());
+    let all_read = folders.unread.is_empty() && walked.unreadable.is_empty();
     all_read.then(|| walked.files.into_iter().map(|f| f.rel).collect())
 }
 

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lil_core::engines::comfyui::inventory::{self, ModelFile};
-use lil_core::engines::comfyui::{ModelFolders, UnreadKind, model_folders};
+use lil_core::engines::comfyui::{ModelFolders, Unread, UnreadKind, model_folders};
 use lil_core::state::StateRegistry;
-use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
+use lil_platform::fs::{DriveKind, FileIdentity, Probe, SystemProbe, VolumeInfo, drive_kind};
 use lil_testkit::TestEnv;
 use lil_testkit::files::{sha256_bytes, write_file};
 
@@ -291,8 +291,6 @@ fn what_cannot_be_read_is_named_and_the_rest_goes_on() {
             [
                 (extra.clone(), UnreadKind::PathsFile, true),
                 (place.at("missing.yaml"), UnreadKind::PathsFile, true),
-                // Not there, which is no fault.
-                (place.at("gone"), UnreadKind::Folder, false),
             ]
         );
         assert_eq!(place.dirs(&read, "loras"), [ROOT_LORAS, "good"]);
@@ -300,6 +298,38 @@ fn what_cannot_be_read_is_named_and_the_rest_goes_on() {
     // Without the root's file there is nothing to read there.
     lil_testkit::files::remove_file(&extra);
     assert_eq!(place.read(&["main.py"]).unread, []);
+}
+
+/// A drive letter no volume has.
+fn free_drive() -> char {
+    let mut letters = ('D'..='Z').rev();
+    let free = letters.find(|l| drive_kind(*l) == DriveKind::NoRootDir);
+    free.expect("a free drive letter")
+}
+
+/// Example files name a folder for every kind: one that isn't there holds nothing. One whose
+/// drive is off, or that a link leads to, may come back.
+#[test] // spec: CORE-130
+fn a_folder_that_is_not_there_holds_nothing_unless_it_is_away() {
+    let place = Place::new();
+    place.yaml("a:\n  base_path: ..\n  loras: gone/deep\n");
+    let read = place.read(&[]);
+    assert_eq!((place.dirs(&read, "loras").len(), read.unread), (1, vec![]));
+
+    let off = PathBuf::from(format!(r"{}:\shared\loras", free_drive()));
+    junction(&place.at("link"), &place.at("away"));
+    place.yaml(&format!(
+        "a:\n  base_path: ..\n  loras: |\n    {}\n    link/loras\n",
+        off.display()
+    ));
+    let read = place.read(&[]);
+    assert_eq!(place.dirs(&read, "loras"), [ROOT_LORAS]);
+    let away = |path| Unread {
+        path,
+        kind: UnreadKind::Folder,
+        why: None,
+    };
+    assert_eq!(read.unread, [away(off), away(place.at(r"link\loras"))]);
 }
 
 /// A folder counts once in a kind, where it is first, whatever name leads to it.
@@ -539,7 +569,7 @@ async fn the_hashes_of_a_folder_that_is_away_are_kept() {
     assert_eq!((files.len(), opened, rows()), (4, 2, 2));
 
     // Away: the link leads nowhere.
-    unlink(&link);
+    rename(&place.at("drive"), &place.at("off"));
     assert_eq!(scan(&place, &states).await, (vec![], 0));
     assert_eq!(rows(), 2);
     // So is the file that names the folder.
@@ -548,14 +578,14 @@ async fn the_hashes_of_a_folder_that_is_away_are_kept() {
     assert_eq!(rows(), 2);
 
     place.yaml(yaml);
-    junction(&link, &place.at("drive"));
+    rename(&place.at("off"), &place.at("drive"));
     lil_testkit::files::remove_file(&place.at(r"drive\b.safetensors"));
     let (files, opened) = scan(&place, &states).await;
     assert_eq!((files.len(), opened, rows()), (2, 0, 1));
 }
 
-/// Removes the junction at `link`; what it leads to stays.
+/// Gives the folder `from` the name `to`.
 #[allow(clippy::disallowed_methods)]
-fn unlink(link: &Path) {
-    std::fs::remove_dir(link).unwrap();
+fn rename(from: &Path, to: &Path) {
+    std::fs::rename(from, to).unwrap();
 }

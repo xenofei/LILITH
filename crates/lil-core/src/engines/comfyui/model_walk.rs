@@ -26,8 +26,8 @@ pub(super) struct Found {
     pub id: FileIdentity,
 }
 
-/// What a walk found: the model files, and the folders and model files it could not read (a
-/// folder's cached rows are kept: it may be back next time).
+/// What a walk found: the model files, and the folders and model files it could not read or that
+/// are away (a folder's cached rows are kept: it may be back next time).
 #[derive(Default)]
 pub(super) struct Walked {
     pub files: Vec<Found>,
@@ -137,7 +137,7 @@ pub(super) fn walk(dir: &Path, probe: &dyn Probe) -> Walked {
         let entries = match probe.read_dir(&at) {
             Ok(entries) => entries,
             Err(e) => {
-                out.unreadable.push(Unread::folder(at, &e));
+                out.unreadable.extend(Unread::folder(at, &e));
                 continue;
             }
         };

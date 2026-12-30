@@ -83,8 +83,8 @@ pub struct ModelFolders {
     /// Kind by kind, each kind's in the order ComfyUI looks in them; a real folder once in a
     /// kind. The root's own are here whether or not they exist.
     pub folders: Vec<ModelFolder>,
-    /// The extra paths files that couldn't be read, and the folders they name that couldn't,
-    /// those that aren't there included: models may be there.
+    /// The extra paths files that couldn't be read, and the folders they name that couldn't or
+    /// are away: models may be there.
     pub unread: Vec<Unread>,
 }
 
@@ -134,7 +134,7 @@ pub fn model_folders(root: &Path, args: &[String]) -> ModelFolders {
                 && let Err(e) = SystemProbe.read_dir(&dir)
             {
                 if !out.unread.iter().any(|u| u.path == dir) {
-                    out.unread.push(Unread::folder(dir, &e));
+                    out.unread.extend(Unread::folder(dir, &e));
                 }
             } else if seen.insert(folder_key(&dir, &SystemProbe)) {
                 let kind = kind.clone();
