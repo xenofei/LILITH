@@ -1046,7 +1046,13 @@ pub fn lock_exclusive(path: &Path) -> std::io::Result<Option<LockedFile>> {
 /// (`try_lock_append`, ARCH-081). `None` at once when another holder has the lock: the caller
 /// polls under its retry budget. With the lock held the file is read, a torn last line is
 /// closed with `\n`, `make_line` gets the text as it then is (so the seq comes from what is
-/// really there), and the line goes out in one `write_all`. Returns the line.
+/// really there), and the line goes out in one `write_all`, then is flushed before the lock is
+/// released: it is on the disk before the caller removes the row that protects it. Windows
+/// flushes a handle with append access alone. Returns the line.
+///
+/// # Errors
+/// The open's, the read's, the write's or the flush's error; after a flush that failed the line
+/// may be in the log.
 #[allow(clippy::disallowed_methods)]
 pub fn append_locked(
     path: &Path,
@@ -1072,6 +1078,7 @@ pub fn append_locked(
     let line = make_line(&text);
     out.push_str(&line);
     (&file).write_all(out.as_bytes())?;
+    lil_platform::fs::flush(&file)?;
     drop(lock);
     Ok(Some(line))
 }
