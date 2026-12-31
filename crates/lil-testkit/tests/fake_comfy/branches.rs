@@ -114,6 +114,22 @@ fn a_picture_depends_on_everything_that_leads_to_it() {
     assert_eq!(of("a.png"), of("c.png"));
 }
 
+/// A release that comes before the prompt waits counts too: a test sees a saved file sooner than
+/// the wait after it.
+#[test] // spec: QA-066
+fn a_release_ahead_of_the_wait_counts() {
+    let fake = FakeComfy::start();
+    let graph = pictures(&[7, 8]);
+    let (first, second) = (uuid(51), uuid(52));
+    fake.hold_next_after(0);
+    post(&fake, &first, &graph);
+    fake.hold_next_after(1);
+    post(&fake, &second, &graph);
+    fake.release(&second);
+    fake.release(&first);
+    saved(&fake, &ended(&fake, &second), "203");
+}
+
 /// The `executing` node ids of the prompt `id`, in order, up to its end.
 fn executed_order(ws: &mut Ws, id: &str) -> Vec<String> {
     let Ws { rt, stream } = ws;

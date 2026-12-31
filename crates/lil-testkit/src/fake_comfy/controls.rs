@@ -69,10 +69,12 @@ impl FakeComfy {
         self.shared.lock().hold_next.push_back(outputs);
     }
 
-    /// Lets a held prompt (or an outside one) finish. Unknown ids are ignored.
+    /// Lets a held prompt (or an outside one) finish, also one that would only wait later. Unknown
+    /// ids are ignored.
     pub fn release(&self, prompt_id: &str) {
         if let Some(p) = self.shared.lock().prompt_mut(prompt_id) {
             p.held = false;
+            p.hold_after = None;
         }
         self.shared.wake.notify_one();
     }
