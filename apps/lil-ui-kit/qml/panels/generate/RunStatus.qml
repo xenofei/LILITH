@@ -364,7 +364,7 @@ Column {
                         said + "Then press Retry: LILITH starts ComfyUI itself when it isn't running."]
             if (e.code === "model.missing")
                 return ["A file of the model is missing, so no picture was made.",
-                        said + "Put it in its folder, then press Retry."]
+                        said + "Press Retry when it is there."]
             return ["It failed, so no picture was added.",
                     said + (e.fix && e.fix.user_hint ? shown(e.fix.user_hint, 300) + " " : "") + "Press Retry to try again."]
         }
