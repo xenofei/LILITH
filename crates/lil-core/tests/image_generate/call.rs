@@ -1,5 +1,7 @@
 //! What a call refuses before there is a job, and what it answers at once.
 
+use std::sync::Barrier;
+
 use lil_testkit::TestApp;
 use lil_testkit::files::{remove_file, write_file};
 use serde_json::{Value, json};
@@ -188,6 +190,40 @@ fn a_repeated_call_is_one_job() {
     rig.done(&first);
     let later = rig.pipe.tool_ok("image.generate", args, Some("one"));
     assert_eq!(first, later);
+    assert_eq!(rig.graphs().len(), 1);
+}
+
+/// The same call sent by four callers at once is one job too: one that comes while the first is
+/// still running is told so, and gets the job when it asks again.
+#[test] // spec: CORE-016, PFP-R2
+fn one_call_from_several_callers_at_once_is_one_job() {
+    let mut rig = Rig::new();
+    let args = without(request(2), &["seed", "seed_mode"]);
+    let at_once = Barrier::new(4);
+    let answers: Vec<Value> = std::thread::scope(|threads| {
+        let callers: Vec<_> = (0..4)
+            .map(|_| {
+                let (at_once, args) = (&at_once, &args);
+                let mut pipe = session(&rig.env, &rig.ws);
+                threads.spawn(move || {
+                    at_once.wait();
+                    let mut answer = Value::Null;
+                    until("the call is answered", || {
+                        answer = pipe.tool("image.generate", args.clone(), Some("one"));
+                        answer["error"]["code"] != "idempotency.in_progress"
+                    });
+                    assert_eq!(answer["status"], "ok", "{answer}");
+                    answer["structured"].clone()
+                })
+            })
+            .collect();
+        callers.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    for answer in &answers {
+        assert_eq!(answer, &answers[0]);
+    }
+    rig.done(&answers[0]);
+    assert_eq!(rig.runs(&answers[0]).len(), 1);
     assert_eq!(rig.graphs().len(), 1);
 }
 
