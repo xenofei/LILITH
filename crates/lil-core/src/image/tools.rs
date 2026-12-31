@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::adapters::uses_negative;
-use super::files::{Look, MissingFile, State, kinds_of};
+use super::files::{Look, MissingFile, State, finish_files, kinds_of};
 use super::profiles::{Chosen, Refused, all, default_profile};
 use super::{IMAGE_MODULE, generate, words};
 use crate::engines::tools::{EnginesSlot, engines_of};
@@ -27,7 +27,8 @@ const PROFILES_DESCRIPTION: &str = "Lists the model profiles a picture can be ma
     its model files are in ComfyUI's folders. installed; unchecked (files of the right size are \
     there, and the job reads them before the first picture); missing (missing names each file, \
     its size and its folder below ComfyUI's models); or unknown (why says the reason). \
-    is_default marks the one a picture gets when none is named, for project or, without it, the \
+    finish has state, why and missing again, for the files image.finish needs; it is null for a \
+    profile that finishes no pictures. is_default marks the one a picture gets when none is named, for project or, without it, the \
     current project. refused lists the profiles that can't be used, with why. Reads no model \
     file and starts nothing.";
 
@@ -66,6 +67,18 @@ struct ProfileRow {
     uses_negative: bool,
     add_ons: Vec<AddOnRow>,
     licence: LicenceRow,
+    state: StateWord,
+    /// Why the files are missing, or why nothing is known of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    missing: Vec<MissingFile>,
+    /// The files a finish needs; `null` for a profile without one.
+    finish: Option<FilesRow>,
+}
+
+/// Whether some of a profile's files are there.
+#[derive(Debug, Serialize, JsonSchema)]
+struct FilesRow {
     state: StateWord,
     /// Why the files are missing, or why nothing is known of them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,13 +123,26 @@ enum StateWord {
     Unknown,
 }
 
-fn profile_row(chosen: Chosen, state: State, default: &str) -> ProfileRow {
+fn files_row(state: State) -> FilesRow {
     let (state, why, missing) = match state {
         State::Installed(_) => (StateWord::Installed, None, Vec::new()),
         State::Unchecked => (StateWord::Unchecked, None, Vec::new()),
         State::Missing(files) => (StateWord::Missing, Some(words::missing(&files)), files),
         State::Unknown(why) => (StateWord::Unknown, Some(why), Vec::new()),
     };
+    FilesRow {
+        state,
+        why,
+        missing,
+    }
+}
+
+fn profile_row(chosen: Chosen, state: State, finish: Option<State>, default: &str) -> ProfileRow {
+    let FilesRow {
+        state,
+        why,
+        missing,
+    } = files_row(state);
     let profile = chosen.profile;
     ProfileRow {
         is_default: chosen.id == default,
@@ -134,6 +160,7 @@ fn profile_row(chosen: Chosen, state: State, default: &str) -> ProfileRow {
         state,
         why,
         missing,
+        finish: finish.map(files_row),
     }
 }
 
@@ -177,7 +204,7 @@ async fn profiles(
     let (mut usable, mut refused) = (Vec::new(), Vec::new());
     for profile in all(ctx, resources).await? {
         match profile {
-            Ok(chosen) => usable.push(chosen),
+            Ok(chosen) => usable.push((finish_files(&chosen.profile), chosen)),
             Err(Refused {
                 id,
                 name,
@@ -193,15 +220,22 @@ async fn profiles(
     }
     let kinds: Vec<&str> = usable
         .iter()
-        .flat_map(|c| kinds_of(&c.profile.files, &c.profile.add_ons))
+        .flat_map(|(finish, c)| {
+            let of_finish = finish.iter().flat_map(|files| kinds_of(files, &[]));
+            kinds_of(&c.profile.files, &c.profile.add_ons)
+                .into_iter()
+                .chain(of_finish)
+        })
         .collect();
     let look = Look::take(&engines, &kinds).await;
     let (default, _) = default_profile(ctx);
     let profiles: Vec<ProfileRow> = usable
         .into_iter()
-        .map(|chosen| {
-            let state = look.state(&chosen.profile.files, &chosen.profile.add_ons);
-            profile_row(chosen, state, &default)
+        .map(|(finish, chosen)| {
+            let add_ons = &chosen.profile.add_ons;
+            let state = look.state(&chosen.profile.files, add_ons);
+            let finish = finish.map(|files| look.state(&files, add_ons));
+            profile_row(chosen, state, finish, &default)
         })
         .collect();
     let summary = format!("{} model profile(s)", profiles.len());

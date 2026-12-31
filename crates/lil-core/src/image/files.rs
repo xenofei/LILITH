@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lil_protocol::{CodeSpec, Detail, ErrorBody, codes};
-use lil_schema::model_profile::{AddOn, FileRole, ProfileFile};
+use lil_schema::model_profile::{AddOn, FileRole, ModelProfile, ProfileFile};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::json;
@@ -73,6 +73,14 @@ pub enum Absence {
     InCloud,
     /// A file that may be it and can't be read.
     Unreadable,
+}
+
+/// The files the finish of `profile` loads, besides its add-ons: its own model and upscaler, and the
+/// drafts' text encoder and VAE. `None` when it has no finish.
+pub fn finish_files(profile: &ModelProfile) -> Option<Vec<ProfileFile>> {
+    let finish = profile.finish.as_ref()?;
+    let of_drafts = profile.files.iter().filter(|f| f.role != FileRole::Model);
+    Some(finish.files.iter().chain(of_drafts).cloned().collect())
 }
 
 /// A file to look for.

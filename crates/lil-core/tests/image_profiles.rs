@@ -59,13 +59,29 @@ const MODEL: (&str, &str, &[u8]) = ("diffusion_models", "draw.safetensors", b"th
 const ENCODER: (&str, &str, &[u8]) = ("text_encoders", "words.safetensors", b"the text encoder");
 const VAE: (&str, &str, &[u8]) = ("vae", "pixels.safetensors", b"the vae");
 const ADD_ON: (&str, &str, &[u8]) = ("loras", "style/ink.safetensors", b"an add-on");
+// Those of its finish.
+const FINISH_MODEL: (&str, &str, &[u8]) =
+    ("diffusion_models", "fine.safetensors", b"the finish model");
+const UPSCALER: (&str, &str, &[u8]) = ("upscale_models", "larger.safetensors", b"the upscaler");
+
+/// A file as a profile names it.
+fn file(role: &str, (folder, name, content): (&str, &str, &[u8])) -> Value {
+    json!({"role": role, "folder": folder, "name": name, "size": content.len(),
+           "sha256": sha256_bytes(content)})
+}
+
+/// A `finish` that names [`FINISH_MODEL`] and [`UPSCALER`].
+fn finish() -> Value {
+    json!({
+        "files": [file("finish_model", FINISH_MODEL), file("upscaler", UPSCALER)],
+        "pass": {"steps": 12, "cfg": 4.5, "sampler": "euler", "scheduler": "simple"},
+        "scale": 1.5,
+        "denoise": 0.35,
+    })
+}
 
 /// A profile's `data` that names [`MODEL`], [`ENCODER`] and [`VAE`].
 fn profile() -> Value {
-    let file = |role: &str, (folder, name, content): (&str, &str, &[u8])| {
-        json!({"role": role, "folder": folder, "name": name, "size": content.len(),
-               "sha256": sha256_bytes(content)})
-    };
     json!({
         "adapter": "anima",
         "dialect": "anima",

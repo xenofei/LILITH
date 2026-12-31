@@ -115,6 +115,47 @@ async fn a_broken_copy_still_hides_the_shipped_profile() {
     assert!(refused["why"].as_str().unwrap().contains("steps"));
 }
 
+/// A finish has files of its own and takes the text encoder, the VAE and the add-ons of the drafts:
+/// a file that only the drafts need doesn't stand in its way, nor the other way round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-130, IMG-187
+async fn the_list_says_of_the_finish_what_the_finish_needs() {
+    let fake = FakeComfy::start();
+    let fx = Fx::new(fake.port(), &fake.root());
+    let mut data = profile_with_add_on();
+    data["finish"] = finish();
+    Fx::save(&fx.workspace_library(), "mine", "Mine", &data);
+    let states = async || {
+        let answer = fx.call("image.profiles", json!({})).await.unwrap();
+        let row = row(&answer, "mine").clone();
+        let missing: Vec<Value> = row["finish"]["missing"].as_array().unwrap().clone();
+        let missing: Vec<Value> = missing.iter().map(|f| f["name"].clone()).collect();
+        (
+            row["state"].clone(),
+            row["finish"]["state"].clone(),
+            missing,
+        )
+    };
+    for file in [MODEL, ENCODER, VAE, ADD_ON, FINISH_MODEL] {
+        put(&fake.root(), file);
+    }
+    let (state, finish, missing) = states().await;
+    assert_eq!((state, finish), (json!("unchecked"), json!("missing")));
+    assert_eq!(missing, [UPSCALER.1]);
+
+    put(&fake.root(), UPSCALER);
+    let model = fake.root().join("models").join(MODEL.0).join(MODEL.1);
+    std::fs::remove_file(model).unwrap();
+    let (state, finish, missing) = states().await;
+    assert_eq!((state, finish), (json!("missing"), json!("unchecked")));
+    assert!(missing.is_empty());
+
+    let vae = fake.root().join("models").join(VAE.0).join(VAE.1);
+    std::fs::remove_file(vae).unwrap();
+    let (_, finish, missing) = states().await;
+    assert_eq!(finish, "missing");
+    assert_eq!(missing, [VAE.1]);
+}
+
 /// One row a profile, with what a panel shows and the state of its files; no file is read and no
 /// loader asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-110, CORE-130
@@ -143,7 +184,7 @@ async fn the_list_shows_each_profile_with_the_state_of_its_files() {
                          "sha256": sha256_bytes(ADD_ON.2), "strength": 0.8}],
             "licence": {"name": "A licence", "note": "Any use.", "flags": [],
                         "read": "2026-12-24"},
-            "state": "unchecked", "missing": [],
+            "state": "unchecked", "missing": [], "finish": null,
         })
     );
     let anima = row(&answer, "anima");
@@ -159,6 +200,23 @@ async fn the_list_shows_each_profile_with_the_state_of_its_files() {
         "{why}"
     );
     assert!(why.contains("253 MB, in `models\\vae`"), "{why}");
+    let finish = &anima["finish"];
+    assert_eq!(finish["state"], "missing");
+    let names = |files: &Value| -> Vec<String> {
+        let files = files.as_array().unwrap().iter();
+        files.map(|f| f["name"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(
+        names(&finish["missing"]),
+        [
+            "GleamPaletteANIMA_v3.safetensors",
+            "2x-AnimeSharpV4_RCAN.safetensors",
+            "qwen_3_06b_base.safetensors",
+            "qwen_image_vae.safetensors"
+        ]
+    );
+    let why = finish["why"].as_str().unwrap();
+    assert!(why.contains("31 MB, in `models\\upscale_models`"), "{why}");
     assert_eq!(answer["refused"], json!([]));
     let asked = |r: &FakeRequest| r.path.contains("object_info");
     assert!(!fake.requests().iter().any(asked), "the loaders were asked");
