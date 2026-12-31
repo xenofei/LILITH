@@ -38,6 +38,7 @@ pub(super) fn upgrade_ws(
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     let reply_tx;
+    let features;
     let preview_metadata = Arc::new(AtomicBool::new(false));
     let serial = {
         let mut st = shared.lock();
@@ -53,6 +54,7 @@ pub(super) fn upgrade_ws(
         st.clients.retain(|c| c.client_id != client_id);
         // Weak: a restart drops the client's sender, which must close its socket.
         reply_tx = tx.downgrade();
+        features = server_features(st.generation);
         st.clients.push(Client {
             serial,
             client_id,
@@ -80,8 +82,7 @@ pub(super) fn upgrade_ws(
                                 if flags["data"]["supports_preview_metadata"] == true {
                                     preview_metadata.store(true, Ordering::SeqCst);
                                 }
-                                let reply =
-                                    json!({"type": "feature_flags", "data": server_features()});
+                                let reply = json!({"type": "feature_flags", "data": features});
                                 if let Some(tx) = reply_tx.upgrade() {
                                     let _ = tx.send(Message::text(reply.to_string()));
                                 }
@@ -114,15 +115,25 @@ pub(super) fn upgrade_ws(
         .expect("a valid response")
 }
 
-/// The server's `feature_flags` reply: ComfyUI 0.42.1's core flags, with its default 100 MB
-/// upload size.
-fn server_features() -> Value {
+/// The server's flags, in its `feature_flags` reply and as `GET /api/features`: ComfyUI 0.49.3's,
+/// with its default 100 MB upload size and its asset catalogue off. `generation` counts the
+/// fake's restarts: `server_boot_id` is new after each.
+pub(super) fn server_features(generation: u64) -> Value {
     json!({
+        "show_signin_button": false,
+        "enable_telemetry": false,
+        "partner_run_gate_enabled": true,
+        "partner_node_token": true,
+        "local_web_sso": true,
+        "local_mcp_connect": false,
         "supports_preview_metadata": true,
+        "supports_progress_text_metadata": true,
         "supports_model_type_tags": true,
         "max_upload_size": 100 * 1024 * 1024,
-        "extension": {"manager": {"supports_v4": true, "supports_csrf_post": true}},
+        "extension": {"manager": {"supports_v4": true}},
         "node_replacements": true,
-        "assets": true,
+        "assets": false,
+        "server_boot_id": format!("{generation:032x}"),
+        "deploy_to_cloud": false,
     })
 }

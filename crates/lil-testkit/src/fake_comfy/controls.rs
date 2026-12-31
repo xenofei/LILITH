@@ -155,7 +155,7 @@ impl FakeComfy {
     }
 
     /// What `GET /api/features` answers: `status` with the JSON `body` (default: 200 with
-    /// `{"supports_preview_metadata": true, "assets": false}`, as ComfyUI 0.42.1 with its asset
+    /// the flags of the websocket's `feature_flags` reply, as ComfyUI 0.49.3 with its asset
     /// catalogue off).
     pub fn set_features(&self, status: u16, body: Value) {
         self.shared.lock().features = Some((status, body.to_string()));
@@ -257,7 +257,8 @@ impl FakeComfy {
     }
 
     /// From now on `GET /api/jobs/{id}` of a finished prompt has the key `key` too, with `value`:
-    /// what a newer ComfyUI adds there.
+    /// what a newer ComfyUI adds there. With `null` it doesn't have the key at all: what an older
+    /// one lacks.
     pub fn add_to_job_details(&self, key: &str, value: Value) {
         self.shared.lock().job_extra.insert(key.into(), value);
     }

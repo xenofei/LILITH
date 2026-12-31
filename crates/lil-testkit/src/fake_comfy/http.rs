@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::files::{upload, view};
 use super::prompt::Prompt;
 use super::queue::{cancel, cancel_batch, list_jobs, post_prompt, post_queue, start_now};
-use super::websocket::upgrade_ws;
+use super::websocket::{server_features, upgrade_ws};
 use super::{FakeRequest, Shared};
 
 /// A whole response body.
@@ -176,6 +176,7 @@ async fn handle(
                     let mut job = p.job(true);
                     if let (true, Some(fields)) = (p.finished(), job.as_object_mut()) {
                         fields.extend(st.job_extra.clone());
+                        fields.retain(|_, v| !v.is_null());
                     }
                     json_response(StatusCode::OK, &job)
                 }
@@ -234,12 +235,11 @@ async fn handle(
         }
         (&Method::GET, ["node_replacements"]) => json_response(StatusCode::OK, &json!({})),
         (&Method::GET, ["features"]) => {
-            let (status, body) = shared.lock().features.clone().unwrap_or_else(|| {
-                (
-                    200,
-                    json!({"supports_preview_metadata": true, "assets": false}).to_string(),
-                )
-            });
+            let (status, body) = {
+                let st = shared.lock();
+                let set = st.features.clone();
+                set.unwrap_or_else(|| (200, server_features(st.generation).to_string()))
+            };
             respond(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 "application/json",
@@ -308,7 +308,7 @@ fn system_stats(argv: &[String]) -> Value {
             "os": "nt",
             "ram_total": 34_359_738_368_u64,
             "ram_free": 17_179_869_184_u64,
-            "comfyui_version": "0.41.0",
+            "comfyui_version": "0.49.3",
             "required_frontend_version": "1.0.0",
             "python_version": "3.12.0 (fake)",
             "pytorch_version": "2.11.0+cu130",

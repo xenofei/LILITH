@@ -1,9 +1,10 @@
-//! What ComfyUI says since the version the fake was recorded from (0.42.1), up to 0.49.3, and
-//! what the core does with it: new keys and messages are ignored, and a node that goes from
-//! running back to pending (0.48.0) never takes the job back to waiting (CORE-117, CORE-130).
+//! The versions of ComfyUI that the core works with: the tested one, 0.49.3, which the fake
+//! answers like; 0.42.1 before it, which says less; and later ones, whose new keys and messages
+//! are ignored. A node that goes from running back to pending (0.48.0) never takes the job back
+//! to waiting (CORE-117, CORE-130).
 //!
-//! Each test runs a test core against the in-process `FakeComfy` and says the new things through
-//! it while the job's prompt is held after its sampler.
+//! Each test runs a test core against the in-process `FakeComfy` and says what is different
+//! through it.
 
 use std::time::{Duration, Instant};
 
@@ -132,22 +133,38 @@ impl Held {
         let artifacts = &waited["job"]["result"]["artifacts"];
         assert_eq!(artifacts.as_array().map(Vec::len), Some(1), "{waited}");
     }
+
+    /// What the core knows of ComfyUI's asset catalogue.
+    fn asset_catalogue(&mut self) -> Value {
+        let engines = self.pipe.tool_ok("engines.status", json!({}), None);
+        engines["engines"][0]["asset_catalogue"].clone()
+    }
+
+    /// The detail of the finished prompt says to the client that it is done.
+    fn assert_done(&self) {
+        let client = ComfyClient::new(&self.fake.url()).unwrap();
+        let state = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(client.state(&self.prompt_id))
+            .unwrap();
+        assert!(matches!(state, RemoteState::Done(_)), "{state:?}");
+    }
 }
 
 fn job(pipe: &mut RawPipe, id: &str) -> Value {
     pipe.tool_ok("jobs.list", json!({"ids": [id]}), None)["jobs"][0].clone()
 }
 
-/// New keys (`execution_meta` in a job's detail since 0.44.0, more feature flags) and messages
-/// nobody asked for change nothing: neither the job nor what the core knows of ComfyUI.
+/// New keys (in a job's detail, more feature flags) and messages nobody asked for change nothing:
+/// neither the job nor what the core knows of ComfyUI.
 #[test] // spec: CORE-130, CORE-117
 fn what_a_newer_comfyui_adds_is_ignored() {
     let fake = FakeComfy::start();
     let flags = json!({"supports_preview_metadata": true, "assets": true,
-                       "server_boot_id": "b1", "a_flag_nobody_announced": {"on": true}});
+                       "a_flag_nobody_announced": {"on": true}});
     fake.set_features(200, flags.clone());
     let meta = json!({"3": {"node_id": "3", "display_node": "3"}});
-    fake.add_to_job_details("execution_meta", meta.clone());
+    fake.add_to_job_details("a_key_nobody_announced", meta.clone());
     let mut held = Held::new(fake);
     let before = held.job();
     held.fake
@@ -160,17 +177,25 @@ fn what_a_newer_comfyui_adds_is_ignored() {
     for key in ["status", "substatus", "phase", "error"] {
         assert_eq!(after[key], before[key], "{key}: {after}");
     }
-    let engines = held.pipe.tool_ok("engines.status", json!({}), None);
-    assert_eq!(engines["engines"][0]["asset_catalogue"], "on", "{engines}");
+    assert_eq!(held.asset_catalogue(), "on");
     held.finish();
+    held.assert_done();
+}
 
-    // The detail of the finished prompt, with the new key, still says that it is done.
-    let client = ComfyClient::new(&held.fake.url()).unwrap();
-    let state = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(client.state(&held.prompt_id))
-        .unwrap();
-    assert!(matches!(state, RemoteState::Done(_)), "{state:?}");
+/// What 0.42.1 doesn't say yet isn't missed: a job's detail has no `execution_meta` (0.44.0), and
+/// there are only six feature flags.
+#[test] // spec: CORE-130, CORE-117
+fn what_an_older_comfyui_lacks_is_not_missed() {
+    let fake = FakeComfy::start();
+    let flags = json!({"supports_preview_metadata": true, "supports_model_type_tags": true,
+        "max_upload_size": 104_857_600, "node_replacements": true, "assets": false,
+        "extension": {"manager": {"supports_v4": true, "supports_csrf_post": true}}});
+    fake.set_features(200, flags);
+    fake.add_to_job_details("execution_meta", Value::Null);
+    let mut held = Held::new(fake);
+    assert_eq!(held.asset_catalogue(), "off");
+    held.finish();
+    held.assert_done();
 }
 
 /// Since 0.48.0 a node that has started goes back to pending while it waits for inputs it asked

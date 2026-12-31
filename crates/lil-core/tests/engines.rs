@@ -1306,7 +1306,7 @@ async fn attached_when_something_already_answers() {
         (EngineClass::Attached, EngineState::Ready, Listen::Loopback)
     );
     assert_eq!(status.pid, Some(std::process::id()), "the listener");
-    assert_eq!(status.version.as_deref(), Some("0.41.0"));
+    assert_eq!(status.version.as_deref(), Some("0.49.3"));
     // A start finds it and starts nothing; the suite never stops or restarts it.
     let started = engines.start(EngineKind::ComfyUi).await.unwrap();
     assert_eq!(started.class, EngineClass::Attached);

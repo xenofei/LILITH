@@ -2,7 +2,7 @@
 //! `127.0.0.1:<free port>`. The `lil-fake-comfyui` binary serves the same fake for tests that
 //! need a separate process.
 //!
-//! It answers the endpoints the core uses, in ComfyUI 0.41.0's shapes as far as the core reads
+//! It answers the endpoints the core uses, in ComfyUI 0.49.3's shapes as far as the core reads
 //! them (spec Appendix B.3): `GET /system_stats`, `POST /prompt`, `GET /queue`, `GET /api/jobs`,
 //! `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`, `POST /api/jobs/cancel` (the batch
 //! cancel), `POST /queue {"delete"?, "clear"?}` (takes pending prompts out of the queue, never a

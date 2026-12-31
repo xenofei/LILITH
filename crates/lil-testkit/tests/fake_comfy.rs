@@ -350,6 +350,15 @@ fn fake_comfy_outside_prompts_carry_their_graph() {
     assert_eq!(done["workflow"]["prompt"], g, "{done}");
     assert_eq!(done["outputs"], json!({}), "{done}");
     assert_eq!(done["execution_status"]["status_str"], "success", "{done}");
+    assert_eq!(done["execution_meta"], json!({}), "{done}");
+
+    // A test changes the detail: a key of its own, and one left out, as a ComfyUI before 0.44.0
+    // has no `execution_meta`.
+    fake.add_to_job_details("a_new_key", json!(1));
+    fake.add_to_job_details("execution_meta", Value::Null);
+    let changed = get(&fake, &format!("/api/jobs/{id}"));
+    assert_eq!(changed["a_new_key"], 1, "{changed}");
+    assert!(changed.get("execution_meta").is_none(), "{changed}");
 }
 
 #[test] // spec: QA-066, ARCH-021

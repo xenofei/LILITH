@@ -159,6 +159,7 @@ impl Prompt {
             job["workflow"] = json!({"prompt": self.graph, "extra_data": self.extra_data});
             job["outputs"] = Value::Object(self.outputs.clone());
             job["execution_status"] = self.status();
+            job["execution_meta"] = self.meta();
         }
         // ComfyUI prunes fields that are `None`.
         if let Value::Object(fields) = &mut job {
@@ -185,7 +186,7 @@ impl Prompt {
         })
     }
 
-    /// The history `meta`: one entry per output node (ComfyUI 0.42.1).
+    /// The history `meta`, and `execution_meta` of a job's detail: one entry per output node.
     fn meta(&self) -> Value {
         let meta: Map<String, Value> = self
             .outputs
