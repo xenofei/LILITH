@@ -762,5 +762,5 @@ todo = "Choose \"Run the check again\". If it comes back, back up in the Backups
 
 ["model.unreadable"]
 happened = "Something ComfyUI may load models from can't be read: a file that lists extra model folders, a folder of models or a model file."
-matters = "Models there may be missing from LILITH's lists. A picture whose model is gone is sent to ComfyUI all the same, and fails there."
+matters = "Models there may be missing from LILITH's lists, and a picture that needs one of them can't be drawn."
 todo = "Read the details, which say why it can't be read; the core's log names it. Mend it, or take it out of ComfyUI's settings. LILITH looks again the next time ComfyUI starts."
