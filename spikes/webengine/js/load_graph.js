@@ -7,6 +7,8 @@
 //   workflow null (or a name not already open) -> workflowService.afterLoadNewGraph ->
 //   workflowStore.createNewTemporary(...) + openWorkflow: a new temporary tab; the tabs already
 //   open are kept. Returns false if the graph could not be configured.
+// Since 1.58.5 loads are queued: the call resolves when this graph has been loaded, after those
+// queued before it. In 1.61.21 it resolves to undefined when another load took its place.
 (function (b64, requestId) {
     const flags = (window.__wwFlags = window.__wwFlags || {});
     flags[requestId] = 'pending';
@@ -29,7 +31,7 @@
         }
         try {
             const ok = await window.app.loadGraphData(graph, true, true, null, { openSource: 'worldwright' });
-            flags[requestId] = ok === false ? 'error:loadGraphData returned false' : 'ok';
+            flags[requestId] = ok ? 'ok' : 'error:loadGraphData returned ' + ok;
         } catch (e) {
             flags[requestId] = 'error:' + (e && e.message ? e.message : e);
         }

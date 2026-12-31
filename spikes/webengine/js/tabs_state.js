@@ -1,5 +1,6 @@
 // Test helper (criterion 1): the open workflow tabs, the active one, and a hash of each tab's
-// node/link shape (ids, types, modes, links, subgraphs) taken from its stored state.
+// node/link shape (ids, types, modes, links, subgraphs) taken from its stored state; and the
+// frontend's version.
 (function () {
     const ws = window.app.extensionManager.workflow;
     const fnv = (s) => {
@@ -14,6 +15,7 @@
             .map((s) => [s.id, (s.nodes || []).map((n) => [n.id, n.type, n.mode]), s.links || []])
     })) : null;
     return JSON.stringify({
+        frontend: window.__COMFYUI_FRONTEND_VERSION__,
         active: ws.activeWorkflow ? ws.activeWorkflow.path : null,
         open: ws.openWorkflows.map((w) => ({
             path: w.path, temporary: w.isTemporary, modified: w.isModified,

@@ -115,6 +115,8 @@ pwsh -File spikes/webengine/run-checks.ps1          # build + all phases + resul
 spikes/webengine/build/cmake/bin/webengine.exe      # no --phase: just shows ComfyUI (Task 8)
 ```
 
+Changed on 2026-12-30, after the results below: the script takes ComfyUI's address and folders as parameters (`Get-Help spikes/webengine/run-checks.ps1 -Full`), and it waits for the result of each load instead of a time, because the frontend queues its loads since 1.58.5. Criterion 1's 3 s are recorded and no longer judged. The scratch ComfyUI takes the port after the main one.
+
 ## 4. Pass criteria
 
 Copied verbatim from the plan (Task 6, step 1) before the spike was run:
