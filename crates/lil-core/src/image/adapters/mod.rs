@@ -144,7 +144,7 @@ fn unknown_adapter(p: &ModelProfile) -> ErrorBody {
     bug(&format!("There is no adapter `{}`.", p.adapter))
 }
 
-fn bug(what: &str) -> ErrorBody {
+pub(super) fn bug(what: &str) -> ErrorBody {
     ErrorBody::new(
         &codes::CORE_BUG,
         format!("{what} This is a bug in LILITH."),

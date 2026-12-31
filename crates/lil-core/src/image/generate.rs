@@ -34,7 +34,7 @@ use crate::tools::asset_tools::{Asset, asset_of, invalid};
 use crate::tools::{CallCtx, Registry, typed_tool, with_estimate_key};
 
 /// The largest seed: what a JavaScript number, and so the app's panel, holds exactly.
-const MAX_SEED: u64 = (1 << 53) - 1;
+pub(super) const MAX_SEED: u64 = (1 << 53) - 1;
 /// The watchdog's yardstick for each picture after the first.
 const SECS_EACH: u32 = 60;
 
@@ -109,7 +109,10 @@ async fn generate(
     args: GenerateArgs,
 ) -> Result<(GenerateResult, String), ErrorBody> {
     let asset = match &args.asset_id {
-        Some(id) => existing(ctx, args.project.clone(), id).await?,
+        Some(id) => {
+            let or = "leave asset_id out to make a new asset";
+            existing(ctx, args.project.clone(), id, or).await?.0
+        }
         None => fresh(ctx, args.project.clone()).await?,
     };
     if args.prompt.trim().is_empty() {
@@ -198,7 +201,12 @@ async fn fresh(ctx: &CallCtx, project: Option<String>) -> Result<Asset, ErrorBod
 ///
 /// # Errors
 /// The sentence that says why not, with the nearest size it takes.
-fn fits(profile: &str, rules: &SizeRules, width: u32, height: u32) -> Result<(), String> {
+pub(super) fn fits(
+    profile: &str,
+    rules: &SizeRules,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
     let nearest = nearest_side(width, rules).zip(nearest_side(height, rules));
     if nearest == Some((width, height)) {
         return Ok(());
@@ -251,7 +259,7 @@ fn random_seed(id: &str) -> u64 {
 }
 
 /// More than the pictures' files can take: four bytes for each point.
-fn most_bytes(width: u32, height: u32, count: u32) -> u64 {
+pub(super) fn most_bytes(width: u32, height: u32, count: u32) -> u64 {
     (u64::from(width) * u64::from(height))
         .saturating_mul(4)
         .saturating_mul(u64::from(count))

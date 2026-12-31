@@ -4,7 +4,7 @@
 //! |---|---|---|---|
 //! | `image.profiles` | read | `{project?}` | [`ProfilesResult`] |
 //!
-//! `image.generate` is in [`generate`].
+//! `image.generate` is in [`generate`], `image.finish` in [`finish`].
 
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::adapters::uses_negative;
 use super::files::{Look, MissingFile, State, finish_files, kinds_of};
 use super::profiles::{Chosen, Refused, all, default_profile};
-use super::{IMAGE_MODULE, generate, words};
+use super::{IMAGE_MODULE, finish, generate, words};
 use crate::engines::tools::{EnginesSlot, engines_of};
 use crate::projects::{ProjectFile, read_project, unknown_project};
 use crate::resources::{ResourceScope, Resources};
@@ -242,10 +242,11 @@ async fn profiles(
     Ok((ProfilesResult { profiles, refused }, summary))
 }
 
-/// Registers `image.profiles` and `image.generate` on `reg`; `engines` is filled before the core
-/// serves.
+/// Registers `image.profiles`, `image.generate` and `image.finish` on `reg`; `engines` is filled
+/// before the core serves.
 pub fn register_image_tools(reg: &mut Registry, resources: &Arc<Resources>, engines: &EnginesSlot) {
     generate::register(reg, resources, engines);
+    finish::register(reg, resources, engines);
     let (resources, engines) = (resources.clone(), engines.clone());
     reg.register(typed_tool(
         "image.profiles",

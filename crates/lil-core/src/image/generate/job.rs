@@ -60,6 +60,7 @@ fn draw<'a>(
             seeds: &request.seeds,
             new_asset: request.new_asset,
             asker: &request.asker,
+            made_from: None,
             recipe: &recipe,
         };
         let mut said = Vec::new();

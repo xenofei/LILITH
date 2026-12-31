@@ -1,7 +1,7 @@
 //! The asset that a round of pictures goes into.
 
 use lil_protocol::{ErrorBody, codes};
-use lil_schema::Status;
+use lil_schema::{Manifest, Status};
 
 use super::IMAGE_ASSET;
 use crate::pipeline::candidate::damaged;
@@ -9,7 +9,8 @@ use crate::store::StoreError;
 use crate::tools::CallCtx;
 use crate::tools::asset_tools::{Asset, asset_of, invalid, read_manifest, unknown_asset};
 
-/// The asset `asset_id`, for a new round.
+/// The asset `asset_id`, for a new round, and its manifest. `or` is what a refusal says can be done
+/// instead, as an order: "pick another one".
 ///
 /// # Errors
 /// [`asset_of`]'s; `asset.unknown`; `manifest.needs_repair`; `params.invalid` for an asset of
@@ -18,7 +19,8 @@ pub(super) async fn existing(
     ctx: &CallCtx,
     project: Option<String>,
     asset_id: &str,
-) -> Result<Asset, ErrorBody> {
+    or: &str,
+) -> Result<(Asset, Manifest), ErrorBody> {
     let asset = asset_of(ctx, project, asset_id).await?;
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
     let manifest = read_manifest(asset.store(), &asset.manifest)
@@ -37,7 +39,7 @@ pub(super) async fn existing(
             ctx,
             format!(
                 "The asset `{asset_id}` is of the type `{}`, and pictures go into one of the type \
-                 `{IMAGE_ASSET}`. Leave asset_id out to make a new asset.",
+                 `{IMAGE_ASSET}`, so {or}.",
                 lil_parse::shown_text(&kind, 80)
             ),
         ));
@@ -45,14 +47,13 @@ pub(super) async fn existing(
     let undo = match view.status {
         Some(Status::Blocked) => "Unblock it",
         Some(Status::Deprecated) => "Bring it back",
-        _ => return Ok(asset),
+        _ => return Ok((asset, manifest)),
     };
     let status = view.status.map_or("", Status::as_str);
     Err(ErrorBody::new(
         &codes::STATUS_INVALID_TRANSITION,
         format!(
-            "The asset `{asset_id}` is {status}, so it takes no new pictures. {undo} first, or \
-             leave asset_id out to make a new asset."
+            "The asset `{asset_id}` is {status}, so it takes no new pictures. {undo} first, or {or}."
         ),
         ctx.trace_id.clone(),
     ))

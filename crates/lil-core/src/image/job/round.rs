@@ -55,6 +55,9 @@ pub(in crate::image) struct Drawn<'a> {
     /// The asset is this job's own and has no folder yet.
     pub(in crate::image) new_asset: bool,
     pub(in crate::image) asker: &'a Asker,
+    /// The picture they were made from, as a path in the asset; `None` when from nothing. They take
+    /// over its trust record (`pipeline::record::inherit_from`).
+    pub(in crate::image) made_from: Option<&'a str>,
     /// The run's recipe, of the seed of its first picture and the engine's environment.
     pub(in crate::image) recipe: RecipeOf<'a>,
 }
@@ -148,17 +151,24 @@ async fn plan(
     let made = pictures.len();
     let staged: Vec<StagedFile> = (1_u32..)
         .zip(pictures)
-        .map(|(take, (branch, output))| StagedFile {
-            from: output.path,
-            name: format!("{run_id}_{take}.png"),
-            sha256: output.sha256,
-            entry: Map::from_iter([
+        .map(|(take, (branch, output))| {
+            let mut entry = Map::from_iter([
                 ("seed".to_string(), json!(seed_of(branch))),
                 ("take".to_string(), json!(take)),
                 ("primary".to_string(), json!(true)),
-            ]),
-            // The suite made it: nothing to be trusted or not.
-            trust: None,
+            ]);
+            if let Some(from) = drawn.made_from {
+                entry.insert("role".to_string(), json!("derived"));
+                entry.insert("from".to_string(), json!(from));
+            }
+            StagedFile {
+                from: output.path,
+                name: format!("{run_id}_{take}.png"),
+                sha256: output.sha256,
+                entry,
+                // The suite made it: nothing of its own to be trusted or not.
+                trust: None,
+            }
         })
         .collect();
     let folder = dir.join(&format!("candidates/{run_id}")).map_err(failed)?;

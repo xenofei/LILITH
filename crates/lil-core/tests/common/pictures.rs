@@ -1,4 +1,4 @@
-//! What the test programs of `image.generate` share: a core with a workspace, a ComfyUI that has
+//! What the test programs of `image.generate` and `image.finish` share: a core with a workspace, a ComfyUI that has
 //! the files of a small model profile, and how a test reads what a job left.
 //!
 //! The core is the real one, on a thread of the test's process, with the fake ComfyUI (QA-038).
@@ -43,16 +43,39 @@ pub const FILES: [(&str, &str, &str, &[u8]); 3] = [
     ("vae", "vae", "pixels.safetensors", b"the vae"),
 ];
 
+/// The files of its finish.
+pub const FINISH_FILES: [(&str, &str, &str, &[u8]); 2] = [
+    (
+        "finish_model",
+        "diffusion_models",
+        "fine.safetensors",
+        b"the finish model",
+    ),
+    (
+        "upscaler",
+        "upscale_models",
+        "larger.safetensors",
+        b"the upscaler",
+    ),
+];
+
 /// The profile's data. Its settings use the negative prompt.
 pub fn profile() -> Value {
+    let file = |(role, folder, name, content): (&str, &str, &str, &[u8])| {
+        json!({"role": role, "folder": folder, "name": name, "size": content.len(),
+               "sha256": sha256_bytes(content)})
+    };
     json!({
         "adapter": "anima",
         "dialect": "anima",
-        "files": FILES.map(|(role, folder, name, content)| {
-            json!({"role": role, "folder": folder, "name": name, "size": content.len(),
-                   "sha256": sha256_bytes(content)})
-        }),
+        "files": FILES.map(file),
         "draft": {"steps": 8, "cfg": 4.0, "sampler": "euler", "scheduler": "simple"},
+        "finish": {
+            "files": FINISH_FILES.map(file),
+            "pass": {"steps": 12, "cfg": 4.5, "sampler": "euler", "scheduler": "simple"},
+            "scale": 1.5,
+            "denoise": 0.35,
+        },
         "size": {"multiple": 16, "min_side": 512, "max_side": 1536, "presets": [[1024, 1024]]},
         "loras": true,
         "licence": {"name": "A licence", "note": "Any use.", "flags": [], "read": "2026-12-24"},
@@ -70,7 +93,7 @@ pub fn save_profile(ws: &Path, id: &str, data: &Value) {
 /// A ComfyUI that has the profile's files and lists them.
 pub fn comfy() -> FakeComfy {
     let fake = FakeComfy::start();
-    for (_, folder, name, content) in FILES {
+    for (_, folder, name, content) in FILES.into_iter().chain(FINISH_FILES) {
         write_file(&fake.root().join("models").join(folder).join(name), content);
     }
     fake.set_argv(&[&fake.root().join("main.py").display().to_string()]);
@@ -81,11 +104,13 @@ pub fn comfy() -> FakeComfy {
 /// The loaders' lists with the profile's files in them, and `add_ons`.
 pub fn object_info(add_ons: &[&str]) -> Value {
     let [model, words, pixels] = FILES.map(|(_, _, name, _)| name);
+    let [finish_model, upscaler] = FINISH_FILES.map(|(_, _, name, _)| name);
     for_pictures(&ModelFiles {
-        diffusion_models: &[model],
+        diffusion_models: &[model, finish_model],
         text_encoders: &[words],
         vae: &[pixels],
         loras: add_ons,
+        upscale_models: &[upscaler],
         ..ModelFiles::default()
     })
 }
@@ -224,6 +249,12 @@ impl Rig {
         let answer = self.pipe.tool("image.generate", args, Some(&key()));
         assert_eq!(answer["status"], "error", "{answer}");
         answer["error"].clone()
+    }
+
+    /// Calls `image.finish` with the candidate ref `picture`; its result.
+    pub fn finish(&mut self, picture: &str) -> Value {
+        let args = json!({"ref": picture});
+        self.pipe.tool_ok("image.finish", args, Some(&key()))
     }
 
     /// Waits until the job that `called` named is final; the job.
