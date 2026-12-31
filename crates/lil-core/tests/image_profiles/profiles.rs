@@ -144,13 +144,13 @@ async fn the_list_says_of_the_finish_what_the_finish_needs() {
 
     put(&fake.root(), UPSCALER);
     let model = fake.root().join("models").join(MODEL.0).join(MODEL.1);
-    std::fs::remove_file(model).unwrap();
+    lil_testkit::files::remove_file(&model);
     let (state, finish, missing) = states().await;
     assert_eq!((state, finish), (json!("missing"), json!("unchecked")));
     assert!(missing.is_empty());
 
     let vae = fake.root().join("models").join(VAE.0).join(VAE.1);
-    std::fs::remove_file(vae).unwrap();
+    lil_testkit::files::remove_file(&vae);
     let (_, finish, missing) = states().await;
     assert_eq!(finish, "missing");
     assert_eq!(missing, [VAE.1]);

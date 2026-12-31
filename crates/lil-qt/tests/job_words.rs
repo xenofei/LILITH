@@ -27,7 +27,7 @@ const DIAGNOSTICS_SOURCES: &[&str] = &[
     "tools/orphan_tools.rs",
 ];
 
-/// The `JobSpec` kinds the scan can't read because they are passed through from a variable,
+/// The kinds of a `JobSpec` or a `JobHandler` that the scan can't read because they are passed through from a variable,
 /// by file and expression, each with its reason. Any other kind it can't read fails the test.
 const PASSED_THROUGH: &[(&str, &str, &str)] = &[
     (
@@ -151,8 +151,8 @@ struct Scan {
 }
 
 /// Every job kind the core's sources name: each `JobHandler`'s `fn kind`, each `JobSpec`'s
-/// `kind` and each `<NAME>_KIND` string constant. A `JobHandler`'s kind it can't read is
-/// `unread`; so is a `JobSpec`'s, unless it is in [`PASSED_THROUGH`].
+/// `kind` and each `<NAME>_KIND` string constant. A `JobHandler`'s or a `JobSpec`'s kind it can't
+/// read is `unread`, unless it is in [`PASSED_THROUGH`].
 fn job_kinds(files: &[(String, String)]) -> Scan {
     let mut scan = Scan {
         kinds: Vec::new(),
@@ -162,6 +162,11 @@ fn job_kinds(files: &[(String, String)]) -> Scan {
         if !scan.kinds.iter().any(|(k, _)| *k == kind) {
             scan.kinds.push((kind, file.to_string()));
         }
+    };
+    let passed_through = |file: &str, expr: &str| {
+        PASSED_THROUGH
+            .iter()
+            .any(|(f, e, _)| *f == file && *e == expr)
     };
     for entry in files {
         let (file, text) = entry;
@@ -181,6 +186,7 @@ fn job_kinds(files: &[(String, String)]) -> Scan {
             let expr = rest[..rest.find('}').unwrap()].trim();
             match kind_of(files, entry, expr) {
                 Some(kind) => add(&mut scan, kind, file),
+                None if passed_through(file, expr) => {}
                 None => scan.unread.push((file.clone(), expr.to_string())),
             }
         }
@@ -210,9 +216,7 @@ fn job_kinds(files: &[(String, String)]) -> Scan {
             };
             match kind_of(files, entry, expr) {
                 Some(kind) => add(&mut scan, kind, file),
-                None if PASSED_THROUGH
-                    .iter()
-                    .any(|(f, e, _)| f == file && *e == expr) => {}
+                None if passed_through(file, expr) => {}
                 None => scan.unread.push((file.clone(), expr.to_string())),
             }
         }
