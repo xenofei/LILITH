@@ -28,6 +28,8 @@ pub struct Chosen {
     pub scope: ResourceScope,
     /// [`profile_hash`] of the profile's data, as a recipe keeps it.
     pub hash: String,
+    /// The data itself, for a job that must not read it again.
+    pub data: Value,
     pub profile: ModelProfile,
 }
 
@@ -83,6 +85,7 @@ fn read(stored: Stored) -> Result<Chosen, Refused> {
             name: resource.name,
             scope,
             profile,
+            data: resource.data,
         }),
         Err(e) => Err(refuse(resource.name, e.to_string())),
     }

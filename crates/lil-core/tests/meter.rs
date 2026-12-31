@@ -126,7 +126,7 @@ impl WindowHandler {
                 artifacts: Vec::new(),
                 record: (args["record"] == true).then(record_plan),
                 windows: Vec::new(),
-                stopped: (args["stopped"] == true).then(|| cancelled_error(&job.trace_id)),
+                stopped: (args["stopped"] == true).then(|| cancelled_error(&job.trace_id).into()),
             }),
         }
     }

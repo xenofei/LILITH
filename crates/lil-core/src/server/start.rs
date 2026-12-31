@@ -158,6 +158,7 @@ async fn start_serving_unboxed(
     jobs.set_stall_after(cfg.stall_after);
     jobs.spawn_stall_check(lifecycle.drain_token());
     let engines = jobs::start_engines(core, &jobs, &modules).await;
+    register::picture_jobs(&jobs, &engines);
     diagnostics::record_environment(core, &diagnostics, &core_run);
     jobs::start_inbox(core, &modules.inbox, &engines);
     let models = jobs::set_admission(core, &jobs, &engines);

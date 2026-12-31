@@ -18,7 +18,7 @@ use super::Installed;
 pub use anima::ANIMA_VERSION;
 
 /// The most pictures of one request.
-const MAX_PICTURES: u32 = 8;
+pub(super) const MAX_PICTURES: u32 = 8;
 /// How many ids each picture has, and the shared nodes before the first.
 const IDS_EACH: u32 = 100;
 

@@ -17,9 +17,10 @@ use super::suite_settings::{power_settings, thumbnail_cache_cap_mib, watch_outpu
 use crate::desktop::{DesktopSettingsStore, UiApps};
 use crate::diagnostics::{Diagnostics, Store, register_diagnostics_tools};
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
+use crate::engines::Engines;
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
 use crate::events::{CORE_PROCESS, PlaceComponent};
-use crate::image::register_image_tools;
+use crate::image::{GenerateHandler, register_image_tools};
 use crate::inbox::{Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
 use crate::interchange::{Interchange, register_interchange_tools};
@@ -336,6 +337,11 @@ pub(super) fn job_handlers(
     integrity.set_jobs(jobs);
     jobs.register(IntegrityJob::new(integrity));
     BackupJobs { run, restore }
+}
+
+/// The handler of the picture jobs, once the engines that draw them are there.
+pub(super) fn picture_jobs(jobs: &Arc<Jobs>, engines: &Arc<Engines>) {
+    jobs.register(Arc::new(GenerateHandler::new(Arc::downgrade(engines))));
 }
 
 /// The folder of the core executable, where installed apps' `apps\` folder is (APP-061).

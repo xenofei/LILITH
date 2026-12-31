@@ -181,12 +181,12 @@ impl TestJobHandler {
                 job.trace_id.clone(),
             ))
         };
-        let done = |stopped| JobDone {
+        let done = |stopped: Option<ErrorBody>| JobDone {
             structured: json!({"attempt": job.attempt}),
             artifacts: Vec::new(),
             record: None,
             windows: Vec::new(),
-            stopped,
+            stopped: stopped.map(Box::new),
         };
         if args.engine.is_some() {
             job.failpoint("jobs.after_post").map_err(io)?;

@@ -3,10 +3,12 @@
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
 //! | `image.profiles` | read | `{project?}` | [`ProfilesResult`] |
+//!
+//! `image.generate` is in [`generate`].
 
 use std::sync::Arc;
 
-use lil_protocol::{EffectClass, ErrorBody, codes};
+use lil_protocol::{EffectClass, ErrorBody};
 use lil_schema::model_profile::{AddOn, LicenceNote};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use super::adapters::uses_negative;
 use super::files::{Look, MissingFile, State, kinds_of};
 use super::profiles::{Chosen, Refused, all, default_profile};
-use super::{IMAGE_MODULE, words};
-use crate::engines::tools::EnginesSlot;
+use super::{IMAGE_MODULE, generate, words};
+use crate::engines::tools::{EnginesSlot, engines_of};
 use crate::projects::{ProjectFile, read_project, unknown_project};
 use crate::resources::{ResourceScope, Resources};
 use crate::tools::{CallCtx, Registry, typed_tool};
@@ -171,13 +173,7 @@ async fn profiles(
             return Err(error);
         }
     }
-    let engines = engines.get().ok_or_else(|| {
-        ErrorBody::new(
-            &codes::CORE_BUG,
-            "The engines are not running. This is a bug in LILITH.",
-            ctx.trace_id.clone(),
-        )
-    })?;
+    let engines = engines_of(engines, ctx)?;
     let (mut usable, mut refused) = (Vec::new(), Vec::new());
     for profile in all(ctx, resources).await? {
         match profile {
@@ -199,7 +195,7 @@ async fn profiles(
         .iter()
         .flat_map(|c| kinds_of(&c.profile.files, &c.profile.add_ons))
         .collect();
-    let look = Look::take(engines, &kinds).await;
+    let look = Look::take(&engines, &kinds).await;
     let (default, _) = default_profile(ctx);
     let profiles: Vec<ProfileRow> = usable
         .into_iter()
@@ -212,8 +208,10 @@ async fn profiles(
     Ok((ProfilesResult { profiles, refused }, summary))
 }
 
-/// Registers `image.profiles` on `reg`; `engines` is filled before the core serves.
+/// Registers `image.profiles` and `image.generate` on `reg`; `engines` is filled before the core
+/// serves.
 pub fn register_image_tools(reg: &mut Registry, resources: &Arc<Resources>, engines: &EnginesSlot) {
+    generate::register(reg, resources, engines);
     let (resources, engines) = (resources.clone(), engines.clone());
     reg.register(typed_tool(
         "image.profiles",

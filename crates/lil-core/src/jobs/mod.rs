@@ -868,7 +868,7 @@ pub struct JobDone {
     /// Why the job ended before all of its work was done, when it is done with a part of it:
     /// `job.cancelled` for a cancel. The runner ends the job as any other; the completions read
     /// it (its error is a failure's, and its time measured only a part of the work).
-    pub stopped: Option<ErrorBody>,
+    pub stopped: Option<Box<ErrorBody>>,
 }
 
 /// Why a job's attempt didn't work.
