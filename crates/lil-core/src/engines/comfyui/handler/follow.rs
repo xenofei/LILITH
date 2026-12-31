@@ -7,11 +7,11 @@ use base64::Engine as _;
 use serde_json::json;
 
 use super::args::judged_nodes;
-use super::ending::{Ended, ended_from_history};
+use super::ending::{Ended, LOST, ended_from_history};
 use super::ingest::succeeded;
 use super::live::send_cancel;
 use super::run::PromptRun;
-use super::{Attempt, Keep, cancel_set};
+use super::{Attempt, Keep, Left, cancel_set};
 use crate::engines::EngineClass;
 use crate::engines::comfyui::client::{ComfyError, RemoteState};
 use crate::engines::comfyui::ws::{ComfyEvent, ComfySocket, MAX_PREVIEW_BYTES};
@@ -304,6 +304,9 @@ impl Attempt<'_> {
                 }
             }
         }
+        if let_go {
+            self.left = Left::Unwanted;
+        }
         let failure = JobFailure::Final(cancelled_error(&self.job.trace_id));
         // With no websocket it may have run between two looks.
         self.ran |= socket.is_none();
@@ -314,7 +317,22 @@ impl Attempt<'_> {
             return self.ingest(prompt_id, Some(stopped.history.clone())).await;
         }
         self.report_window(false);
+        if stopped.is_none() && self.cancelled_and_lost(prompt_id).await {
+            return Err(self.lost(prompt_id, LOST).await);
+        }
         self.keep_made(prompt_id, failure, stopped).await
+    }
+
+    /// Whether ComfyUI stopped or restarted while a job that keeps its pictures was being
+    /// cancelled: it no longer knows a prompt that ran, or nobody is there to ask. What it had
+    /// saved is salvaged then, as for every lost prompt.
+    async fn cancelled_and_lost(&self, prompt_id: &str) -> bool {
+        let kept = self.keep == Keep::WhatWasMade && self.job.cancelling() && !self.shut();
+        kept && self.ran
+            && matches!(
+                self.client.state(prompt_id).await,
+                Ok(RemoteState::Gone) | Err(ComfyError::Refused(_))
+            )
     }
 }
 

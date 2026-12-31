@@ -95,7 +95,7 @@ impl JobHandler for Kept {
                 windows: run.done.windows.len(),
             });
             self.attempts.lock().unwrap().push(seen);
-            run.map(|run| run.done)
+            Ok(run?.done)
         })
     }
 

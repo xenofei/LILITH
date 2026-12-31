@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::Attempt;
 use super::errors::{error, unreachable, untrusted};
 use super::follow::INGESTING_PHASE;
+use super::keep::Keep;
 use super::run::{PromptRun, StagedOutput};
 use crate::engines::comfyui::client::{ComfyError, OutputFile, off_runtime};
 use crate::engines::comfyui::salvage::{self, Staging, sha256_file};
@@ -169,6 +170,9 @@ impl Attempt<'_> {
                 Ok(())
             })
             .await;
+            if self.keep == Keep::WhatWasMade {
+                staging.let_go(self.job).await;
+            }
             self.report_failed_windows(&windows);
             let (code, message) = if full {
                 (

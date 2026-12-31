@@ -16,7 +16,7 @@ use lil_schema::hex;
 use sha2::{Digest as _, Sha256};
 
 use crate::jobs::JobCtx;
-use crate::store::{STAGING_DIR, fsops};
+use crate::store::{STAGING_DIR, StagingHandle, fsops};
 
 /// The folder a job's outputs are staged in.
 #[derive(Debug, Clone)]
@@ -67,6 +67,20 @@ impl Staging {
                 Ok(Staging { dir, rel: None })
             }
         }
+    }
+
+    /// Gives a workspace's handle back: nothing is staged in it any more. Files in it are listed as
+    /// orphans from now on. The job cache is left as it is.
+    pub(crate) async fn let_go(self, job: &JobCtx) {
+        let (Some(open), Some(rel)) = (&job.workspace, self.rel) else {
+            return;
+        };
+        let id = rel.rsplit('/').next().unwrap_or_default().to_string();
+        // An error here says that the folder still holds files, as it should.
+        let _ = open
+            .store
+            .release_handle(StagingHandle { id, dir: self.dir })
+            .await;
     }
 
     /// The artifact of the staged file `name`.

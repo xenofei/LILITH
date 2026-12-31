@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::Attempt;
 use super::errors::{error, is_oom, untrusted};
 use super::ingest::succeeded;
+use super::keep::{Keep, Left};
 use super::run::PromptRun;
 use crate::engines::comfyui::salvage::{self, Staging};
 use crate::jobs::{ExecWindow, JobFailure, MAX_ATTEMPTS, RETRY_ACTION, cancelled_error};
@@ -24,6 +25,9 @@ pub const OOM_ADVICE: &str = "Close other programs that use the GPU, or choose t
 pub const OOM_ADVICE_PAID: &str = "Close other programs that use the GPU, or choose the model \
                                    profile's lighter variant. Retrying runs the paid call \
                                    again, and it is charged again.";
+
+/// Why a job is interrupted whose prompt ComfyUI no longer knows.
+pub(super) const LOST: &str = "ComfyUI restarted or stopped during the job and lost its prompt";
 
 /// How a followed prompt ended, before its outcome is made.
 pub(super) enum Ended {
@@ -101,7 +105,10 @@ impl Attempt<'_> {
             Ended::Error {
                 exception_type,
                 message,
-            } => self.engine_error(&exception_type, &message).await,
+            } => {
+                self.left = Left::Unwanted;
+                self.engine_error(&exception_type, &message).await
+            }
             Ended::Interrupted if self.shut() => {
                 self.lost(prompt_id, "the core stopped during the job")
                     .await
@@ -114,14 +121,10 @@ impl Attempt<'_> {
                 "The prompt was cancelled from outside the suite; it is not run again.",
                 self.job,
             )),
-            Ended::Lost => {
-                self.lost(
-                    prompt_id,
-                    "ComfyUI restarted or stopped during the job and lost its prompt",
-                )
-                .await
-            }
+            Ended::Lost => self.lost(prompt_id, LOST).await,
             Ended::Withdrawn => {
+                // It never ran.
+                self.left = Left::AsBefore;
                 // Never cancelled after this; the runner holds the job (or requeues it) with
                 // the id in `withdrawn_id`, and the next attempt's gone-check keeps it once.
                 self.live.posted.lock().await.cancel_sent = true;
@@ -215,13 +218,21 @@ impl Attempt<'_> {
     }
 
     /// The prompt is gone: the job is interrupted, with what it wrote salvaged by its prefix
-    /// (when `root` is known).
-    async fn lost(&self, prompt_id: &str, why: &str) -> JobFailure {
+    /// (when `root` is known). A job that keeps its pictures lets their staging folder go at once,
+    /// so they are listed as orphans while the core runs on.
+    pub(super) async fn lost(&mut self, prompt_id: &str, why: &str) -> JobFailure {
         tracing::warn!(prompt_id, "{why}");
+        // What can't be salvaged stays where it is.
+        self.left = Left::Stays;
         let mut salvaged = Vec::new();
         if let Some(root) = &self.endpoint.root {
             match Staging::for_job(self.job, self.comfy.local_dir()).await {
-                Ok(staging) => salvaged = salvage::salvage(root, &self.prefix, &staging).await,
+                Ok(staging) => {
+                    salvaged = salvage::salvage(root, &self.prefix, &staging).await;
+                    if self.keep == Keep::WhatWasMade {
+                        staging.let_go(self.job).await;
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(code = %e.code, error = %e.message, "nowhere to salvage the job's outputs");
                 }

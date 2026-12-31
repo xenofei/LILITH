@@ -4,30 +4,65 @@
 //!
 //! A prompt that was stopped after its first picture leaves a job that is done with what it has
 //! ([`Keep::WhatWasMade`]), and says so in its result and in [`JobDone::stopped`].
+//!
+//! **What stays in ComfyUI's folder.** An attempt that ends its job removes what the earlier ones
+//! left there, and its own pictures once their copies are verified. A job that ends between two
+//! attempts (cancelled while it waits, or out of retries) has no attempt to do that, so the
+//! handler notes after each one whether anybody still wants the files, and the job's completion
+//! removes them. When in doubt they stay.
 
-use std::sync::Weak;
+use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 
-use lil_protocol::{ErrorBody, codes};
+use lil_protocol::{ErrorBody, Outcome, ToolOutput, codes};
 use lil_schema::model_profile::ModelProfile;
 use serde_json::{Value, json};
 
 use super::args::{GENERATE_KIND, PictureArgs, estimate_key};
 use super::round::{Drawn, round};
 use crate::engines::Engines;
-use crate::engines::comfyui::handler::{Keep, PromptArgs, PromptRun, cancel_prompt, run_prompt};
+use crate::engines::comfyui::handler::{
+    Keep, Left, PromptArgs, PromptFailure, PromptRun, cancel_prompt, remove_outputs, run_prompt,
+};
 use crate::image::adapters::{draft_graph, uses_negative};
 use crate::image::check;
-use crate::jobs::{JOB_CANCELLED, JobCtx, JobDone, JobFailure, JobFuture, JobHandler};
+use crate::jobs::{
+    JOB_CANCELLED, JobCompletion, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobId,
+};
 
-/// Runs `image.generate` jobs (module docs).
+/// Runs `image.generate` jobs, and tidies up after those that end between two attempts (module
+/// docs).
 #[derive(Debug)]
 pub struct GenerateHandler {
     engines: Weak<Engines>,
+    /// The jobs whose attempts so far left files in ComfyUI's folder that nobody wants, should the
+    /// job end without another attempt.
+    unwanted: Mutex<HashSet<JobId>>,
 }
 
 impl GenerateHandler {
     pub fn new(engines: Weak<Engines>) -> GenerateHandler {
-        GenerateHandler { engines }
+        GenerateHandler {
+            engines,
+            unwanted: Mutex::default(),
+        }
+    }
+
+    fn unwanted(&self) -> MutexGuard<'_, HashSet<JobId>> {
+        self.unwanted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One attempt at the prompt of `args`, noting what it leaves behind. While it runs nothing is
+    /// noted, so nothing is removed if it never returns.
+    async fn attempt(&self, job: &JobCtx, args: PromptArgs) -> Result<PromptRun, JobFailure> {
+        let before = self.unwanted().remove(&job.id);
+        let result = run_prompt(&self.engines, job, args, Keep::WhatWasMade).await;
+        result.map_err(|PromptFailure { failure, left }| {
+            if left == Left::Unwanted || (before && left == Left::AsBefore) {
+                self.unwanted().insert(job.id.clone());
+            }
+            failure
+        })
     }
 
     async fn draw(&self, job: &JobCtx) -> Result<JobDone, JobFailure> {
@@ -49,7 +84,7 @@ impl GenerateHandler {
             preview_method: None,
             inputs: Vec::new(),
         };
-        let run = run_prompt(&self.engines, job, args, Keep::WhatWasMade).await?;
+        let run = self.attempt(job, args).await?;
         let drawn = Drawn {
             request: &request,
             profile: &profile,
@@ -77,6 +112,25 @@ impl JobHandler for GenerateHandler {
 
     fn cancel_in_engine<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
         Box::pin(cancel_prompt(&self.engines, job))
+    }
+}
+
+impl JobCompletion for GenerateHandler {
+    fn completed<'a>(
+        &'a self,
+        job: &'a JobCtx,
+        outcome: &'a Outcome<ToolOutput>,
+        _done: Option<&'a JobDone>,
+    ) -> JobFuture<'a, ()> {
+        Box::pin(async move {
+            let unwanted = self.unwanted().remove(&job.id);
+            // A job that worked has tidied up itself. One that a stop of the core ends keeps all.
+            let ended = matches!(outcome, Outcome::Error { error }
+                if error.code != codes::CORE_DRAINING.code);
+            if unwanted && ended {
+                remove_outputs(&self.engines, &job.id).await;
+            }
+        })
     }
 }
 

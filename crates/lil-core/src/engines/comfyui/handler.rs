@@ -132,7 +132,7 @@ pub use ingest::safe_name;
 pub use inputs::confine_input;
 pub use keep::{Keep, Left};
 pub(crate) use live::SuitePrompts;
-pub use run::{PromptRun, StagedOutput, cancel_prompt, run_prompt};
+pub use run::{PromptFailure, PromptRun, StagedOutput, cancel_prompt, remove_outputs, run_prompt};
 pub use withdraw::ComfyWithdraw;
 
 /// The job kind.

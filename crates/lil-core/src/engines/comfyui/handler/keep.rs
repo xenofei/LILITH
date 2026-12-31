@@ -123,7 +123,7 @@ impl Attempt<'_> {
     }
 
     /// Whether the job ends with `result`, as far as the attempt can tell.
-    fn ends_job(&self, result: &Result<PromptRun, JobFailure>) -> bool {
+    pub(super) fn ends_job(&self, result: &Result<PromptRun, JobFailure>) -> bool {
         match result {
             Ok(_) => true,
             Err(JobFailure::Final(_)) if !self.cancelled() => true,

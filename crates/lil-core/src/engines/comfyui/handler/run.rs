@@ -15,9 +15,10 @@ use super::keep::{Keep, Left};
 use super::live::{LiveGuard, cancel_if_it_lands_late, send_cancel};
 use super::{Attempt, cancel_set};
 use crate::engines::Engines;
+use crate::engines::comfyui::salvage;
 use crate::engines::comfyui::supervisor::Comfy;
 use crate::engines::comfyui::uploads::Uploads;
-use crate::jobs::{EngineKind, JobCtx, JobDone, JobFailure, cancelled_error};
+use crate::jobs::{EngineKind, JobCtx, JobDone, JobFailure, JobId, cancelled_error};
 
 /// One output of a prompt, copied into the job's staging folder and verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,22 @@ pub struct PromptRun {
     /// ([`Keep::WhatWasMade`]): always [`JobFailure::Final`], `job.cancelled` for a cancel, with
     /// no "Retry the job" among its fixes. `None`: the prompt worked.
     pub stopped: Option<JobFailure>,
+}
+
+/// An attempt that ended without a result.
+#[derive(Debug)]
+pub struct PromptFailure {
+    /// How it ended; the runner decides what follows.
+    pub failure: JobFailure,
+    /// What it says of the job's files in ComfyUI's output folder. A job whose last attempt left
+    /// them unwanted, and which ends without another, has them removed by [`remove_outputs`].
+    pub left: Left,
+}
+
+impl From<PromptFailure> for JobFailure {
+    fn from(ended: PromptFailure) -> JobFailure {
+        ended.failure
+    }
 }
 
 /// Tells the telemetry, when dropped, that a job's attempt on the engine ended (a panic or an
@@ -87,6 +104,19 @@ pub async fn run_prompt(
     job: &JobCtx,
     args: PromptArgs,
     keep: Keep,
+) -> Result<PromptRun, PromptFailure> {
+    let mut left = Left::AsBefore;
+    let result = run_attempt(engines, job, args, keep, &mut left).await;
+    result.map_err(|failure| PromptFailure { failure, left })
+}
+
+/// [`run_prompt`], which hears in `left` what the attempt says of the job's files.
+async fn run_attempt(
+    engines: &Weak<Engines>,
+    job: &JobCtx,
+    args: PromptArgs,
+    keep: Keep,
+    left: &mut Left,
 ) -> Result<PromptRun, JobFailure> {
     let (engines, guard) = enter(engines, job)?;
     let comfy = engines.comfy().clone();
@@ -196,11 +226,28 @@ pub async fn run_prompt(
         }
     }
     attempt.remove_left_behind(&result).await;
+    // An attempt that ended the job has decided that itself.
+    *left = if attempt.ends_job(&result) || attempt.shut() {
+        Left::Stays
+    } else {
+        attempt.left
+    };
     for name in &attempt.uploaded {
         attempt.uploads.release(name).await;
     }
     drop(guard);
     result
+}
+
+/// Removes what the attempts of `job` left directly in ComfyUI's output folder, by the job's own
+/// prefix, and nothing else there. For a job that ended, and whose last attempt left its files
+/// [`Left::Unwanted`].
+pub async fn remove_outputs(engines: &Weak<Engines>, job: &JobId) {
+    let engines = engines.upgrade();
+    let config = engines.as_ref().and_then(|e| e.comfy().config());
+    if let Some(root) = config.and_then(|c| c.root.as_ref()) {
+        salvage::remove_left_behind(root, &job_prefix(job), HashSet::new()).await;
+    }
 }
 
 /// Cancels `job`'s own prompt in ComfyUI, once, and nothing else there (module docs of

@@ -339,9 +339,12 @@ pub(super) fn job_handlers(
     BackupJobs { run, restore }
 }
 
-/// The handler of the picture jobs, once the engines that draw them are there.
+/// The handler of the picture jobs, and the completion that tidies up after them, once the engines
+/// that draw them are there.
 pub(super) fn picture_jobs(jobs: &Arc<Jobs>, engines: &Arc<Engines>) {
-    jobs.register(Arc::new(GenerateHandler::new(Arc::downgrade(engines))));
+    let handler = Arc::new(GenerateHandler::new(Arc::downgrade(engines)));
+    jobs.register(handler.clone());
+    jobs.add_completion(handler);
 }
 
 /// The folder of the core executable, where installed apps' `apps\` folder is (APP-061).
