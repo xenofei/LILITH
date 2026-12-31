@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use lil_platform::fs::{RetryClass, classify};
 use lil_protocol::{FileRef, codes};
 use serde_json::{Value, json};
 
@@ -12,7 +13,7 @@ use super::Attempt;
 use super::errors::{error, unreachable, untrusted};
 use super::follow::INGESTING_PHASE;
 use super::run::{PromptRun, StagedOutput};
-use crate::engines::comfyui::client::{OutputFile, off_runtime};
+use crate::engines::comfyui::client::{ComfyError, OutputFile, off_runtime};
 use crate::engines::comfyui::salvage::{self, Staging, sha256_file};
 use crate::jobs::{ExecWindow, JobDone, JobFailure, Substatus};
 use crate::store::{Writer, WsPath, fsops, instruction_ok, names_instruction};
@@ -105,7 +106,8 @@ impl Attempt<'_> {
         let mut taken: HashSet<String> = off_runtime(move || Ok(salvage::names_in(&dir)))
             .await
             .unwrap_or_default();
-        let mut bad: Option<String> = None;
+        // Why an output can't be staged, and whether the disk is full.
+        let mut bad: Option<(String, bool)> = None;
         let mut warnings: Vec<String> = Vec::new();
         for (node, file) in outputs {
             // Untrusted names (ARCH-060): checked before anything is joined.
@@ -142,17 +144,20 @@ impl Attempt<'_> {
                     };
                     staged.push((file.clone(), output));
                     if checked.is_err() || read_back != Some((size, sha256)) {
-                        bad = Some(format!("{} does not match ComfyUI's copy", file.filename));
+                        let why = format!("{} does not match ComfyUI's copy", file.filename);
+                        let full = checked.is_err_and(|e| classify(&e) == RetryClass::DiskFull);
+                        bad = Some((why, full));
                         break;
                     }
                 }
                 Err(e) => {
-                    bad = Some(format!("{} could not be fetched: {e}", file.filename));
+                    let why = format!("{} could not be fetched: {e}", file.filename);
+                    bad = Some((why, matches!(e, ComfyError::DiskFull(_))));
                     break;
                 }
             }
         }
-        if let Some(why) = bad {
+        if let Some((why, full)) = bad {
             let (dir, dests): (PathBuf, Vec<PathBuf>) = (
                 staging.dir.clone(),
                 staged.iter().map(|(_, o)| o.path.clone()).collect(),
@@ -165,13 +170,21 @@ impl Attempt<'_> {
             })
             .await;
             self.report_failed_windows(&windows);
-            return Err(JobFailure::Final(untrusted(
-                error(
+            let (code, message) = if full {
+                (
+                    &codes::STORE_DISK_FULL,
+                    "The disk is full, so the job's outputs could not be staged; ComfyUI's \
+                     copies are kept. Free some space, then retry the job.",
+                )
+            } else {
+                (
                     &codes::STORE_IO,
                     "The job's outputs could not be staged; ComfyUI's copies are kept. Retry \
                      the job.",
-                    self.job,
-                ),
+                )
+            };
+            return Err(JobFailure::Final(untrusted(
+                error(code, message, self.job),
                 &why,
             )));
         }

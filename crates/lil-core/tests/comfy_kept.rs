@@ -587,24 +587,33 @@ async fn a_pause_while_it_waits_keeps_nothing_and_runs_whole_later() {
 }
 
 /// A picture that can't be staged ends the job with the store's error, as it does for a prompt
-/// that worked: it isn't read a second time, and ComfyUI's copy stays.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// that worked: it isn't read a second time, and ComfyUI's copy stays. A full disk has a code of
+/// its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-128
 async fn an_output_that_cant_be_staged_fails_the_job_once() {
-    let env = TestEnv::new();
-    let fake = FakeComfy::start();
-    let rig = Rig::new(&env, &fake);
-    rig.failpoints.on(
-        "jobs.after_outputs",
-        Box::new(|| Err(std::io::Error::other("a fail point"))),
-    );
-    let message = "a sample failure".into();
-    fake.fail_next_after(1, FakeFailure::Execution { message });
-    let id = rig.submit_kept(json!({"graph": saves(2)})).await;
-    let job = rig.done(&id).await;
-    assert_eq!(job.status, JobStatus::Failed, "{job:?}");
-    assert_eq!(job.error.unwrap().code, "store.io");
-    assert_eq!(output(&fake).len(), 1, "ComfyUI's copy is kept");
-    assert_eq!(count(&fake, "GET", "/view"), 1);
+    // ERROR_DISK_FULL.
+    for (os_error, code) in [(None, "store.io"), (Some(112), "store.disk_full")] {
+        let env = TestEnv::new();
+        let fake = FakeComfy::start();
+        let rig = Rig::new(&env, &fake);
+        rig.failpoints.on(
+            "jobs.after_outputs",
+            Box::new(move || {
+                Err(os_error.map_or_else(
+                    || std::io::Error::other("a fail point"),
+                    std::io::Error::from_raw_os_error,
+                ))
+            }),
+        );
+        let message = "a sample failure".into();
+        fake.fail_next_after(1, FakeFailure::Execution { message });
+        let id = rig.submit_kept(json!({"graph": saves(2)})).await;
+        let job = rig.done(&id).await;
+        assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+        assert_eq!(job.error.unwrap().code, code);
+        assert_eq!(output(&fake).len(), 1, "ComfyUI's copy is kept");
+        assert_eq!(count(&fake, "GET", "/view"), 1);
+    }
 }
 
 /// The environment record of any job that runs a prompt names its models: from the graph in its

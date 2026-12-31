@@ -17,6 +17,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use lil_platform::fs::{RetryClass, classify};
 use lil_protocol::{ErrorBody, codes};
 use lil_schema::hex;
 use reqwest::Url;
@@ -58,6 +59,8 @@ pub enum ComfyError {
     Protocol(String),
     /// A local file could not be read or written (a `/view` download, an upload's source).
     Io(String),
+    /// The disk has no room left for a `/view` download.
+    DiskFull(String),
 }
 
 impl std::fmt::Display for ComfyError {
@@ -70,6 +73,7 @@ impl std::fmt::Display for ComfyError {
             ComfyError::Http(status, _) => write!(f, "ComfyUI answered HTTP {status}"),
             ComfyError::Protocol(why) => write!(f, "ComfyUI's answer was not understood: {why}"),
             ComfyError::Io(why) => write!(f, "a local file for ComfyUI failed: {why}"),
+            ComfyError::DiskFull(why) => write!(f, "the disk is full: {why}"),
         }
     }
 }
@@ -539,7 +543,14 @@ impl ComfyClient {
             .await
             .map_err(unreachable)?;
         let mut response = checked(response).await?;
-        let io = |e: std::io::Error| ComfyError::Io(format!("{e}: {}", dest.display()));
+        let io = |e: std::io::Error| {
+            let why = format!("{e}: {}", dest.display());
+            if classify(&e) == RetryClass::DiskFull {
+                ComfyError::DiskFull(why)
+            } else {
+                ComfyError::Io(why)
+            }
+        };
         // The file calls run on blocking threads, never a runtime worker; the bytes are written
         // in batches of up to WRITE_BATCH. A file dropped unfinished is removed.
         let path = dest.to_path_buf();
