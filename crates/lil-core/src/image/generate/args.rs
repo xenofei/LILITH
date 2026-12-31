@@ -20,6 +20,11 @@ pub(super) struct PictureArgs {
     pub(super) height: u32,
     /// One for each picture, in the order of the graph's branches.
     pub(super) seeds: Vec<u64>,
+    /// They were drawn, and not given. Like `asset` it is here so that a call that asks for
+    /// something else has other arguments (CORE-016).
+    pub(super) random: bool,
+    /// Where the pictures go: `<project>/<asset>`.
+    pub(super) asset: String,
     /// The profile's files by name, for the job's environment record (CORE-130).
     pub(super) models: Vec<String>,
     /// The asset is this request's own and has no folder until the run is recorded.

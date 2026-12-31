@@ -7,7 +7,7 @@ use lil_platform::fs::Share;
 use lil_testkit::files::{remove_file, write_file};
 use lil_testkit::{CoreFixture, HandleHolder};
 
-use super::after::{app, orphans, owner};
+use super::after::{app, forget_answer, orphans, owner};
 use super::*;
 
 /// The codes of the recent errors whose last one was the job's.
@@ -233,4 +233,29 @@ fn a_dead_cores_finish_is_brought_in() {
     until("it is an orphan", || orphans(&mut pipe).contains(handle));
     assert_eq!(at.runs(&called).len(), 1);
     assert_eq!(at.prompts().len(), 2, "nothing is drawn by itself");
+}
+
+/// The core dies before it can store the answer: the same call finds its job, since all that the
+/// job is given comes from the draft and the profile.
+#[test] // spec: CORE-016, IMG-187
+fn the_same_finish_after_a_core_death_is_the_same_job() {
+    let at = Setup::new();
+    let core = CoreFixture::start(&at.env);
+    let mut pipe = session(&at.env, &at.ws);
+    let called = pipe.tool_ok("image.generate", three(), Some(&key()));
+    let job = wait_done(&mut pipe, &called);
+    let draft = |n| json!({"ref": take(&at, &called, &job, n).r#ref});
+    at.fake.hold_prompts(true);
+    let key = key();
+    let first = pipe.tool_ok("image.finish", draft(2), Some(&key));
+    core.kill();
+    drop(pipe);
+    forget_answer(&at, &key);
+
+    let _core = CoreFixture::start(&at.env);
+    let mut pipe = session(&at.env, &at.ws);
+    let other = pipe.tool("image.finish", draft(1), Some(&key));
+    assert_eq!(other["error"]["code"], "idempotency.conflict", "{other}");
+    assert_eq!(pipe.tool_ok("image.finish", draft(2), Some(&key)), first);
+    assert_eq!(finishes(&mut pipe).len(), 1);
 }

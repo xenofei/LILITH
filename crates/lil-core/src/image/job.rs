@@ -30,6 +30,7 @@ use crate::engines::Engines;
 use crate::engines::comfyui::handler::{
     Keep, Left, PromptArgs, PromptFailure, PromptRun, cancel_prompt, remove_outputs, run_prompt,
 };
+use crate::jobs::record::{self, JobRow};
 use crate::jobs::{
     EngineKind, EstimateKey, JOB_CANCELLED, JobCompletion, JobCtx, JobDone, JobFailure, JobFuture,
     JobHandler, JobId, JobSpec, Lane, Priority, cancelled_error,
@@ -85,6 +86,28 @@ pub(super) async fn submit(
         external_side_effects: false,
     };
     Ok(ctx.jobs.submit(&ctx.job_caller(), spec).await?.job_id)
+}
+
+/// The job of `kind` that holds the call's idempotency key: this very call submitted it, and the core
+/// died before it could store the answer (CORE-016). A tool that leaves something to chance takes
+/// that from the job, so the call asks for the same one; [`submit`] says whether it does.
+///
+/// # Errors
+/// `state.unavailable`.
+pub(super) async fn earlier(ctx: &CallCtx, kind: &str) -> Result<Option<JobRow>, ErrorBody> {
+    let caller = ctx.job_caller();
+    let Some(key) = &caller.idem_key else {
+        return Ok(None);
+    };
+    let state = &ctx.workspace()?.state;
+    let row = record::of_key(state, &caller.idem_scope, key).await;
+    let row = row.map_err(|e| {
+        let trace_id = &ctx.trace_id;
+        tracing::error!(answered = true, trace_id, error = %e, "the job of a call's key can't be read");
+        let why = "The core's state database is not available; retry with the same idempotency key.";
+        ErrorBody::new(&codes::STATE_UNAVAILABLE, why, trace_id)
+    })?;
+    Ok(row.filter(|row| row.kind == kind))
 }
 
 /// Draws the pictures of one job: its arguments, its graph, and what is recorded of them.

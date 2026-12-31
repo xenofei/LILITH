@@ -117,6 +117,16 @@ pub fn jobs(pipe: &mut RawPipe) -> Vec<Value> {
     list["jobs"].as_array().expect("a list").clone()
 }
 
+/// Leaves the state database as a core does that dies once the job of the call `key` is written and
+/// before the call's outcome is stored. No core runs on it meanwhile.
+pub fn forget_answer(at: &Setup, key: &str) {
+    let dir = at.env.env.workspace_local_dir(&at.ws).expect("a workspace");
+    let db = rusqlite::Connection::open(dir.join("state.db")).expect("its database");
+    let running = "UPDATE idempotency SET state = 'running', outcome = NULL, finished_utc = NULL \
+                   WHERE key = ?1 AND state = 'done'";
+    assert_eq!(db.execute(running, [key]), Ok(1), "the call was answered");
+}
+
 /// What `workspace.doctor` says of the orphans.
 pub fn orphans(pipe: &mut RawPipe) -> String {
     let doctor = pipe.tool_ok("workspace.doctor", json!({"fix": false}), Some(&key()));

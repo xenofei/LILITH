@@ -3,7 +3,8 @@
 //!
 //! What a call can know without the engine it refuses here, before there is a job. Seeds and the
 //! name of a new asset are drawn here, so a job that runs again draws the same pictures into the
-//! same asset. The core never judges a prompt.
+//! same asset. A call that comes again after a core died without answering it takes them from the
+//! job it submitted then ([`earlier`]). The core never judges a prompt.
 //!
 //! [`job`] is the job, and `args` what it is given.
 
@@ -23,12 +24,13 @@ use super::IMAGE_MODULE;
 use super::adapters::MAX_PICTURES;
 use super::asset::existing;
 use super::files::{State, missing_error, state};
-use super::job::{Asker, ProfileArgs, submit};
+use super::job::{Asker, ProfileArgs, earlier, submit};
 use super::profiles::{Chosen, choose};
 use super::size::nearest_side;
 use crate::engines::comfyui::handler::DEFAULT_EXPECTED_SECS;
 use crate::engines::tools::{EnginesSlot, engines_of};
 use crate::jobs::EstimateKey;
+use crate::jobs::record::JobRow;
 use crate::resources::Resources;
 use crate::tools::asset_tools::{Asset, asset_of, invalid};
 use crate::tools::{CallCtx, Registry, typed_tool, with_estimate_key};
@@ -108,12 +110,13 @@ async fn generate(
     engines: &EnginesSlot,
     args: GenerateArgs,
 ) -> Result<(GenerateResult, String), ErrorBody> {
+    let earlier = earlier(ctx, GENERATE_KIND).await?;
     let asset = match &args.asset_id {
         Some(id) => {
             let or = "leave asset_id out to make a new asset";
             existing(ctx, args.project.clone(), id, or).await?.0
         }
-        None => fresh(ctx, args.project.clone()).await?,
+        None => new_asset(ctx, args.project.clone(), earlier.as_ref()).await?,
     };
     if args.prompt.trim().is_empty() {
         return Err(invalid(ctx, "Write what the picture should show.".into()));
@@ -133,7 +136,8 @@ async fn generate(
         ..
     } = choose(ctx, resources, args.profile.as_deref()).await?;
     fits(&profile, &model.size, args.width, args.height).map_err(|why| invalid(ctx, why))?;
-    let seeds = seeds(ctx, args.seed_mode, args.seed, count)?;
+    let mode = args.seed_mode.unwrap_or(SeedMode::Random);
+    let seeds = seeds(ctx, mode, args.seed, count, earlier.as_ref())?;
     let engines = engines_of(engines, ctx)?;
     // What isn't known for certain goes on: the job asks the engine itself.
     if let State::Missing(files) = state(&engines, &model.files, &model.add_ons).await {
@@ -154,6 +158,8 @@ async fn generate(
         width: args.width,
         height: args.height,
         seeds: seeds.clone(),
+        random: mode == SeedMode::Random,
+        asset: format!("{}/{}", asset.project, asset.asset_id),
         new_asset: args.asset_id.is_none(),
         asker: Asker::of(ctx),
     };
@@ -174,6 +180,21 @@ async fn generate(
         },
         summary,
     ))
+}
+
+/// The asset that a call without one makes: that of its `earlier` job, or a [`fresh`] one.
+///
+/// # Errors
+/// [`asset_of`]'s.
+async fn new_asset(
+    ctx: &CallCtx,
+    project: Option<String>,
+    earlier: Option<&JobRow>,
+) -> Result<Asset, ErrorBody> {
+    match earlier.and_then(|job| job.project.as_ref().zip(job.asset_id.as_ref())) {
+        Some((its, name)) => asset_of(ctx, project.or_else(|| Some(its.clone())), name).await,
+        None => fresh(ctx, project).await,
+    }
 }
 
 /// A new asset's name, `img_<yyyymmdd>_<hhmm>_<xxxx>`: the moment in UTC and four hex digits,
@@ -222,16 +243,22 @@ pub(super) fn fits(
     ))
 }
 
-/// The seeds of `count` pictures.
+/// The seeds of `count` pictures. Those of the call's `earlier` job, when it draws as many, stand
+/// for new random ones.
 fn seeds(
     ctx: &CallCtx,
-    mode: Option<SeedMode>,
+    mode: SeedMode,
     seed: Option<u64>,
     count: u32,
+    earlier: Option<&JobRow>,
 ) -> Result<Vec<u64>, ErrorBody> {
     let refuse = |why: String| Err(invalid(ctx, why));
-    match (mode.unwrap_or(SeedMode::Random), seed) {
+    match (mode, seed) {
         (SeedMode::Random, None) => {
+            let job = earlier.and_then(|job| PictureArgs::deserialize(&job.args).ok());
+            if let Some(job) = job.filter(|job| job.seeds.len() == count as usize) {
+                return Ok(job.seeds);
+            }
             let ids = ctx.workspace()?.store.ids().clone();
             Ok((0..count).map(|_| random_seed(&ids.id("seed"))).collect())
         }

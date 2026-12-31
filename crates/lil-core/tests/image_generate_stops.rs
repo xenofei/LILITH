@@ -11,6 +11,8 @@ mod pictures;
 
 #[path = "image_generate_stops/after.rs"]
 mod after;
+#[path = "image_generate_stops/again.rs"]
+mod again;
 #[path = "image_generate_stops/crash.rs"]
 mod crash;
 #[path = "image_generate_stops/kept.rs"]
