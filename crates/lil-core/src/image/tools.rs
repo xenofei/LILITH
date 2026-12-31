@@ -28,9 +28,9 @@ const PROFILES_DESCRIPTION: &str = "Lists the model profiles a picture can be ma
     there, and the job reads them before the first picture); missing (missing names each file, \
     its size and its folder below ComfyUI's models); or unknown (why says the reason). \
     finish has state, why and missing again, for the files image.finish needs; it is null for a \
-    profile that finishes no pictures. is_default marks the one a picture gets when none is named, for project or, without it, the \
-    current project. refused lists the profiles that can't be used, with why. Reads no model \
-    file and starts nothing.";
+    profile that finishes no pictures. is_default marks the one a picture gets when none is \
+    named, for project or, without it, the current project. refused lists the profiles that \
+    can't be used, with why. Reads no model file and starts nothing.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

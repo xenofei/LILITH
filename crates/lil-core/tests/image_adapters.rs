@@ -1,7 +1,7 @@
 //! The graph a profile and a request become (Appendix H "Model profiles", "Picture jobs",
 //! "Picture recipes"; PFP-R1, PFP-R8, PFP-R12): its nodes and their ids, the texts in it, and
-//! which picture a node belongs to; and the graph of a finish ("Finish"; PFP-R13). No engine runs here: each graph is checked against the node
-//! classes as ComfyUI describes them.
+//! which picture a node belongs to; and the graph of a finish ("Finish"; PFP-R13). No engine runs
+//! here: each graph is checked against the node classes as ComfyUI describes them.
 //!
 //! The whole graphs are the committed files under `tests/image_adapters/`. Set
 //! `LIL_BLESS_SNAPSHOTS=1` to rewrite them from the present adapter, then review the diff; a

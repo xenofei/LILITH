@@ -340,8 +340,8 @@ pub(super) fn job_handlers(
 }
 
 /// The handlers of the picture jobs, each the completion that tidies up after its own, once the
-/// engines that draw them are there; and what brings in the pictures of an earlier core's, which has to be
-/// set before the first workspace is recovered.
+/// engines that draw them are there; and what brings in the pictures of an earlier core's, which has
+/// to be set before the first workspace is recovered.
 pub(super) fn picture_jobs(core: Core<'_>, jobs: &Arc<Jobs>, engines: &Arc<Engines>) {
     for handler in picture_handlers(&Arc::downgrade(engines)) {
         let handler = Arc::new(handler);

@@ -1,7 +1,7 @@
 //! What a model profile says (Appendix H "Model profiles"; IMG-099, IMG-189, CORE-174): the
 //! files it needs, its quick settings, how it finishes a picture, the sizes it accepts, the add-ons
-//! it carries and its licence note. [`ModelProfile::parse`] reads a `model_profile` resource's `data`; the
-//! resource keeps its unknown keys, and they refuse nothing here.
+//! it carries and its licence note. [`ModelProfile::parse`] reads a `model_profile` resource's
+//! `data`; the resource keeps its unknown keys, and they refuse nothing here.
 
 use serde_json::Value;
 

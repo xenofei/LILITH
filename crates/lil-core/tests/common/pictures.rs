@@ -1,5 +1,5 @@
-//! What the test programs of `image.generate` and `image.finish` share: a core with a workspace, a ComfyUI that has
-//! the files of a small model profile, and how a test reads what a job left.
+//! What the test programs of `image.generate` and `image.finish` share: a core with a workspace, a
+//! ComfyUI that has the files of a small model profile, and how a test reads what a job left.
 //!
 //! The core is the real one, on a thread of the test's process, with the fake ComfyUI (QA-038).
 //! Durations are failure deadlines and poll pauses only (QA-031).

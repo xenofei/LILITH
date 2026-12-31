@@ -1,12 +1,11 @@
 //! The adapters (Appendix H "Model profiles", "Picture jobs", "Finish"; PFP-R1, PFP-R8, PFP-R13):
-//! each turns a profile, its files and a request into the one graph ComfyUI draws. A profile's `adapter` says
-//! which; there is one, [`anima`].
+//! each turns a profile, its files and a request into the one graph ComfyUI draws. A profile's
+//! `adapter` says which; there is one, [`anima`].
 //!
 //! **Node ids.** 1 to 99 are the nodes all pictures share: the loaders, the texts, the add-ons, and
-//! for a finish the picture it starts from. A finish draws picture 1.
-//! The nodes of picture k are k·100 to k·100 + 99, so a node says which picture it belongs to
-//! ([`picture_of`]). The ids are fixed: what the engine says of a node can be compared between
-//! two runs.
+//! for a finish the picture it starts from. The nodes of picture k are k·100 to k·100 + 99, so a
+//! node says which picture it belongs to ([`picture_of`]); a finish draws picture 1. The ids are
+//! fixed: what the engine says of a node can be compared between two runs.
 
 mod anima;
 
@@ -105,8 +104,7 @@ pub fn uses_negative(pass: &PassSettings) -> bool {
 }
 
 /// The texts a graph of `pass` has, for the recipe too. What the person wrote is never changed; the
-/// pass's own text stands before it. Without [`uses_negative`] there is no
-/// negative text.
+/// pass's own text stands before it. Without [`uses_negative`] there is no negative text.
 pub fn draft_texts(pass: &PassSettings, prompt: &str, negative: &str) -> Texts {
     Texts {
         prompt: joined(&pass.prefix, prompt),

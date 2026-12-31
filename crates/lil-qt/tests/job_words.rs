@@ -27,8 +27,9 @@ const DIAGNOSTICS_SOURCES: &[&str] = &[
     "tools/orphan_tools.rs",
 ];
 
-/// The kinds of a `JobSpec` or a `JobHandler` that the scan can't read because they are passed through from a variable,
-/// by file and expression, each with its reason. Any other kind it can't read fails the test.
+/// The kinds of a `JobSpec` or a `JobHandler` that the scan can't read because they are passed
+/// through from a variable, by file and expression, each with its reason. Any other kind it can't
+/// read fails the test.
 const PASSED_THROUGH: &[(&str, &str, &str)] = &[
     (
         "jobs/record.rs",

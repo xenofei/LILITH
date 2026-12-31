@@ -1,7 +1,7 @@
 //! The recipe of a picture run (Appendix H "Picture recipes"; IMG-140, IMG-101, IMG-187, CORE-174,
-//! PFP-R12, PFP-R13): every value that went into the graph, so that the graph can be built again from it.
-//! It is made from the profile, its files, the request and the engine's environment, and from
-//! nothing else.
+//! PFP-R12, PFP-R13): every value that went into the graph, so that the graph can be built again
+//! from it. It is made from the profile, its files, the request and the engine's environment, and
+//! from nothing else.
 
 use lil_protocol::ErrorBody;
 use lil_schema::model_profile::{FileRole, LicenceNote, ModelProfile, PassSettings, ProfileFile};
