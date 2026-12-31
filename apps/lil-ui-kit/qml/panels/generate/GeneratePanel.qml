@@ -7,9 +7,9 @@
 // says why (`blocked`).
 //
 // Two reads, both only while the panel is on the screen: `image.profiles`, read again whenever the
-// engine changes, when a job ends (its files are checked by then) and by "Check again", since
-// nothing tells of a file put into its folder; and `engines.status`, only to tell a PC without
-// ComfyUI from a ComfyUI that can't be used.
+// engine changes, when a job ends (its files are checked by then), by "Check again" and when somebody
+// asks why "Finish this one" is off, since nothing tells of a file put into its folder; and
+// `engines.status`, only to tell a PC without ComfyUI from a ComfyUI that can't be used.
 //
 // **What is kept** (`generate.json`, ShellState.generateState): the fields, and the last job with the
 // workspace it was asked for in, so the panel finds its job again after a restart. It is written half
@@ -495,6 +495,7 @@ FocusScope {
                     root.flushState()
                 }
                 onCameLate: (id, workspace) => root._cameLate({job_id: id, workspace: workspace})
+                onFinishAskedWhy: profilesRead.request()
                 onFinishRefused: error => {
                     if (error.code === "model.missing")
                         profilesRead.request()

@@ -337,6 +337,39 @@ TestCase {
         tryVerify(() => asked(t.core, "image.profiles") === 3, 3000)
     }
 
+    // Asked why it is off, it looks again, once each time: nothing tells of a file put into its folder.
+    // The reason stays while the answer is out.
+    function test_it_looks_again_when_asked_why_data() {
+        return [{tag: "the pointer", pointer: true}, {tag: "the keyboard"}]
+    }
+
+    function test_it_looks_again_when_asked_why(row) { // spec: IMG-099, APP-156
+        const missing = Shapes.filesMissing([Shapes.missingFile("example_finish.safetensors", 4182230672, "diffusion_models")])
+        const t = make(undefined, missing)
+        const answer = finish => answerModels(t, Shapes.imageProfiles([Shapes.imageProfile({finish: finish})]))
+        const ask = on => {
+            if (row.pointer)
+                mouseMove(on ? t.button : t.panel, 5, 5)
+            else
+                (on ? t.button : t.panel.grid).forceActiveFocus(Qt.TabFocusReason)
+        }
+        ask(true)
+        tryVerify(() => asked(t.core, "image.profiles") === 2 && t.button.tip.visible, 3000, "it is read again")
+        let flickers = 0
+        t.button.tip.visibleChanged.connect(() => ++flickers)
+        compare(t.button.tip.contentItem.text, missing.why, "while it is read")
+        answer(missing)
+        wait(1100)
+        compare([asked(t.core, "image.profiles"), flickers, t.button.tip.contentItem.text], [2, 0, missing.why], "once for each time")
+        ask(false)
+        tryVerify(() => !t.button.tip.visible, 3000)
+        ask(true)
+        tryVerify(() => asked(t.core, "image.profiles") === 3, 3000, "and again the next time")
+        answer(ready())
+        compare(state(t), [true, label, true])
+        compare(t.button.button.activeFocus, !row.pointer, "the keyboard stays with it")
+    }
+
     // ---- the keyboard ---------------------------------------------------------------------------------
 
     function test_the_keyboard() { // spec: APP-156

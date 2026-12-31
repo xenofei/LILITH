@@ -73,6 +73,8 @@ Column {
     // Its picture is being finished: `answer` is `image.finish`'s {job_id, project, asset_id, profile},
     // whose job is followed next.
     signal finishing(var answer)
+    // The reason why it can't be finished came up.
+    signal finishAskedWhy()
     // `image.finish` was refused with `error`.
     signal finishRefused(var error)
     // A button that had the keyboard is gone.
@@ -420,6 +422,7 @@ Column {
             why: priv.finishOut ? "" : priv.shown(root.finishState.why, 600)
             text: priv.finishOut ? "Finishing…" : "Finish this one"
             onClicked: root.finish()
+            onAskedWhy: root.finishAskedWhy()
             onKeyboardLost: root.focusFreed()
         }
 

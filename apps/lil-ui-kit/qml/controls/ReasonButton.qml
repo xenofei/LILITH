@@ -4,7 +4,9 @@
 //
 //   on, why, text, name    whether it can be pressed, why not, its words, and its accessible name
 //   clicked()              it was pressed
+//   askedWhy()             its reason came up, once each time: it may be out of date by now
 //   keyboardLost()         it turned off or went while it had the keyboard
+// When it turns on while its reason has the keyboard, the button takes it.
 import QtQuick
 import Lilith.UiKit
 
@@ -20,17 +22,21 @@ Item {
     readonly property alias button: button
     readonly property alias tip: tip
     readonly property bool _says: !on && why !== ""
+    readonly property bool _shows: _says && (hover.hovered || activeFocus)
 
     signal clicked()
+    signal askedWhy()
     signal keyboardLost()
 
     implicitWidth: button.implicitWidth
     implicitHeight: button.implicitHeight
-    activeFocusOnTab: _says
+    // Until the button has the keyboard: Qt doesn't let the item that has it stop being a stop.
+    activeFocusOnTab: _says || activeFocus
     Accessible.ignored: !_says
     Accessible.role: Accessible.StaticText
     Accessible.name: name + ", off: " + why
 
+    on_ShowsChanged: if (_shows) askedWhy()
     onVisibleChanged: if (!visible && (activeFocus || button.activeFocus)) keyboardLost()
 
     HoverHandler {
@@ -47,6 +53,7 @@ Item {
         Accessible.name: root.name
         Accessible.description: root._says ? root.why : ""
         onClicked: root.clicked()
+        onEnabledChanged: if (enabled && root.activeFocus) forceActiveFocus(Qt.OtherFocusReason)
         onActiveFocusChanged: if (!activeFocus && !(enabled && visible)) root.keyboardLost()
     }
 
@@ -61,7 +68,7 @@ Item {
 
     PlainToolTip {
         id: tip
-        visible: root._says && (hover.hovered || root.activeFocus)
+        visible: root._shows
         text: root.why
     }
 }

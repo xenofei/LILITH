@@ -883,6 +883,45 @@ TestCase {
         verify(!t.panel.seedField.useButton.visible)
     }
 
+    // Asked why it is off, it looks again, once each time: a file may be there by now, and nothing tells
+    // of one. The reason stays while the answer is out.
+    function test_a_finish_that_is_off_looks_again_data() {
+        return [{tag: "the pointer", pointer: true}, {tag: "the keyboard"}]
+    }
+
+    function test_a_finish_that_is_off_looks_again(row) { // spec: IMG-099, APP-156
+        const missing = Shapes.filesMissing([Shapes.missingFile("example_finish.safetensors", 4182230672, "diffusion_models")])
+        const t = make({profiles: [Shapes.imageProfile({finish: missing})]})
+        one(t)
+        const answer = finish => answerReads(t.core, [Shapes.imageProfile({finish: finish})])
+        const s = t.panel.status
+        // The read that follows the job's end is out of the way.
+        tryVerify(() => { answer(missing); return !t.panel.profilesRead._gate.running }, 5000)
+        const ask = on => {
+            const at = on ? s.finishButton : s.openButton
+            if (row.pointer)
+                mouseMove(at, 5, 5)
+            else
+                at.forceActiveFocus(Qt.TabFocusReason)
+        }
+        const reads = () => open_(t.core, "image.profiles").length
+        ask(true)
+        tryVerify(() => reads() === 1 && s.finishButton.tip.visible, 3000, "it is read again")
+        let flickers = 0
+        s.finishButton.tip.visibleChanged.connect(() => ++flickers)
+        compare(s.finishButton.tip.contentItem.text, missing.why, "while it is read")
+        answer(missing)
+        wait(1100)
+        compare([reads(), flickers, s.finishButton.tip.contentItem.text], [0, 0, missing.why], "once for each time")
+        ask(false)
+        tryVerify(() => !s.finishButton.tip.visible, 3000)
+        ask(true)
+        tryVerify(() => reads() === 1, 3000, "and again the next time")
+        answer({state: "installed", missing: []})
+        verify(s.finishButton.button.enabled, "the file is there")
+        compare(s.finishButton.button.activeFocus, !row.pointer, "the keyboard stays with it")
+    }
+
     function test_a_finish_that_is_refused_data() {
         const folder = "The manifest can't be written.\nIt is kept in this folder: `.lilith/staging/st_0123456789abcdef`"
         return [

@@ -7,8 +7,9 @@
 //   active     the panel is on the screen
 //   said(line) what came of a press, for the panel's message line: the core's words, whole
 //
-// `image.profiles` is read when an asset with such a draft comes up and after a `model.missing`, not
-// for each take and not while the panel is hidden.
+// `image.profiles` is read when an asset with such a draft comes up, after a `model.missing` and when
+// somebody asks why the button is off, since nothing tells of a file put into its folder; not for each
+// take and not while the panel is hidden.
 //
 // A take is "Finishing…" from the press until its job is over, also while another take or another
 // asset is shown: `_out` holds each by its ref, for as long as the panel is open. Several can be out
@@ -48,6 +49,7 @@ ReasonButton {
     text: finishing ? "Finishing…" : "Finish this one"
     name: text + (take ? ": round " + take.round + ", take " + take.take : "")
     onClicked: finish()
+    onAskedWhy: profilesRead.request()
 
     onAssetKeyChanged: _wanted = false
     onRefChanged: if (ref !== "") _wanted = true
