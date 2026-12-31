@@ -103,6 +103,11 @@ impl Attempt<'_> {
     ) -> Result<(), JobFailure> {
         let invalid =
             |message: String| JobFailure::Final(error(&codes::PARAMS_INVALID, message, self.job));
+        let job = self.job;
+        let unreadable = |why: &str| {
+            let error = error(&codes::STORE_IO, "A job input can't be read.", job);
+            JobFailure::Final(untrusted(error, why))
+        };
         let cache = self
             .comfy
             .local_dir()
@@ -136,8 +141,7 @@ impl Attempt<'_> {
                 };
                 Ok((confined, as_expected))
             });
-            let (confined, as_expected) =
-                looked.await.unwrap_or_else(|e| (Err(e.to_string()), true));
+            let (confined, as_expected) = looked.await.map_err(|e| unreadable(&e.to_string()))?;
             if !as_expected {
                 return Err(JobFailure::Final(error(
                     &codes::REF_HASH_MISMATCH,
@@ -165,10 +169,7 @@ impl Attempt<'_> {
                 .acquire(&self.client, &input.path, self.endpoint.root.as_deref())
                 .await
                 .map_err(|e| match &e {
-                    ComfyError::Io(_) => JobFailure::Final(untrusted(
-                        error(&codes::STORE_IO, "A job input can't be read.", self.job),
-                        &e.to_string(),
-                    )),
+                    ComfyError::Io(_) => unreadable(&e.to_string()),
                     _ => unreachable(&e, self.job),
                 })?;
             self.uploaded.push(name.clone());

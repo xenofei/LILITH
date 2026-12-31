@@ -3,8 +3,9 @@
 
 use std::path::Path;
 
-use lil_testkit::CoreFixture;
+use lil_platform::fs::Share;
 use lil_testkit::files::{remove_file, write_file};
+use lil_testkit::{CoreFixture, HandleHolder};
 
 use super::after::{app, orphans, owner};
 use super::*;
@@ -72,6 +73,28 @@ fn a_draft_that_changed_meanwhile_is_not_finished() {
         assert_eq!(recent(&mut rig, &called), ["ref.hash_mismatch"]);
         assert_eq!(finishes(&mut rig.pipe).len(), 1, "not again by itself");
     }
+}
+
+/// Another program has the draft for itself when its turn comes: the job says that it can't be read,
+/// not that it was changed or is no picture of the workspace, and Retry finishes it.
+#[test] // spec: IMG-187, CORE-128
+fn a_draft_that_cannot_be_read_can_be_finished_later() {
+    let mut rig = Rig::new();
+    let draft = draft(&mut rig);
+    rig.fake.hold_next_after(1);
+    let running = rig.generate(with(request(2), json!({"project": "demo"})));
+    until("the other job draws", || rig.left_of(&running).len() == 1);
+    let called = rig.finish(&draft.r#ref);
+    let held = HandleHolder::hold(&draft.file, Share::None);
+    rig.fake.release(&rig.prompts()[1]);
+    let job = rig.done(&called);
+    held.release();
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(job["error"]["code"], "store.io", "{job}");
+    let message = job["error"]["message"].as_str().unwrap();
+    assert!(message.contains("can't be read"), "{message}");
+    assert_eq!(rig.asked("/upload/image"), 0);
+    retried(&mut rig, &draft, &called);
 }
 
 /// Once ComfyUI has it, the draft may go.
