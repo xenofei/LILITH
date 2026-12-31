@@ -489,8 +489,8 @@ FocusScope {
                     root.flushState()
                 }
                 onFinishing: answer => {
-                    // The seeds are still those of the last picture.
-                    root._asked = {job: String(answer.job_id), seeds: root._asked.seeds, profile: String(answer.profile || "")}
+                    // Its seed is the draft's, when that is known.
+                    root._asked = {job: String(answer.job_id), seeds: root.lastSeeds, profile: String(answer.profile || "")}
                     root.last = {job_id: String(answer.job_id), workspace: root.workspaceId}
                     root.flushState()
                 }

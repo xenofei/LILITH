@@ -70,7 +70,8 @@ Column {
     // A call that was sent in `workspace` became the job `id` after the window left it.
     signal cameLate(string id, string workspace)
     signal openAsked()
-    // Its picture is being finished: `answer` is `image.finish`'s {job_id, project, asset_id, profile}.
+    // Its picture is being finished: `answer` is `image.finish`'s {job_id, project, asset_id, profile},
+    // whose job is followed next.
     signal finishing(var answer)
     // `image.finish` was refused with `error`.
     signal finishRefused(var error)
@@ -193,8 +194,8 @@ Column {
                     priv.addEarlier(String(answer.job_id))
                     return
                 }
-                root.follow(String(answer.job_id), 1)
                 root.finishing(answer)
+                root.follow(String(answer.job_id), 1)
             },
             error: e => {
                 if (id === root.jobId) {

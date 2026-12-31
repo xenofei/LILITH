@@ -859,6 +859,30 @@ TestCase {
         compare(t.panel.lastSeeds, [11])
     }
 
+    // No seed is offered for a finished picture when nobody told the draft's.
+    function test_a_finish_of_a_picture_whose_seed_isnt_known_data() {
+        return [{tag: "after Retry", seeds: [11], retried: true},
+                {tag: "one of four, stopped", seeds: [11, 22, 33, 44], over: {stopped: {why: "cancelled"}}}]
+    }
+
+    function test_a_finish_of_a_picture_whose_seed_isnt_known(row) { // spec: IMG-142
+        const t = make()
+        let draft = "job_1"
+        run(t, draft, row.seeds)
+        if (row.retried) {
+            status(t, Shapes.imageJobFailed(draft, "comfyui.unreachable", "ComfyUI stopped answering."))
+            t.panel.status.retryButton.click()
+            draft = "job_1_again"
+            t.core.respond(open_(t.core, "job.retry")[0].id, Shapes.tool({job: Shapes.imageJob(draft, "queued"), retry_of: "job_1"}))
+        }
+        status(t, Shapes.imageJobDone(draft, ref, 1, row.seeds.length, row.over))
+        verify(!t.panel.seedField.useButton.visible)
+        finish(t)
+        status(t, Shapes.finishJob(Shapes.imageJobDone("job_2", ref, 1, 1, {run_id: "r_20261230_0902"})))
+        compare(t.panel.lastSeeds, [])
+        verify(!t.panel.seedField.useButton.visible)
+    }
+
     function test_a_finish_that_is_refused_data() {
         const folder = "The manifest can't be written.\nIt is kept in this folder: `.lilith/staging/st_0123456789abcdef`"
         return [
