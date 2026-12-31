@@ -29,12 +29,25 @@ const DIAGNOSTICS_SOURCES: &[&str] = &[
 
 /// The `JobSpec` kinds the scan can't read because they are passed through from a variable,
 /// by file and expression, each with its reason. Any other kind it can't read fails the test.
-const PASSED_THROUGH: &[(&str, &str, &str)] = &[(
-    "jobs/record.rs",
-    "kind",
-    "`JobRow::spec(kind)` rebuilds a stored job's spec under the kind its registered handler \
-     names (the runner passes the handler's `kind()`), and every handler's `fn kind` is scanned",
-)];
+const PASSED_THROUGH: &[(&str, &str, &str)] = &[
+    (
+        "jobs/record.rs",
+        "kind",
+        "`JobRow::spec(kind)` rebuilds a stored job's spec under the kind its registered handler \
+         names (the runner passes the handler's `kind()`), and every handler's `fn kind` is scanned",
+    ),
+    (
+        "image/job.rs",
+        "self.kind",
+        "`PictureHandler` serves every kind of picture job; each gives it its `<NAME>_KIND` \
+         constant, which is scanned",
+    ),
+    (
+        "image/job.rs",
+        "kind",
+        "`submit` is given the same constants",
+    ),
+];
 
 /// Every `.rs` file under `dir`, with its path relative to `crates/lil-core/src` (`/`
 /// separated) and its text without its inline test module. A `tests.rs` file is a test module
