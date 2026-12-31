@@ -172,7 +172,8 @@ impl PictureHandler {
     }
 
     /// One attempt at the prompt of `args`, noting what it leaves behind. While it runs nothing is
-    /// noted, so nothing is removed if it never returns.
+    /// noted, so nothing is removed if it never returns; nor is it after an interruption, by a
+    /// stop of the core or a lost engine, whatever an earlier attempt left.
     pub(super) async fn attempt(
         &self,
         job: &JobCtx,
@@ -181,7 +182,9 @@ impl PictureHandler {
         let before = self.unwanted().remove(&job.id);
         let result = run_prompt(&self.engines, job, args, Keep::WhatWasMade).await;
         result.map_err(|PromptFailure { failure, left }| {
-            if left == Left::Unwanted || (before && left == Left::AsBefore) {
+            let interrupted = matches!(failure, JobFailure::Interrupted { .. });
+            let unwanted = left == Left::Unwanted || (before && left == Left::AsBefore);
+            if unwanted && !interrupted {
                 self.unwanted().insert(job.id.clone());
             }
             failure
@@ -310,4 +313,153 @@ fn bug(what: &str, job: &JobCtx) -> ErrorBody {
         format!("{what} This is a bug in LILITH."),
         job.trace_id.clone(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use lil_platform::fs::SystemProbe;
+    use lil_platform::sockets::OsSockets;
+    use lil_platform::{Clock, IdSource};
+    use lil_protocol::CallerKind;
+    use lil_testkit::{FakeClock, FakeComfy, FakeFailure, SeqIds, TestEnv};
+
+    use super::*;
+    use crate::engines::comfyui::handler::prompt_spec;
+    use crate::events::EventBus;
+    use crate::jobs::{JobCaller, Jobs, SubmittedSlot};
+    use crate::meter::{UsageCtx, UsageDraft, UsageSink};
+    use crate::state::StateRegistry;
+    use crate::store::FailPoints;
+    use crate::telemetry::{HwSources, PowerSettings, Telemetry, TickMode};
+    use crate::workspace::WorkspaceHub;
+
+    const KIND: &str = "test.picture";
+
+    /// A usage sink that keeps nothing.
+    struct NoUsage;
+
+    impl UsageSink for NoUsage {
+        fn record<'a>(
+            &'a self,
+            _u: UsageDraft,
+            _ctx: UsageCtx,
+        ) -> futures_util::future::BoxFuture<'a, ()> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    /// The jobs over `env`, with one kind that `draw` draws in `fake`.
+    fn jobs(env: &TestEnv, fake: &FakeComfy, draw: Draw) -> (Arc<Jobs>, Arc<Engines>) {
+        env.suite_toml_set(&format!(
+            "[engines.comfyui]\nport = {}\nroot = '{}'\nautostart = false\n",
+            fake.port(),
+            fake.root().display()
+        ));
+        let states = Arc::new(StateRegistry::open(&env.env, Arc::new(|_: &str| {})).unwrap());
+        let clock: Arc<dyn Clock> = FakeClock::new();
+        let events = Arc::new(EventBus::new(clock.clone()));
+        let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
+        let hub = WorkspaceHub::new(
+            env.env.clone(),
+            states.clone(),
+            events.clone(),
+            clock.clone(),
+            ids.clone(),
+            FailPoints::none(),
+            Arc::new(SystemProbe),
+            Default::default(),
+        );
+        let jobs = Jobs::new(
+            states,
+            hub,
+            events.clone(),
+            clock.clone(),
+            ids,
+            FailPoints::none(),
+        );
+        let telemetry = Telemetry::start(
+            HwSources::none(),
+            env.env.local_dir().join("telemetry.db"),
+            clock.clone(),
+            PowerSettings::default(),
+            events.clone(),
+            TickMode::Manual,
+        );
+        let engines = Engines::new(
+            env.env.clone(),
+            jobs.clone(),
+            telemetry,
+            events,
+            clock,
+            FailPoints::none(),
+            Arc::new(NoUsage),
+            Arc::new(OsSockets),
+        );
+        let handler = PictureHandler::new(KIND, |_| None, draw, Arc::downgrade(&engines));
+        let handler = Arc::new(handler);
+        jobs.register(handler.clone());
+        jobs.add_completion(handler);
+        (jobs, engines)
+    }
+
+    /// Draws two small pictures. By the second attempt the core has begun to stop: nothing is sent to
+    /// ComfyUI any more, and the queue goes on for a moment.
+    fn stopping_at_the_second<'a>(
+        pictures: &'a PictureHandler,
+        job: &'a JobCtx,
+    ) -> JobFuture<'a, Result<JobDone, JobFailure>> {
+        Box::pin(async move {
+            if job.attempt == 2 {
+                pictures.engines(job)?.comfy().cancel_prompts().await;
+            }
+            let save = json!({"class_type": "SaveImage",
+                              "inputs": {"images": ["1", 0], "filename_prefix": "ComfyUI"}});
+            let args = PromptArgs {
+                graph: json!({
+                    "1": {"class_type": "EmptyImage",
+                          "inputs": {"width": 64, "height": 64, "batch_size": 1, "color": 0}},
+                    "2": save,
+                    "3": save,
+                }),
+                preview_method: None,
+                inputs: Vec::new(),
+            };
+            Ok(pictures.attempt(job, args).await?.done)
+        })
+    }
+
+    /// The first attempt left a picture, which goes when the job ends without another one. A stop
+    /// of the core is no such end, whatever code it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-038, IMG-142
+    async fn a_stop_of_the_core_removes_no_picture_of_an_earlier_attempt() {
+        let env = TestEnv::new();
+        let fake = FakeComfy::start();
+        let (jobs, _engines) = jobs(&env, &fake, stopping_at_the_second);
+        fake.fail_next_after(1, FakeFailure::Oom);
+        let caller = JobCaller {
+            caller: CallerKind::Cli,
+            idem_scope: "cli|none".into(),
+            workspace: None,
+            trace_id: "t_unit".into(),
+            idem_key: None,
+            call_id: "c_0000000000000001".into(),
+            reservation: None,
+            submitted: Arc::new(SubmittedSlot::new()),
+            origin: None,
+            retry_of: None,
+        };
+        let mut spec = prompt_spec(json!({}), Priority::User, "test", None, 60);
+        spec.kind = KIND;
+        let id = JobId(jobs.submit(&caller, spec).await.unwrap().job_id);
+        let deadline = Duration::from_secs(30);
+        let (job, done) = jobs.wait(&caller, &id, deadline).await.unwrap();
+        assert!(done, "{job:?}");
+        assert_eq!(job.substatus.as_deref(), Some("interrupted"), "{job:?}");
+        let error = job.error.unwrap();
+        assert_eq!(error.code, codes::COMFYUI_UNREACHABLE.code, "{error:?}");
+        let left = std::fs::read_dir(fake.output_dir()).unwrap().count();
+        assert_eq!(left, 1, "the first attempt's picture");
+    }
 }
