@@ -75,6 +75,49 @@ fn a_picture_that_cannot_be_copied_is_told_and_taken_next_time() {
     assert_eq!(finding(&mut pipe, UPKEEP).unwrap().0["occurrences"], 1);
 }
 
+/// Sets the substatus of the workspace's one job. A row can't be read when it isn't one.
+fn set_substatus(at: &Setup, to: &str) {
+    let file = at.env.workspace_local_dir(&at.ws).join("state.db");
+    let db = rusqlite::Connection::open(file).unwrap();
+    let changed = db.execute("UPDATE jobs SET substatus = ?1", [to]);
+    assert_eq!(changed.unwrap(), 1);
+}
+
+/// The dead job's row can't be read: nothing says whose the pictures are, so they stay, and the
+/// finding says so. Once it can be read, the next start takes them.
+#[test] // spec: IMG-142, QA-106
+fn pictures_of_a_job_that_cannot_be_read_are_told() {
+    let at = Setup::new();
+    let called = died_after(&at, 2, request(3));
+    // A core that ends the job in its row, and can't ask whether the pictures may come in.
+    at.fake.refuse_http(true);
+    let (core, mut pipe) = next_core(&at);
+    wait_done(&mut pipe, &called);
+    drop(pipe);
+    core.kill();
+    at.fake.refuse_http(false);
+    at.fake.restart(0);
+    set_substatus(&at, "no substatus");
+
+    let (core, mut pipe) = next_core(&at);
+    until("the finding", || finding(&mut pipe, UPKEEP).is_some());
+    let (_, newest) = finding(&mut pipe, UPKEEP).unwrap();
+    let job = json!([called["job_id"]]);
+    assert_eq!(newest["data"]["jobs"], job, "{newest}");
+    assert_eq!(newest["data"]["code"], "state.unavailable", "{newest}");
+    let message = newest["message"].as_str().unwrap();
+    assert!(message.contains("2 pictures"), "{message}");
+    assert_eq!(at.left_of(&called).len(), 2);
+    assert_eq!(at.staged(), [""; 0]);
+    drop(pipe);
+    core.kill();
+
+    set_substatus(&at, "interrupted");
+    let (_core, _pipe) = next_core(&at);
+    let staged = until_brought_in(&at, &called, 2);
+    are_pictures(&at, &called, &staged, &[7, 8]);
+}
+
 /// Two starts one after another: the second leaves everything as the first one made it, and its
 /// only word on the orphans is the one of every open.
 #[test] // spec: IMG-142

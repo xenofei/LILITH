@@ -219,12 +219,21 @@ fn is_output_of(name: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// The files directly in `<root>\output`, sorted. ComfyUI makes that folder with its first output,
+/// so there are none while it isn't there.
+fn outputs(root: &Path) -> io::Result<Vec<String>> {
+    match files_in(&root.join("output")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        names => names,
+    }
+}
+
 /// The outputs of the job of `prefix` directly in `<root>\output`, sorted.
 ///
 /// # Errors
 /// The folder can't be listed.
 pub(crate) fn outputs_of(root: &Path, prefix: &str) -> io::Result<Vec<String>> {
-    let mut names = files_in(&root.join("output"))?;
+    let mut names = outputs(root)?;
     names.retain(|n| is_output_of(n, prefix));
     Ok(names)
 }
@@ -236,7 +245,7 @@ pub(crate) fn outputs_of(root: &Path, prefix: &str) -> io::Result<Vec<String>> {
 /// The folder can't be listed.
 pub(crate) fn jobs_with_outputs(root: &Path) -> io::Result<BTreeMap<JobId, usize>> {
     let mut jobs = BTreeMap::new();
-    for name in files_in(&root.join("output"))? {
+    for name in outputs(root)? {
         if let Some(job) = job_of(&name) {
             *jobs.entry(job).or_default() += 1;
         }

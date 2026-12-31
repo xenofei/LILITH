@@ -53,15 +53,17 @@ fn next_core(at: &Setup) -> (CoreFixture, RawPipe) {
     (core, pipe)
 }
 
-/// How often ComfyUI was asked for the prompt `prompt`.
-fn looks(at: &Setup, prompt: &str) -> usize {
-    at.asked(&format!("/jobs/{prompt}"))
+/// How often ComfyUI was asked for its queue. The look for jobs that others sent asks for
+/// `/api/queue`, which doesn't count.
+fn looks(at: &Setup) -> usize {
+    let requests = at.fake.requests();
+    requests.iter().filter(|r| r.path == "/queue").count()
 }
 
-/// Waits until ComfyUI was asked for the prompt `prompt` `n` more times.
-fn until_looked(at: &Setup, prompt: &str, n: usize) {
-    let before = looks(at, prompt);
-    until("it asks ComfyUI", || looks(at, prompt) >= before + n);
+/// Waits until ComfyUI was asked for its queue `n` more times.
+fn until_looked(at: &Setup, n: usize) {
+    let before = looks(at);
+    until("it asks ComfyUI", || looks(at) >= before + n);
 }
 
 /// The staged files of the job that `called` named, as `<handle>/<file>`.
