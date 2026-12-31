@@ -5,6 +5,7 @@
 //!   errors;
 //! - [`order`]: [`Store::commit`] in the ARCH-075 order, the orphan list and run ids;
 //! - [`versions`]: the per-asset version lock, sealed read-only versions and legacy folders;
+//! - [`orphan_list`]: what is said of the orphans, and a handle given back with files in it;
 //! - [`put_back`]: an orphan put back where its open run recorded it, and the undo (CORE-038);
 //! - [`trash`]: trash entries with restore records, the 30-day purge and rejected-run
 //!   retention;
@@ -31,6 +32,7 @@ pub mod git_config;
 pub mod git_gate;
 pub mod logs;
 pub mod order;
+mod orphan_list;
 pub mod paths;
 pub mod personal;
 pub mod put_back;
