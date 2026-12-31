@@ -179,6 +179,9 @@
 //                                  doesn't hold, "That note is gone.". With `focus` the view takes
 //                                  the keyboard.
 //
+// Finishing (FinishButton, under the view): "Finish this one" on the current take, for a draft whose
+// model has a finish; not in versions mode, nor while the view shows no active take.
+//
 // What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
 // none, never a binding, and only `core` and `title` are required.
 import QtQuick
@@ -227,6 +230,7 @@ ScopeKeys {
     readonly property alias banner: banner
     readonly property alias bar: bar
     readonly property alias message: message
+    readonly property alias finishButton: finishButton
     // The Loupe (LoupeView) while it is shown, else null; Grid's quick look (a ZoomView) while Space
     // is held, else null.
     readonly property var loupe: loupeLoader.item
@@ -291,7 +295,7 @@ ScopeKeys {
     // Space is held in Grid (quick look).
     property bool _quickLook: false
     // The current take as Loupe and quick look show it: {run_id, round, take, count, path, file,
-    // media_kind, flag, rating}, read from the takes model; null for none.
+    // media_kind, flag, rating, source, pass, profile}, read from the takes model; null for none.
     property var _current: null
     // The approved version's display file, for Loupe with no open round: {path, media_kind,
     // version}, a JSON copy at `updated()` (values read out of `detail.summary` are live); or null.
@@ -444,7 +448,8 @@ ScopeKeys {
     }
 
     // Run `runId`'s take `take` of the open rounds, read from the takes model: {run_id, round, take,
-    // count, path, file, media_kind, flag, rating}, or null. Compare and Survey read their takes here.
+    // count, path, file, media_kind, flag, rating, source, pass, profile}, or null. Compare and Survey
+    // read their takes here.
     function readTake(runId, take) {
         const f = grid.flatOf(runId, take)
         const at = f >= 0 ? grid.placeOf(f) : null
@@ -457,7 +462,8 @@ ScopeKeys {
         return {run_id: r.run_id, round: r.round, take: take, count: r.count,
                 path: String(get("display_path") || ""), file: String(get("file") || ""),
                 media_kind: String(get("media_kind") || "other"), flag: String(get("flag") || ""),
-                rating: Number(get("rating") || 0)}
+                rating: Number(get("rating") || 0), source: String(get("source") || ""),
+                pass: String(get("pass") || ""), profile: String(get("profile") || "")}
     }
 
     // The current take read from the takes model (above), given anew only when it differs.
@@ -1320,6 +1326,7 @@ ScopeKeys {
     property string _shownAsset: Rules.assetKey(detail.assetRef)
     on_ShownAssetChanged: {
         banner.refusal = ""
+        _current = null
         _sealed = null
         if (_versionsAsk && _versionsAsk.key !== _shownAsset)
             _versionsAsk = null
@@ -1543,6 +1550,17 @@ ScopeKeys {
             Accessible.role: Accessible.StaticText
             Accessible.name: text
             Accessible.description: text
+        }
+
+        FinishButton {
+            id: finishButton
+            core: root.core
+            active: root.shown && root.visible
+            assetKey: root._shownAsset
+            take: root.hasOpenRound && !root.versionsMode && root._viewShowsActiveTake() ? root._current : null
+            onSaid: line => message.sayWhole(line)
+            onConfirmed: pending => root._confirm(pending)
+            onKeyboardLost: root._keyboardBack()
         }
 
         ReviewMessage {

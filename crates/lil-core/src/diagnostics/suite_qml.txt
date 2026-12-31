@@ -161,6 +161,7 @@ apps/lil-ui-kit/qml/panels/libraries/ResourceView.qml
 apps/lil-ui-kit/qml/panels/review/AutoPickBanner.qml
 apps/lil-ui-kit/qml/panels/review/CompareView.qml
 apps/lil-ui-kit/qml/panels/review/Filmstrip.qml
+apps/lil-ui-kit/qml/panels/review/FinishButton.qml
 apps/lil-ui-kit/qml/panels/review/LoupeView.qml
 apps/lil-ui-kit/qml/panels/review/NoteEditor.qml
 apps/lil-ui-kit/qml/panels/review/PlainToolTip.qml

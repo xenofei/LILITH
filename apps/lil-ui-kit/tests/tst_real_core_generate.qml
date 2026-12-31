@@ -191,6 +191,14 @@ TestCase {
         verify(panel.status.result.run_id !== draft.run, "a round of its own")
         verify(!button.visible, "a finished picture isn't finished again")
         opensInReview()
+        // Review has the button for the draft, and none for the finished picture.
+        shell.docks.review.setAsCurrentTab()
+        const review = shell.docks.review.content
+        tryVerify(() => review.visible && !!review.grid.currentTake, 10000)
+        verify(!review.finishButton.visible)
+        review.grid.choose(draft.run, 1, false)
+        tryVerify(() => review.finishButton.visible && review.finishButton.button.enabled, 30000, "the draft can be finished")
+        showPanel()
     }
 
     // ---- the shapes -----------------------------------------------------------------------------
