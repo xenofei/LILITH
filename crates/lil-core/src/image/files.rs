@@ -93,9 +93,10 @@ fn wanted<'a>(files: &'a [ProfileFile], add_ons: &'a [AddOn]) -> Vec<Wanted<'a>>
         sha256: &file.sha256,
         folder: &file.folder,
         loader: match file.role {
-            FileRole::Model => ("UNETLoader", "unet_name"),
+            FileRole::Model | FileRole::FinishModel => ("UNETLoader", "unet_name"),
             FileRole::TextEncoder => ("CLIPLoader", "clip_name"),
             FileRole::Vae => ("VAELoader", "vae_name"),
+            FileRole::Upscaler => ("UpscaleModelLoader", "model_name"),
         },
     });
     let add_ons = add_ons.iter().map(|add_on| Wanted {

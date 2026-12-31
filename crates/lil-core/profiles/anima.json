@@ -37,6 +37,32 @@
       "sampler": "euler",
       "scheduler": "simple"
     },
+    "finish": {
+      "files": [
+        {
+          "role": "finish_model",
+          "folder": "diffusion_models",
+          "name": "GleamPaletteANIMA_v3.safetensors",
+          "size": 4182230672,
+          "sha256": "db66dc386319a6dbb203ecfa3c15c832e695105a15d47054580d37bcc24431a7"
+        },
+        {
+          "role": "upscaler",
+          "folder": "upscale_models",
+          "name": "2x-AnimeSharpV4_RCAN.safetensors",
+          "size": 31053198,
+          "sha256": "6470bb91d6622d6acdff81132c1a8615b961b919ce2b9a01ce993378500cfbe1"
+        }
+      ],
+      "pass": {
+        "steps": 12,
+        "cfg": 4.5,
+        "sampler": "euler",
+        "scheduler": "simple"
+      },
+      "scale": 1.5,
+      "denoise": 0.35
+    },
     "size": {
       "multiple": 16,
       "min_side": 512,

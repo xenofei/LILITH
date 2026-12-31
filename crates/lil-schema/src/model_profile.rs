@@ -1,6 +1,6 @@
 //! What a model profile says (Appendix H "Model profiles"; IMG-099, IMG-189, CORE-174): the
-//! files it needs, its quick settings, the sizes it accepts, the add-ons it carries and its
-//! licence note. [`ModelProfile::parse`] reads a `model_profile` resource's `data`; the
+//! files it needs, its quick settings, how it finishes a picture, the sizes it accepts, the add-ons
+//! it carries and its licence note. [`ModelProfile::parse`] reads a `model_profile` resource's `data`; the
 //! resource keeps its unknown keys, and they refuse nothing here.
 
 use serde_json::Value;
@@ -57,17 +57,26 @@ pub enum FileRole {
     Model,
     TextEncoder,
     Vae,
+    /// The model of the finish; it takes the text encoder and the VAE of the drafts.
+    FinishModel,
+    /// Enlarges a picture before the finish draws over it.
+    Upscaler,
 }
 
-impl FileRole {
-    const ALL: [FileRole; 3] = [FileRole::Model, FileRole::TextEncoder, FileRole::Vae];
+/// The roles in a profile's `files`, each of which has to be there.
+const FILE_ROLES: [FileRole; 3] = [FileRole::Model, FileRole::TextEncoder, FileRole::Vae];
+/// Those in its `finish.files`.
+const FINISH_ROLES: [FileRole; 2] = [FileRole::FinishModel, FileRole::Upscaler];
 
+impl FileRole {
     /// The role as a profile writes it.
     pub fn as_str(self) -> &'static str {
         match self {
             FileRole::Model => "model",
             FileRole::TextEncoder => "text_encoder",
             FileRole::Vae => "vae",
+            FileRole::FinishModel => "finish_model",
+            FileRole::Upscaler => "upscaler",
         }
     }
 }
@@ -83,6 +92,18 @@ pub struct PassSettings {
     pub prefix: String,
     /// The profile's own negative text; empty when it has none.
     pub negative: String,
+}
+
+/// How a profile makes a larger, better picture of a draft (IMG-187).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishSettings {
+    /// The finish model and the upscaler.
+    pub files: Vec<ProfileFile>,
+    pub pass: PassSettings,
+    /// How much longer each side gets, from 1 to 4.
+    pub scale: f64,
+    /// How much of the enlarged draft is drawn anew: above 0, and at 1 all of it.
+    pub denoise: f64,
 }
 
 /// The sizes a model accepts: each side a multiple of `multiple`, from `min_side` to
@@ -116,6 +137,8 @@ pub struct ModelProfile {
     pub best_for: Vec<String>,
     pub files: Vec<ProfileFile>,
     pub draft: PassSettings,
+    /// `None` when a picture of this profile can't be finished.
+    pub finish: Option<FinishSettings>,
     pub size: SizeRules,
     /// Whether add-ons work on this model; without it there are none in `add_ons`.
     pub loras: bool,
@@ -138,15 +161,7 @@ impl ModelProfile {
                 ADAPTERS.join("`, `")
             )));
         }
-        let files = data.key("files").list(profile_file)?;
-        for role in FileRole::ALL {
-            if !files.iter().any(|f| f.role == role) {
-                let role = role.as_str();
-                return Err(data
-                    .key("files")
-                    .refuse(&format!("has no file with the role `{role}`")));
-            }
-        }
+        let files = profile_files(&data.key("files"), &FILE_ROLES)?;
         let loras = data.key("loras").yes_or_no()?;
         let add_ons = data.key("add_ons").list_or_none(add_on)?;
         if !loras && !add_ons.is_empty() {
@@ -160,6 +175,7 @@ impl ModelProfile {
             best_for: data.key("best_for").list_or_none(|f| f.text())?,
             files,
             draft: pass_settings(&data.key("draft"))?,
+            finish: finish_settings(&data.key("finish"))?,
             size: size_rules(&data.key("size"))?,
             loras,
             add_ons,
@@ -168,11 +184,27 @@ impl ModelProfile {
     }
 }
 
-fn profile_file(file: &Field) -> Result<ProfileFile, ProfileError> {
+/// A list of files with the given `roles`, in which each of them is.
+fn profile_files(list: &Field, roles: &[FileRole]) -> Result<Vec<ProfileFile>, ProfileError> {
+    let files = list.list(|file| profile_file(file, roles))?;
+    match roles.iter().find(|r| files.iter().all(|f| f.role != **r)) {
+        None => Ok(files),
+        Some(role) => {
+            let role = role.as_str();
+            Err(list.refuse(&format!("has no file with the role `{role}`")))
+        }
+    }
+}
+
+fn profile_file(file: &Field, roles: &[FileRole]) -> Result<ProfileFile, ProfileError> {
     let role = file.key("role");
     let named = role.text()?;
-    let Some(role) = FileRole::ALL.into_iter().find(|r| r.as_str() == named) else {
-        return Err(role.refuse(&format!("is `{named}`, which is no role a file can have")));
+    let Some(&role) = roles.iter().find(|r| r.as_str() == named) else {
+        let roles: Vec<&str> = roles.iter().map(|r| r.as_str()).collect();
+        return Err(role.refuse(&format!(
+            "is `{named}`, and a file in this list is one of `{}`",
+            roles.join("`, `")
+        )));
     };
     Ok(ProfileFile {
         role,
@@ -192,6 +224,28 @@ fn pass_settings(pass: &Field) -> Result<PassSettings, ProfileError> {
         prefix: pass.key("prefix").text_if_given()?.unwrap_or_default(),
         negative: pass.key("negative").text_if_given()?.unwrap_or_default(),
     })
+}
+
+fn finish_settings(finish: &Field) -> Result<Option<FinishSettings>, ProfileError> {
+    if finish.value.is_none() {
+        return Ok(None);
+    }
+    let (scale, denoise) = (finish.key("scale"), finish.key("denoise"));
+    let (by, anew) = (scale.number()?, denoise.number()?);
+    if !(1.0..=4.0).contains(&by) {
+        return Err(scale.refuse(&format!("is {by}, and it has to be from 1 to 4")));
+    }
+    if !(anew > 0.0 && anew <= 1.0) {
+        return Err(denoise.refuse(&format!(
+            "is {anew}, and it has to be above 0 and at most 1"
+        )));
+    }
+    Ok(Some(FinishSettings {
+        files: profile_files(&finish.key("files"), &FINISH_ROLES)?,
+        pass: pass_settings(&finish.key("pass"))?,
+        scale: by,
+        denoise: anew,
+    }))
 }
 
 fn size_rules(size: &Field) -> Result<SizeRules, ProfileError> {
@@ -389,6 +443,23 @@ mod tests {
         })
     }
 
+    /// [`sample`] with a finish.
+    fn finishing() -> Value {
+        let mut data = sample();
+        data["finish"] = json!({
+            "files": [
+                {"role": "finish_model", "folder": "diffusion_models", "name": "fine.safetensors",
+                 "size": 4000, "sha256": hash('d')},
+                {"role": "upscaler", "folder": "upscale_models", "name": "larger.safetensors",
+                 "size": 30, "sha256": hash('e')}
+            ],
+            "pass": {"steps": 12, "cfg": 4.5, "sampler": "euler", "scheduler": "simple"},
+            "scale": 1.5,
+            "denoise": 0.35
+        });
+        data
+    }
+
     /// The sentence `parse` refuses the sample with once `change` is made to it.
     fn refusal(change: impl FnOnce(&mut Value)) -> String {
         let mut data = sample();
@@ -437,6 +508,81 @@ mod tests {
             });
             assert!(
                 said.contains("`files`") && said.contains(&format!("`{role}`")),
+                "{said}"
+            );
+        }
+    }
+
+    #[test] // spec: IMG-099, IMG-187
+    fn a_finish_is_read_and_a_profile_may_have_none() {
+        assert_eq!(ModelProfile::parse(&sample()).unwrap().finish, None);
+        let mut none = sample();
+        none["finish"] = Value::Null;
+        assert_eq!(ModelProfile::parse(&none).unwrap().finish, None);
+        let finish = ModelProfile::parse(&finishing()).unwrap().finish.unwrap();
+        let roles: Vec<&str> = finish.files.iter().map(|f| f.role.as_str()).collect();
+        assert_eq!(roles, ["finish_model", "upscaler"]);
+        assert_eq!((finish.pass.steps, finish.pass.cfg), (12, 4.5));
+        assert_eq!((finish.scale, finish.denoise), (1.5, 0.35));
+        for (scale, denoise) in [(json!(1), json!(1)), (json!(4), json!(0.01))] {
+            let mut edge = finishing();
+            edge["finish"]["scale"] = scale;
+            edge["finish"]["denoise"] = denoise;
+            assert!(ModelProfile::parse(&edge).is_ok(), "{edge}");
+        }
+    }
+
+    #[test] // spec: IMG-099, IMG-187
+    fn a_finish_that_breaks_the_shape_is_refused_by_its_field() {
+        let refusal = |change: &dyn Fn(&mut Value)| {
+            let mut data = finishing();
+            change(&mut data);
+            ModelProfile::parse(&data).unwrap_err().to_string()
+        };
+        for (field, bad) in [
+            ("scale", json!(0.99)),
+            ("scale", json!(4.01)),
+            ("scale", json!("2")),
+            ("scale", Value::Null),
+            ("denoise", json!(0)),
+            ("denoise", json!(1.01)),
+            ("denoise", json!(-0.5)),
+            ("denoise", Value::Null),
+            ("files", Value::Null),
+        ] {
+            let said = refusal(&|d| d["finish"][field] = bad.clone());
+            assert!(said.contains(&format!("`finish.{field}`")), "{bad}: {said}");
+        }
+        let said = refusal(&|d| d["finish"]["pass"]["steps"] = json!("many"));
+        assert!(said.contains("`finish.pass.steps`"), "{said}");
+        for (i, role) in ["finish_model", "upscaler"].into_iter().enumerate() {
+            let said = refusal(&|d| {
+                d["finish"]["files"].as_array_mut().unwrap().remove(i);
+            });
+            assert!(
+                said.contains("`finish.files`") && said.contains(&format!("`{role}`")),
+                "{said}"
+            );
+        }
+    }
+
+    /// A finish has its own files and takes the text encoder and the VAE of the drafts: one of
+    /// them in the other list would be loaded by nobody.
+    #[test] // spec: IMG-099, IMG-187
+    fn a_file_in_the_wrong_list_is_refused() {
+        for (list, i, role) in [
+            ("/files", 0, "finish_model"),
+            ("/files", 2, "upscaler"),
+            ("/finish/files", 0, "model"),
+            ("/finish/files", 1, "vae"),
+            ("/finish/files", 1, "other"),
+        ] {
+            let mut data = finishing();
+            data.pointer_mut(list).unwrap()[i]["role"] = json!(role);
+            let said = ModelProfile::parse(&data).unwrap_err().to_string();
+            let field = format!("`{}[{i}].role`", list[1..].replace('/', "."));
+            assert!(
+                said.contains(&field) && said.contains(&format!("`{role}`")),
                 "{said}"
             );
         }
