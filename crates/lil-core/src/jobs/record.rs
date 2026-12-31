@@ -624,23 +624,22 @@ pub async fn insert_batch(
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if let Some(first) = rows.first()
                 && let (Some(scope), Some(key)) = (&first.idem_scope, &first.idem_key)
+                && let Some(existing) = of_key_in(&tx, scope, key)?
             {
-                if let Some(existing) = of_key_in(&tx, scope, key)? {
-                    // One job for one: the key's own (a retry's key names its job alone, in
-                    // the batch of the job it retried). A batch: the jobs its submit made.
-                    if rows.len() == 1 {
-                        return Ok(Inserted::Existing(vec![existing]));
-                    }
-                    let batch: Vec<JobRow> = batch_in(&tx, &existing.batch_id)?
-                        .into_iter()
-                        .filter(|r| r.retry_of.is_none())
-                        .collect();
-                    return Ok(Inserted::Existing(if batch.is_empty() {
-                        vec![existing]
-                    } else {
-                        batch
-                    }));
+                // One job for one: the key's own (a retry's key names its job alone, in
+                // the batch of the job it retried). A batch: the jobs its submit made.
+                if rows.len() == 1 {
+                    return Ok(Inserted::Existing(vec![existing]));
                 }
+                let batch: Vec<JobRow> = batch_in(&tx, &existing.batch_id)?
+                    .into_iter()
+                    .filter(|r| r.retry_of.is_none())
+                    .collect();
+                return Ok(Inserted::Existing(if batch.is_empty() {
+                    vec![existing]
+                } else {
+                    batch
+                }));
             }
             for r in &rows {
                 if let Some(of) = &r.retry_of {
