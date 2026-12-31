@@ -1557,7 +1557,9 @@ ScopeKeys {
             core: root.core
             active: root.shown && root.visible
             assetKey: root._shownAsset
-            take: root.hasOpenRound && !root.versionsMode && root._viewShowsActiveTake() ? root._current : null
+            // `_current` is read a moment after the Grid's current take changed.
+            take: root.hasOpenRound && !root.versionsMode && root._viewShowsActiveTake() && root._isCurrent(root._current)
+                  ? root._current : null
             onSaid: line => message.sayWhole(line)
             onConfirmed: pending => root._confirm(pending)
             onKeyboardLost: root._keyboardBack()

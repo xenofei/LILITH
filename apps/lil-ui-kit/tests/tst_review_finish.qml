@@ -239,6 +239,18 @@ TestCase {
         compare(t.panel.message.text, "", "a finish that is done or cancelled needs no words")
     }
 
+    // The grid's current take changes at once, what is read of it a moment later: a press between the
+    // two would finish the take before it.
+    function test_it_waits_for_the_take_that_is_chosen() { // spec: APP-112
+        const t = make([Shapes.pictureRecipe("draft"), Shapes.pictureRecipe("finish")], ready())
+        compare(state(t), [true, label, true])
+        t.panel.grid.choose(runId(2), 1, false)
+        verify(!t.button.visible, "not for the take that was current before")
+        t.panel.grid.choose(runId(1), 2, false)
+        tryVerify(() => t.button.visible, 3000)
+        compare(t.button.take.take, 2)
+    }
+
     function test_the_view_stays_when_the_round_comes() { // spec: APP-112, APP-161
         const t = make(undefined, ready())
         start(t, 2, "job_1")
@@ -252,6 +264,18 @@ TestCase {
         compare(state(t), [true, label, true])
         choose(t, 2, 1)
         verify(!t.button.visible, "none for the finished one")
+    }
+
+    // The button keeps the keyboard when its asset is read again and its take stays the current one.
+    function test_the_keyboard_stays_when_the_round_comes() { // spec: APP-156
+        const t = make(undefined, ready())
+        t.button.button.forceActiveFocus(Qt.TabFocusReason)
+        t.panel.detail.reload()
+        tryVerify(() => open_(t.core, "asset.get").length === 1, 3000)
+        t.core.respond(open_(t.core, "asset.get")[0].id, rounds("img_dock", [Shapes.pictureRecipe("draft"), Shapes.pictureRecipe("finish")]))
+        tryVerify(() => t.panel.grid.rounds.length === 2, 3000, "the new round is there")
+        wait(50)
+        verify(t.button.button.activeFocus)
     }
 
     // ---- what a refusal says ------------------------------------------------------------------------
