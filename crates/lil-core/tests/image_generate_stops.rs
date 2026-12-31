@@ -11,11 +11,15 @@ mod pictures;
 
 #[path = "image_generate_stops/after.rs"]
 mod after;
+#[path = "image_generate_stops/crash.rs"]
+mod crash;
 #[path = "image_generate_stops/kept.rs"]
 mod kept;
 #[path = "image_generate_stops/lost.rs"]
 mod lost;
 #[path = "image_generate_stops/none.rs"]
 mod none;
+#[path = "image_generate_stops/record.rs"]
+mod record;
 #[path = "image_generate_stops/way.rs"]
 mod way;

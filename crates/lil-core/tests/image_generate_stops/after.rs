@@ -145,7 +145,7 @@ pub fn the_lane_goes_on(rig: &mut Rig, job: &Value) {
     assert!(!job["error"].to_string().contains(WORDS), "{job}");
     let stopped = &job["result"]["structured"]["stopped"];
     assert!(!stopped.to_string().contains(WORDS), "{job}");
-    let (called, next) = rig.ran(with(request(1), json!({"seed": 100})));
+    let (called, next) = rig.ran(with(request(1), json!({"project": "gallery", "seed": 100})));
     drawn(rig, &called, &next, &[100]);
     let requests = rig.fake.requests();
     let mut posts = requests.iter().filter(|r| r.method == "POST");
