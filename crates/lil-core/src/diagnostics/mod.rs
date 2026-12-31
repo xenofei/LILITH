@@ -70,7 +70,8 @@
 //!   kind as the tool and the job's id; a cancel, a job that never started and a resolved unknown
 //!   job are not failures. The error that stopped a job which is done with a part of its work
 //!   ([`JobDone::stopped`]) is one like a failed job's, unless it is a cancel, and its run counts
-//!   as one that didn't work. Every message is kept redacted as a bundle's entries are, then with its
+//!   as one that didn't work; so is the error of a Record step that failed, which ends a job
+//!   whose handler worked as failed ([`JobCompletion::record_failed`]). Every message is kept redacted as a bundle's entries are, then with its
 //!   paths cut by the rule the core and the apps share (Appendix M "App reports"), as all free text
 //!   the store keeps: an occurrence's message and an event's free-text fields ([`EVENT_TEXT_KEYS`];
 //!   [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
@@ -843,12 +844,12 @@ impl JobCompletion for Diagnostics {
                 self.record_job_error(job, error);
             }
             // Its run ends ([`envrecord`]), its error among its findings; a job that never
-            // started in this core has none.
-            self.run_closed(
-                &job_run(job),
-                job.id.as_str(),
-                matches!(outcome, Outcome::Ok(_)) && stopped.is_none(),
-            );
+            // started in this core has none. One that still has its Record step to come worked
+            // only once that has.
+            let ok = matches!(outcome, Outcome::Ok(_)) && stopped.is_none();
+            if !(ok && done.is_some_and(|done| done.record.is_some())) {
+                self.run_closed(&job_run(job), job.id.as_str(), ok);
+            }
             // An inventory read ComfyUI's version and nodes again: from now on they are the
             // environment ([`envrecord`]), without waiting past what a shutdown gives a completion.
             if job.spec.kind == INVENTORY_KIND && matches!(outcome, Outcome::Ok(_)) {
@@ -856,6 +857,17 @@ impl JobCompletion for Diagnostics {
                 self.keep_record(&record);
             }
         })
+    }
+
+    fn succeeded<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
+        self.run_closed(&job_run(job), job.id.as_str(), true);
+        Box::pin(std::future::ready(()))
+    }
+
+    fn record_failed<'a>(&'a self, job: &'a JobCtx, error: &'a ErrorBody) -> JobFuture<'a, ()> {
+        self.record_job_error(job, error);
+        self.run_closed(&job_run(job), job.id.as_str(), false);
+        Box::pin(std::future::ready(()))
     }
 }
 

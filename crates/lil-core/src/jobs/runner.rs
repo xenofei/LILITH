@@ -2234,7 +2234,7 @@ impl Shared {
         }
         let now = self.now();
         let c = match end {
-            End::Succeeded(done) => match self.recorded(info, done, now).await {
+            End::Succeeded(done) => match self.recorded(info, &ctx, done, now).await {
                 Some(c) => c,
                 None => {
                     tracing::info!(
@@ -2321,9 +2321,16 @@ impl Shared {
 
     /// The final change of a job that worked: its Record step first (CORE-015 step 9), whose
     /// hand-off block and warnings go into the result, as the inline Record stage does. A
-    /// Record step that fails before the manifest edit fails the job. `None`: the shutdown
+    /// Record step that fails before the manifest edit fails the job, and the completions, which
+    /// ran for a job that worked, are told ([`JobCompletion::record_failed`]). `None`: the shutdown
     /// step gave up on the job before its Record step began, so nothing is recorded.
-    async fn recorded(&self, info: &Info, mut done: JobDone, now: i64) -> Option<Change> {
+    async fn recorded(
+        &self,
+        info: &Info,
+        ctx: &JobCtx,
+        mut done: JobDone,
+        now: i64,
+    ) -> Option<Change> {
         let mut structured = std::mem::take(&mut done.structured);
         if let Some(mut plan) = done.record.take() {
             // The job's writer, whatever the handler put in the plan: a handler never writes
@@ -2374,6 +2381,20 @@ impl Shared {
                 }
                 Err(error) => {
                     tracing::warn!(job_id = %info.id, code = %error.code, "a job's Record step failed");
+                    if let Some(run) =
+                        event_span::current().filter(|s| s.kind() == SpanKind::Consumer)
+                    {
+                        run.set_status(SpanStatus::Error);
+                    }
+                    let how = retry_of_end(
+                        info.origin.is_some(),
+                        info.spec.external_side_effects,
+                        false,
+                    );
+                    let error = job_error(error, info.id.as_str(), how);
+                    for c in read(&self.completions) {
+                        c.record_failed(ctx, &error).await;
+                    }
                     let mut c = Change::finished(JobStatus::Failed);
                     c.error = Some(Some(error));
                     c.finished_utc = Some(now);

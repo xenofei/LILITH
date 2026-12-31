@@ -1273,6 +1273,13 @@ pub trait JobCompletion: Send + Sync {
     fn succeeded<'a>(&'a self, _job: &'a JobCtx) -> JobFuture<'a, ()> {
         Box::pin(std::future::ready(()))
     }
+
+    /// Runs when a job that worked, so whose [`JobCompletion::completed`] had an `ok` outcome,
+    /// ends as `failed` after all because its Record step failed: just before that end is
+    /// written, in registration order, with the error the job ends with. Nothing by default.
+    fn record_failed<'a>(&'a self, _job: &'a JobCtx, _error: &'a ErrorBody) -> JobFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// `jobs.list`'s `status` (Appendix H "Jobs"): one name (as before), a list (any of), or

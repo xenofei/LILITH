@@ -1303,6 +1303,11 @@ impl JobCompletion for Meter {
             }
         })
     }
+
+    fn record_failed<'a>(&'a self, job: &'a JobCtx, _error: &'a ErrorBody) -> JobFuture<'a, ()> {
+        lock(&self.partly).remove(job.id.as_str());
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[cfg(test)]
