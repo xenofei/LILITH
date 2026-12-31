@@ -137,26 +137,51 @@ const HIDDEN: &str = "[a text of the workflow]";
 pub(super) fn without_texts(text: &str, graph: &Value) -> String {
     let nodes = graph.as_object().into_iter().flat_map(|n| n.values());
     let inputs = nodes.filter_map(|n| n["inputs"].as_object()).flatten();
-    let mut private: Vec<&str> = inputs
+    let mut private: Vec<String> = inputs
         .filter(|(name, _)| !name.contains("name"))
         .filter_map(|(name, value)| Some((name, value.as_str()?.trim())))
         .filter(|(name, value)| {
             let named = name.contains("text") || name.contains("prompt");
             value.len() > 2 && (named || value.contains(char::is_whitespace))
         })
-        .map(|(_, value)| value)
+        .flat_map(|(_, value)| written(value))
         .collect();
     // One text may hold another.
     private.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    // Python escapes what isn't ASCII in its JSON; written again, it has the escapes of ours.
-    let parsed: Option<Value> = serde_json::from_str(text).ok();
-    let mut clean = parsed.map_or_else(|| text.to_string(), |v| v.to_string());
-    for value in private {
-        let escaped = Value::from(value).to_string();
-        clean = clean.replace(value, HIDDEN);
-        clean = clean.replace(&escaped[1..escaped.len() - 1], HIDDEN);
+    if let Ok(mut body) = serde_json::from_str(text) {
+        hide_in(&mut body, &private);
+        return body.to_string();
     }
-    clean
+    hide(text, &private)
+}
+
+/// How `text` may stand in a message: as it is, as JSON has it, and as Python's `repr` writes it,
+/// which leaves `"` alone and escapes `'` only in a text that has both.
+fn written(text: &str) -> [String; 4] {
+    let json = Value::from(text).to_string();
+    let repr = text
+        .replace('\\', r"\\")
+        .replace('\n', r"\n")
+        .replace('\r', r"\r")
+        .replace('\t', r"\t");
+    let both = repr.replace('\'', r"\'");
+    let json = json[1..json.len() - 1].to_string();
+    [text.to_string(), json, repr, both]
+}
+
+fn hide(text: &str, private: &[String]) -> String {
+    let hidden = |clean: String, value: &String| clean.replace(value, HIDDEN);
+    private.iter().fold(text.to_string(), hidden)
+}
+
+/// [`hide`] in every text of a JSON value.
+fn hide_in(value: &mut Value, private: &[String]) {
+    match value {
+        Value::String(text) => *text = hide(text, private),
+        Value::Array(items) => items.iter_mut().for_each(|v| hide_in(v, private)),
+        Value::Object(items) => items.values_mut().for_each(|v| hide_in(v, private)),
+        _ => {}
+    }
 }
 
 /// The failure of a request to ComfyUI that didn't answer: retried with backoff. What it
@@ -269,6 +294,24 @@ mod tests {
             assert_eq!(without_texts(said, &graph), left);
         }
         assert_eq!(without_texts("as it is", &Value::Null), "as it is");
+    }
+
+    /// Python writes a text into a message with `repr`, and the message may stand in JSON.
+    #[test] // spec: ARCH-060, QA-084
+    fn a_text_is_hidden_however_it_is_written() {
+        for (text, repr) in [
+            ("a \"stop\" sign\nat night", r#"'a "stop" sign\nat night'"#),
+            ("it's a \"stop\"\tsign", r#"'it\'s a "stop"\tsign'"#),
+            (r"a C:\ prompt", r"'a C:\\ prompt'"),
+        ] {
+            let graph = json!({"1": {"inputs": {"text": text}}});
+            let hidden = format!("KeyError: '{HIDDEN}'");
+            let said = format!("KeyError: {repr}");
+            assert_eq!(without_texts(&said, &graph), hidden);
+            let body = json!({"error": {"message": said}}).to_string();
+            let left = json!({"error": {"message": hidden}}).to_string();
+            assert_eq!(without_texts(&body, &graph), left);
+        }
     }
 
     #[test] // spec: ARCH-060
