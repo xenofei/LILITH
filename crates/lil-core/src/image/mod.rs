@@ -5,6 +5,7 @@
 //! - [`files`]: whether that profile's files are there, as far as that is known without reading
 //!   one ([`state`]), and for certain, asked of the engine that will draw ([`check`]).
 //! - [`adapters`]: the graph that a profile and a request become.
+//! - [`recipe`]: what a run keeps of them, so the graph can be built again.
 //! - [`tools`] has `image.profiles`.
 //!
 //! The engines answer in files, folders and names; which file has which role, and what a person
@@ -14,6 +15,7 @@
 pub mod adapters;
 pub mod files;
 pub mod profiles;
+pub mod recipe;
 pub mod tools;
 mod words;
 

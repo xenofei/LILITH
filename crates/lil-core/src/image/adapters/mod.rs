@@ -10,7 +10,7 @@
 mod anima;
 
 use lil_protocol::{ErrorBody, codes};
-use lil_schema::model_profile::ModelProfile;
+use lil_schema::model_profile::{ModelProfile, PassSettings};
 use serde_json::Value;
 
 use super::Installed;
@@ -68,14 +68,19 @@ pub fn version(p: &ModelProfile) -> Result<u32, ErrorBody> {
     }
 }
 
+/// Whether a negative text changes anything: at a CFG of 1 or less the sampler never looks at it.
+pub fn uses_negative(pass: &PassSettings) -> bool {
+    pass.cfg > 1.0
+}
+
 /// The texts [`draft_graph`] puts into the graph, for the recipe too. What the person wrote is
-/// never changed; the profile's own text stands before it. At a CFG of 1 or less the sampler never
-/// looks at the negative text, so there is none.
+/// never changed; the profile's own text stands before it. Without [`uses_negative`] there is no
+/// negative text.
 pub fn draft_texts(p: &ModelProfile, prompt: &str, negative: &str) -> Texts {
     let pass = &p.draft;
     Texts {
         prompt: joined(&pass.prefix, prompt),
-        negative: if pass.cfg > 1.0 {
+        negative: if uses_negative(pass) {
             joined(&pass.negative, negative)
         } else {
             String::new()

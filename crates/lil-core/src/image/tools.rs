@@ -11,6 +11,7 @@ use lil_schema::model_profile::{AddOn, LicenceNote};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::adapters::uses_negative;
 use super::files::{Look, MissingFile, State, kinds_of};
 use super::profiles::{Chosen, Refused, all, default_profile};
 use super::{IMAGE_MODULE, words};
@@ -125,8 +126,7 @@ fn profile_row(chosen: Chosen, state: State, default: &str) -> ProfileRow {
         multiple: profile.size.multiple,
         min_side: profile.size.min_side,
         max_side: profile.size.max_side,
-        // At a CFG of 1 the sampler never looks at the negative text.
-        uses_negative: profile.draft.cfg > 1.0,
+        uses_negative: uses_negative(&profile.draft),
         add_ons: profile.add_ons.into_iter().map(add_on_row).collect(),
         licence: licence_row(profile.licence),
         state,
