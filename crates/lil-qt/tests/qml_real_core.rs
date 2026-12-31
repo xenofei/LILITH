@@ -19,6 +19,13 @@
 //! `lil-test-restic` as restic (`LIL_TEST_RESTIC_EXE`, scripted by `LIL_TEST_RESTIC_SCRIPT`) and
 //! keeps the password in a test channel's in-memory store: nothing reaches a real drive, restic,
 //! Credential Manager, Task Scheduler or a real `suite.toml` (OPS-090).
+//!
+//! `LIL_QML_REAL_CORE_GENERATE_TEST` names a third, `tst_real_core_generate.qml`, again on a
+//! channel of its own: the real Generate panel asks for pictures. That channel's ComfyUI is
+//! lil-testkit's stand-in, in this process on a port the system picked (`qml_real_core/pictures.rs`).
+
+#[path = "qml_real_core/pictures.rs"]
+mod pictures;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -26,6 +33,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lil_testkit::{TestEnv, ensure_built};
+use pictures::Pictures;
 use serde_json::json;
 
 fn var(name: &str) -> PathBuf {
@@ -58,6 +66,7 @@ fn the_shell_s_workspace_paths_against_a_real_core() {
                 std::fs::canonicalize(&b).expect("canonical b").into(),
             ),
         ],
+        || {},
     );
 }
 
@@ -103,6 +112,7 @@ fn the_backups_panel_acknowledges_its_sheet_to_a_real_core() {
                 path(&env.root().join("restic-calls.jsonl")),
             ),
         ],
+        || {},
     );
     // The core's own account, from its log files.
     let mut log = String::new();
@@ -129,10 +139,38 @@ fn the_backups_panel_acknowledges_its_sheet_to_a_real_core() {
     }
 }
 
+/// The real Generate panel against a real test-channel core and the stand-in for ComfyUI: requests
+/// that end, a new round, a cancel and a missing model file, and the core's answers beside the
+/// shapes the kit's other tests use (`tst_real_core_generate.qml`).
+#[test] // spec: IMG-142, IMG-099
+#[ignore = "CTest's tst_real_core runs it: it needs the QML test runner that CMake builds"]
+fn the_generate_panel_draws_with_a_real_core() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("w");
+    let pictures = Pictures::new(&env, &ws);
+    env.register_workspace(&ws, true);
+    run_real_core(
+        "LIL_QML_REAL_CORE_GENERATE_TEST",
+        &env,
+        &[
+            ("LIL_QML_COMFY".into(), pictures.root().into()),
+            ("LIL_QML_COMFY_ASK".into(), pictures.asked().into()),
+        ],
+        || pictures.answer(),
+    );
+    assert_eq!(pictures.prompts().len(), 4, "one prompt for each request");
+}
+
 /// Runs the QML file `qml_var` names in the runner, copied as `lil-image.exe` beside the test
-/// binaries' `lil-core.exe` and `lil.exe`, on `env`'s channel with `vars` besides; then stops the
-/// channel's core. Fails unless the runner ends well with 0 failed.
-fn run_real_core(qml_var: &str, env: &TestEnv, vars: &[(OsString, OsString)]) {
+/// binaries' `lil-core.exe` and `lil.exe`, on `env`'s channel with `vars` besides, calling
+/// `meanwhile` again and again till it ends; then stops the channel's core. Fails unless the runner
+/// ends well with 0 failed.
+fn run_real_core(
+    qml_var: &str,
+    env: &TestEnv,
+    vars: &[(OsString, OsString)],
+    meanwhile: impl Fn(),
+) {
     let runner = var("LIL_QML_RUNNER");
     let qml = var(qml_var);
     let folder = tempfile::Builder::new()
@@ -183,6 +221,7 @@ fn run_real_core(qml_var: &str, env: &TestEnv, vars: &[(OsString, OsString)]) {
             let _ = child.kill();
             break None;
         }
+        meanwhile();
         std::thread::sleep(Duration::from_millis(100));
     };
     let read = |name: &str| std::fs::read_to_string(folder.path().join(name)).unwrap_or_default();
