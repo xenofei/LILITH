@@ -164,7 +164,7 @@ async fn uploads_are_hash_named_once_and_reference_counted() {
     for _ in 0..2 {
         assert_eq!(
             uploads
-                .acquire(&client, &input, Some(&fake.root()))
+                .acquire(&client, &input, None, Some(&fake.root()))
                 .await
                 .unwrap(),
             name
@@ -177,7 +177,7 @@ async fn uploads_are_hash_named_once_and_reference_counted() {
     assert_eq!(uploads.refs(&name).await, Some(0));
     // A reference a dead core never gave back is dropped at the next start.
     uploads
-        .acquire(&client, &input, Some(&fake.root()))
+        .acquire(&client, &input, None, Some(&fake.root()))
         .await
         .unwrap();
     assert_eq!(uploads.refs(&name).await, Some(1));

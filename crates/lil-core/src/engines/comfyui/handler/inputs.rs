@@ -95,7 +95,8 @@ pub fn confine_input(
 
 impl Attempt<'_> {
     /// Checks every input (its node, its path and, where it is given, its hash) before anything is
-    /// uploaded, then uploads them and writes their names into the graph.
+    /// uploaded, then uploads them and writes their names into the graph. The hash counts for the
+    /// bytes that are sent, too: the file may change in between.
     pub(super) async fn upload_inputs(
         &mut self,
         graph: &mut Value,
@@ -107,6 +108,10 @@ impl Attempt<'_> {
         let unreadable = |why: &str| {
             let error = error(&codes::STORE_IO, "A job input can't be read.", job);
             JobFailure::Final(untrusted(error, why))
+        };
+        let another = |i: usize| {
+            let why = format!("inputs[{i}].path is gone, or isn't the file it was any more.");
+            JobFailure::Final(error(&codes::REF_HASH_MISMATCH, why, job))
         };
         let cache = self
             .comfy
@@ -143,11 +148,7 @@ impl Attempt<'_> {
             });
             let (confined, as_expected) = looked.await.map_err(|e| unreadable(&e.to_string()))?;
             if !as_expected {
-                return Err(JobFailure::Final(error(
-                    &codes::REF_HASH_MISMATCH,
-                    format!("inputs[{i}].path is gone, or isn't the file it was any more."),
-                    self.job,
-                )));
+                return Err(another(i));
             }
             confined.map_err(|why| {
                 JobFailure::Final(untrusted(
@@ -163,13 +164,19 @@ impl Attempt<'_> {
                 ))
             })?;
         }
-        for input in inputs {
+        for (i, input) in inputs.iter().enumerate() {
             let name = self
                 .uploads
-                .acquire(&self.client, &input.path, self.endpoint.root.as_deref())
+                .acquire(
+                    &self.client,
+                    &input.path,
+                    input.sha256.as_deref(),
+                    self.endpoint.root.as_deref(),
+                )
                 .await
                 .map_err(|e| match &e {
                     ComfyError::Io(_) => unreadable(&e.to_string()),
+                    ComfyError::OtherSource => another(i),
                     _ => unreachable(&e, self.job),
                 })?;
             self.uploaded.push(name.clone());

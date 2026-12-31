@@ -61,6 +61,8 @@ pub enum ComfyError {
     Io(String),
     /// The disk has no room left for a `/view` download.
     DiskFull(String),
+    /// An upload's source isn't the file that was expected: nothing was sent.
+    OtherSource,
 }
 
 impl std::fmt::Display for ComfyError {
@@ -74,6 +76,7 @@ impl std::fmt::Display for ComfyError {
             ComfyError::Protocol(why) => write!(f, "ComfyUI's answer was not understood: {why}"),
             ComfyError::Io(why) => write!(f, "a local file for ComfyUI failed: {why}"),
             ComfyError::DiskFull(why) => write!(f, "the disk is full: {why}"),
+            ComfyError::OtherSource => f.write_str("the file for ComfyUI is another one now"),
         }
     }
 }
