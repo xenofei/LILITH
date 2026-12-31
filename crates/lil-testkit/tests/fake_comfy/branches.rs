@@ -130,6 +130,26 @@ fn a_release_ahead_of_the_wait_counts() {
     saved(&fake, &ended(&fake, &second), "203");
 }
 
+/// A prompt let go up to its next output waits there again.
+#[test] // spec: QA-066
+fn a_prompt_goes_on_one_output_at_a_time() {
+    let fake = FakeComfy::start();
+    let id = uuid(53);
+    fake.hold_next_after(1);
+    post(&fake, &id, &pictures(&[1, 2, 3]));
+    for outputs in 1..=3 {
+        if outputs > 1 {
+            fake.release_until(&id, Some(outputs));
+        }
+        wait_until("the next output is saved", || {
+            get(&fake, &format!("/api/jobs/{id}"))["outputs_count"] == outputs
+        });
+        assert_eq!(queue_ids(&fake), (vec![id.clone()], vec![]), "it waits");
+    }
+    fake.release(&id);
+    assert_eq!(ended(&fake, &id)["status"]["status_str"], "success");
+}
+
 /// The `executing` node ids of the prompt `id`, in order, up to its end.
 fn executed_order(ws: &mut Ws, id: &str) -> Vec<String> {
     let Ws { rt, stream } = ws;

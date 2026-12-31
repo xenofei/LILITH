@@ -72,9 +72,15 @@ impl FakeComfy {
     /// Lets a held prompt (or an outside one) finish, also one that would only wait later. Unknown
     /// ids are ignored.
     pub fn release(&self, prompt_id: &str) {
+        self.release_until(prompt_id, None);
+    }
+
+    /// As [`FakeComfy::release`], and with `outputs` the prompt waits again once it has saved that
+    /// many in all: a test sees each picture drawn on its own.
+    pub fn release_until(&self, prompt_id: &str, outputs: Option<u32>) {
         if let Some(p) = self.shared.lock().prompt_mut(prompt_id) {
             p.held = false;
-            p.hold_after = None;
+            p.hold_after = outputs;
         }
         self.shared.wake.notify_one();
     }
