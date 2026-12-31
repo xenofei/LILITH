@@ -194,10 +194,12 @@ TestCase {
         // Review has the button for the draft, and none for the finished picture.
         shell.docks.review.setAsCurrentTab()
         const review = shell.docks.review.content
-        tryVerify(() => review.visible && !!review.grid.currentTake, 10000)
-        verify(!review.finishButton.visible)
+        const inReview = review.finishButton
+        tryVerify(() => review.visible && !!inReview.take && inReview.take.run_id === panel.status.result.run_id, 10000,
+                  "Review has read the finished picture")
+        verify(!inReview.visible)
         review.grid.choose(draft.run, 1, false)
-        tryVerify(() => review.finishButton.visible && review.finishButton.button.enabled, 30000, "the draft can be finished")
+        tryVerify(() => inReview.visible && inReview.button.enabled, 30000, "the draft can be finished")
         showPanel()
     }
 

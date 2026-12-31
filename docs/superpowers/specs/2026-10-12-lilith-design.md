@@ -2820,7 +2820,7 @@ The canvas is stored as a LILITH document (§3.5). This section fixes its layer 
   - it pastes each result back through the exact paste-back (IMG-067), so pixels outside the region stay bit-identical, with an optional colour match to the pixels around it;
   - the recipe records the detector, its prompt, the margin and each region's settings (IMG-140).
 - **IMG-187** [M1a] **Refine pass** (coverage audit 2026-12-21; plan 6a; the tiled form in M1b). A recipe field makes a generation two passes: generate at about one megapixel, upscale, then run image-to-image over the result at a low denoise. The denoise and the upscaler are profile data, set by the plan from its own measurements, and the recipe records both passes (IMG-140). From M1b a **tiled refine** handles large results tile by tile through the suite's paste-back, with the upscaling operations (IMG-074).
-  - (plan FP, 2026-12-30) Plan FP builds the refine pass of a whole picture, as the tool `image.finish`: you pick a draft, and the second pass over it is a new round of the same asset (Appendix H, "Finish"). The recipe records both passes. The rest stays with plan 6a.
+  - (plan FP, 2026-12-30) Plan FP builds the refine pass of a whole picture, as the tool `image.finish`: you pick a draft, and the second pass over it is a new round of the same asset (Appendix H, "Finish"). The recipe records both passes. The button **Finish this one** sends it: in Review for the current take, and in the Generate panel for a request that made one picture. It is there only for a draft whose model has a finish; when it is off, its tip gives the reason that `image.profiles` states. The rest stays with plan 6a.
 
 **Proposals (staged results; the canvas never locks)**
 

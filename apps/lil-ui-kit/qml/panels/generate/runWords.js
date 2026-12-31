@@ -150,7 +150,8 @@ function ended(s) {
         if (!r)
             return ["Done.", "The pictures are in the Asset browser."]
         if (!r.stopped)
-            return ["Done: " + pictureCount(r.made) + ".", "Open them in Review to choose the ones you like."]
+            return ["Done: " + pictureCount(r.made) + ".", r.made === 1 ? "Open it in Review to look at it closely."
+                                                                    : "Open them in Review to choose the ones you like."]
         const e = r.stopped.error
         return ["Stopped early: " + r.made + " of " + pictureCount(r.requested) + (r.made === 1 ? " is" : " are") + " finished.",
                 (r.stopped.why === "cancelled" ? "You cancelled the rest."

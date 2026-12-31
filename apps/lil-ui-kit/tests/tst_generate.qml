@@ -370,7 +370,7 @@ TestCase {
             {tag: "done", job: Shapes.imageJobDone("job_1", ref, 4, 4), title: "Done: 4 pictures.",
              hint: "Open them in Review to choose the ones you like.", open: true},
             {tag: "one done", job: Shapes.imageJobDone("job_1", ref, 1, 1), title: "Done: 1 picture.",
-             hint: "Open them in Review to choose the ones you like.", open: true},
+             hint: "Open it in Review to look at it closely.", open: true},
             {tag: "stopped by you", job: Shapes.imageJobDone("job_1", ref, 2, 4, stopped("cancelled")),
              title: "Stopped early: 2 of 4 pictures are finished.",
              hint: "You cancelled the rest. What is finished is kept: open it in Review.", open: true},
