@@ -19,7 +19,9 @@ TestCase {
     height: 100
 
     readonly property string prompt: "a red cube on a table"
-    readonly property string ref: "lil://0123456789abcdef/sketchbook/img_20261230_0901_0a1b"
+    readonly property string home: "0123456789abcdef"
+    readonly property string otherWorkspace: "fedcba9876543210"
+    readonly property string ref: "lil://" + home + "/sketchbook/img_20261230_0901_0a1b"
 
     A11yWalk { id: walk }
 
@@ -129,6 +131,11 @@ TestCase {
 
     function status(t, job) {
         event(t, job.job_id, Shapes.jobStatusEvent(job))
+    }
+
+    // The window is in the workspace `id` now.
+    function go(t, id) {
+        t.core.applyState({connection: "ready", workspace: {id: id, path: "D:/art/" + id}})
     }
 
     function lineOf(item, name) {
@@ -661,6 +668,112 @@ TestCase {
         status(t, Shapes.imageJobDone("job_2", ref, 4, 4))
         verify(!t.panel.seedField.useButton.visible, "it drew with new seeds, which nobody told")
         tryVerify(() => t.panel.status.openButton.activeFocus, 2000, "and to Open in Review")
+        // A new round goes to the asset it drew into, not to that of the request that failed.
+        t.panel.newRoundBox.click()
+        compare(send(t).args.asset_id, "img_20261230_0901_0a1b")
+    }
+
+    // ---- another workspace ----------------------------------------------------------------------------
+
+    // A job belongs to the workspace it was asked for in: in another one the panel shows none, counts
+    // none and keeps its fields; back again, it finds its job again.
+    function test_a_job_stays_in_its_workspace() { // spec: IMG-142, APP-157
+        const dir = TestFiles.newDir("generate")
+        const t = make({dir: dir})
+        const p = t.panel
+        const offers = () => [p.seedField.useButton.visible, p.newRoundBox.visible]
+        run(t, "job_1")
+        run(t, "job_2", [11])
+        status(t, Shapes.imageJobDone("job_2", ref, 1, 1))
+        t.core.respond(send(t).id, Shapes.refusal("params.invalid", "No."))
+        compare([p.status.earlier, p.sendProblem], [1, "Nothing was started. No."])
+        compare(offers(), [true, true])
+        go(t, home)
+        compare([p.status.jobId, p.status.earlier], ["job_2", 1], "the same workspace, told again")
+
+        go(t, otherWorkspace)
+        compare([p.status.jobId, p.status.visible, p.status.earlier, p.sendProblem], ["", false, 0, ""])
+        compare(offers(), [false, false])
+        compare([t.core.subscriberCount("job:job_1"), t.core.subscriberCount("job:job_2")], [0, 0])
+        compare([p.promptField.text, p.blocked], [prompt, ""])
+        compare(kept(dir).last, {job_id: "job_2", workspace: home})
+
+        go(t, home)
+        compare(lineOf(p, "runTitle"), "Looking for your last request.")
+        t.core.emit("job:job_2", "snapshot", Shapes.imageJobDone("job_2", ref, 1, 1))
+        compare([lineOf(p, "runTitle"), lineOf(p, "earlierRuns")], ["Done: 1 picture.", ""])
+        compare(offers(), [true, true])
+
+        // The last job is the other workspace's by now.
+        go(t, otherWorkspace)
+        run(t, "job_3")
+        compare(kept(dir).last, {job_id: "job_3", workspace: otherWorkspace})
+        go(t, home)
+        compare(p.status.jobId, "")
+        go(t, otherWorkspace)
+        compare(p.status.jobId, "job_3")
+    }
+
+    // Found again after a restart: in its own workspace only.
+    function test_a_kept_job_is_looked_for_in_its_workspace() { // spec: APP-157
+        const dir = TestFiles.newDir("generate")
+        const t = make({dir: dir})
+        run(t, "job_1")
+        t.host.destroy()
+        tryVerify(() => t.core.subscriberCount("job:job_1") === 0, 3000, "the panel is gone")
+        const core = createTemporaryObject(fakeComponent, tc, {workspace: {id: otherWorkspace, path: "D:/art/other"}})
+        const u = make({dir: dir, core: core})
+        compare([u.panel.status.visible, core.subscriberCount("job:job_1")], [false, 0])
+        go(u, home)
+        compare(lineOf(u.panel, "runTitle"), "Looking for your last request.")
+        verify(core.subscriberCount("job:job_1") > 0)
+    }
+
+    // What was sent before the change and is answered after it belongs to the workspace it was sent in.
+    function test_an_answer_that_comes_in_another_workspace_data() {
+        const lost = {status: "error", error: Shapes.unreachable("closed")}
+        const again = Shapes.tool({job: Shapes.imageJob("job_2", "queued"), retry_of: "job_1"})
+        return [
+            {tag: "a request", call: "image.generate", answer: Shapes.imageRequested("job_2", "img_2", [22]), job: "job_2"},
+            {tag: "a request that is lost", call: "image.generate", answer: lost, job: "job_1"},
+            {tag: "Retry", call: "job.retry", answer: again, job: "job_2"},
+            {tag: "a Retry that is lost", call: "job.retry", answer: lost, job: "job_1"},
+            {tag: "a finish", call: "image.finish", answer: Shapes.imageFinishing("job_2", "img_job_1"), job: "job_2"},
+            {tag: "a finish that is lost", call: "image.finish", answer: lost, job: "job_1"}
+        ]
+    }
+
+    function test_an_answer_that_comes_in_another_workspace(row) { // spec: IMG-142
+        const t = make()
+        const p = t.panel
+        const pressed = {"image.generate": p.generateButton, "job.retry": p.status.retryButton,
+                         "image.finish": p.status.finishButton.button}[row.call]
+        const press = () => {
+            run(t, "job_1", [11])
+            status(t, row.call === "job.retry" ? Shapes.imageJobFailed("job_1", "comfyui.unreachable", "ComfyUI stopped answering.")
+                                               : Shapes.imageJobDone("job_1", ref, 1, 1))
+            pressed.click()
+            const c = open_(t.core, row.call)
+            compare(c.length, 1)
+            return c[0]
+        }
+        let c = press()
+        go(t, otherWorkspace)
+        const shows = () => [p.status.visible, p.status.jobId, p.sendProblem, p.blocked]
+        compare(shows(), [false, "", "", ""], "nothing of it is shown")
+        t.core.respond(c.id, row.answer)
+        compare(shows(), [false, "", "", ""], "nor of its answer")
+        go(t, home)
+        compare([p.status.jobId, lineOf(p, "runProblem"), p.sendProblem], [row.job, "", ""])
+
+        // Nor does it take the place of a job that this workspace has.
+        c = press()
+        go(t, otherWorkspace)
+        p.generateButton.click()
+        t.core.respond(open_(t.core, "image.generate").pop().id, Shapes.imageRequested("job_3", "img_3", [33]))
+        t.core.respond(c.id, row.answer)
+        compare([p.status.jobId, p.last.job_id, p.status.earlier, p.sendProblem, lineOf(p, "runProblem")],
+                ["job_3", "job_3", 0, "", ""])
     }
 
     // ---- after a request ------------------------------------------------------------------------------
@@ -738,7 +851,7 @@ TestCase {
         status(t, Shapes.finishJob(Shapes.imageJob("job_2", "running")))
         compare(lineOf(t.panel, "runTitle"), "Finishing the picture.")
         tryVerify(() => s.cancelButton.activeFocus, 2000, "the keyboard went on to Cancel")
-        compare(kept(dir).last, {job_id: "job_2", project: "sketchbook", asset_id: "img_job_1"})
+        compare(kept(dir).last, {job_id: "job_2", workspace: home})
         status(t, Shapes.finishJob(Shapes.imageJobDone("job_2", ref, 1, 1, {run_id: "r_20261230_0902"})))
         s.openButton.click()
         compare(t.shell.asked, [{id: "review", method: "showView", arg: {ref: ref, view: "grid", run: "r_20261230_0902"}, focus: true}])
@@ -823,10 +936,10 @@ TestCase {
             compare([t.panel.newRoundBox.checked, t.panel.newRound], [on, on])
         }
         c = send(t)
-        compare([c.args.project, c.args.asset_id], ["sketchbook", "img_job_2"])
+        compare([c.args.project, c.args.asset_id], ["sketchbook", "img_20261230_0901_0a1b"])
         t.core.respond(c.id, Shapes.refusal("params.invalid", "No."))
         // Another workspace holds no such asset.
-        t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}
+        go(t, otherWorkspace)
         verify(!t.panel.newRoundBox.visible)
         compare(send(t).args.asset_id, undefined)
     }
@@ -852,7 +965,7 @@ TestCase {
         run(t, "job_1", [77, 78])
         compare(kept(dir), {version: 1, prompt: prompt, negative: "", width: 832, height: 1216, seed_mode: "fixed", seed: 77,
                             count: 2, profile: "other", new_round: false,
-                            last: {job_id: "job_1", project: "sketchbook", asset_id: "img_job_1"}})
+                            last: {job_id: "job_1", workspace: home}})
         // The app closes in the middle, with a change not written yet.
         t.panel.promptField.text = prompt + ", evening"
         t.host.destroy()

@@ -11,10 +11,15 @@
 // nothing tells of a file put into its folder; and `engines.status`, only to tell a PC without
 // ComfyUI from a ComfyUI that can't be used.
 //
-// **What is kept** (`generate.json`, ShellState.generateState): the fields, and the last job with its
-// project and asset, so the panel finds its job again after a restart. It is written half a second
-// after the last change, and at once when the panel sends, is hidden or goes. **The prompt is
+// **What is kept** (`generate.json`, ShellState.generateState): the fields, and the last job with the
+// workspace it was asked for in, so the panel finds its job again after a restart. It is written half
+// a second after the last change, and at once when the panel sends, is hidden or goes. **The prompt is
 // private:** it is in the fields, in that file and in the call, and in no log line, error or name.
+//
+// **A job belongs to its workspace**, as in the Jobs panel: while the window is in another one, the
+// panel shows no job and counts none, and it follows its last one again when the window is back. The
+// fields stay. What was sent before the change belongs to the workspace it was sent in, also when its
+// answer comes after it (`_cameLate`).
 //
 // "Add to the last picture as a new round" shows once a request has made a picture that this
 // workspace holds. After a restart that is known when the last job is found again.
@@ -61,11 +66,13 @@ FocusScope {
                                    || profiles[0] || null
     property string _chosenProfile
 
-    // The last job {job_id, project, asset_id}, as generate.json keeps it, or null.
+    // The id of the workspace the window is in, "" for none.
+    readonly property string workspaceId: core && core.workspace ? String(core.workspace.id) : ""
+    // The last job {job_id, workspace}, as generate.json keeps it, or null.
     property var last: null
-    // The asset {project, asset_id, ref} that a request of this panel last put pictures into, or null.
-    property var lastAsset: null
-    readonly property bool canAddRound: !!lastAsset && Refs.ofWorkspace(lastAsset.ref, core && core.workspace ? core.workspace.id : "")
+    // The ref of the asset that a request of this panel last put pictures into, "" for none.
+    property string lastAsset
+    readonly property bool canAddRound: lastAsset !== "" && Refs.ofWorkspace(lastAsset, workspaceId)
     property bool newRound: false
 
     // What came of the last request that didn't become a job.
@@ -76,7 +83,7 @@ FocusScope {
             return "LILITH's core isn't connected. This comes back by itself."
         if (status.sending)
             return "Your request is on its way."
-        if (!core.workspace)
+        if (workspaceId === "")
             return "No workspace is open. Open one first: the pictures are kept there."
         if (!profile)
             return profilesRead.loaded || profilesRead.error ? "There is no model to draw with. See “Model” above."
@@ -95,6 +102,7 @@ FocusScope {
 
     // ---- sending ------------------------------------------------------------------------------
 
+    // The call whose answer the panel waits for, or null.
     property var _sendCall: null
 
     function generate() {
@@ -107,23 +115,34 @@ FocusScope {
         const fields = {prompt: promptField.text, negative: negativeField.text, width: sizeField.sizeWidth,
                         height: sizeField.sizeHeight, seedMode: seedField.mode, seed: seedField.seed,
                         count: countBox.currentIndex + 1}
-        const args = Call.request(fields, profile, String(core.project || ""), newRound && canAddRound ? lastAsset : null)
+        const args = Call.request(fields, profile, String(core.project || ""),
+                                  newRound && canAddRound ? Refs.assetOf(lastAsset) : null)
+        const workspace = workspaceId
         sendProblem = ""
         status.sending = true
         flushState()
-        _sendCall = CoreCall.call(core, "image.generate", args, {
+        const call = CoreCall.call(core, "image.generate", args, {
             owner: root,
-            slow: () => status.answerIsSlow(),
+            slow: () => {
+                if (root._sendCall === call)
+                    status.answerIsSlow()
+            },
             ok: r => {
                 const s = r.structured || {}
+                const job = {job_id: String(s.job_id), workspace: workspace}
+                if (root._sendCall !== call) {
+                    root._cameLate(job)
+                    return
+                }
                 root._sendCall = null
-                root.last = {job_id: String(s.job_id), project: String(s.project), asset_id: String(s.asset_id)}
-                root._seeds = {job: root.last.job_id, seeds: s.seeds || []}
-                root._drawnWith = String(s.profile || "")
-                status.answered(root.last.job_id, (s.seeds || []).length)
+                root.last = job
+                root._asked = {job: job.job_id, seeds: s.seeds || [], profile: String(s.profile || "")}
+                status.answered(job.job_id, (s.seeds || []).length)
                 root.flushState()
             },
             error: e => {
+                if (root._sendCall !== call)
+                    return
                 root._sendCall = null
                 status.sending = false
                 root.sendProblem = e.code === "core.unreachable" && e.data && e.data.sent
@@ -134,6 +153,7 @@ FocusScope {
                     profilesRead.request()
             }
         })
+        _sendCall = call
     }
 
     function _shownError(e) {
@@ -145,14 +165,41 @@ FocusScope {
 
     // ---- the last job ---------------------------------------------------------------------------
 
-    // The seeds that the answer to `job` gave.
-    property var _seeds: ({job: "", seeds: []})
+    // What the answer to `job` told: its seeds and its model.
+    property var _asked: ({job: "", seeds: [], profile: ""})
     // Only when every picture was made: then take n drew with the nth seed.
-    readonly property var lastSeeds: status.result && !status.result.stopped && _seeds.job === status.jobId ? _seeds.seeds : []
+    readonly property var lastSeeds: status.result && !status.result.stopped && _asked.job === status.jobId ? _asked.seeds : []
 
-    // The model of the last request that this panel sent. A job found again after a restart doesn't
-    // tell its own, so its picture counts as the chosen model's: the core decides by its recipe.
-    property string _drawnWith
+    // The model of the job shown. A job found again doesn't tell its own, so its picture counts as the
+    // chosen model's: the core decides by its recipe.
+    readonly property string _drawnWith: _asked.job === status.jobId && _asked.profile !== "" ? _asked.profile
+                                         : profile ? profile.id : ""
+
+    // Follows the last job when it is of the workspace the window is in.
+    function _followLast() {
+        if (last && last.workspace === workspaceId)
+            status.follow(last.job_id, 0)
+    }
+
+    // `job` {job_id, workspace} is what became of a call that was sent before the window's workspace
+    // changed. It is the last job now, but it doesn't take the place of another workspace's that is shown.
+    function _cameLate(job) {
+        if (job.workspace !== workspaceId && status.jobId !== "")
+            return
+        last = job
+        _followLast()
+        flushState()
+    }
+
+    onWorkspaceIdChanged: {
+        if (!_made)
+            return
+        _sendCall = null
+        sendProblem = ""
+        status.clear()
+        if (shown)
+            _followLast()
+    }
 
     function _openInReview() {
         const r = status.result
@@ -222,23 +269,18 @@ FocusScope {
         onTriggered: root.flushState()
     }
 
-    function _start() {
-        if (last)
-            status.follow(last.job_id, 0)
-    }
-
     Component.onCompleted: {
         // The keyboard starts in the prompt.
         promptField.field.focus = true
         _readState()
         _made = true
         if (shown)
-            _start()
+            _followLast()
     }
     Component.onDestruction: flushState()
     onShownChanged: {
         if (shown && _made)
-            _start()
+            _followLast()
     }
     onVisibleChanged: if (!visible) flushState()
 
@@ -429,9 +471,9 @@ FocusScope {
                 id: status
                 width: parent.width
                 core: root.core
+                workspace: root.workspaceId
                 firstCheck: !!root.profile && root.profile.state === "unchecked"
-                finishState: FinishState.of(profilesRead.result ? root.profiles : null,
-                                            root._drawnWith || (root.profile ? root.profile.id : ""))
+                finishState: FinishState.of(profilesRead.result ? root.profiles : null, root._drawnWith)
                 onWaitStopped: {
                     if (root._sendCall)
                         root._sendCall.cancel()
@@ -441,15 +483,18 @@ FocusScope {
                                        + "Look in the Jobs panel before you send it again."
                 }
                 onRetried: job => {
-                    root.last = Object.assign({}, root.last, {job_id: job.job_id})
+                    // It draws with new seeds, which nobody tells.
+                    root._asked = {job: job.job_id, seeds: [], profile: root._drawnWith}
+                    root.last = {job_id: job.job_id, workspace: root.workspaceId}
                     root.flushState()
                 }
                 onFinishing: answer => {
                     // The seeds are still those of the last picture.
-                    root._seeds = {job: String(answer.job_id), seeds: root._seeds.seeds}
-                    root.last = {job_id: String(answer.job_id), project: String(answer.project), asset_id: String(answer.asset_id)}
+                    root._asked = {job: String(answer.job_id), seeds: root._asked.seeds, profile: String(answer.profile || "")}
+                    root.last = {job_id: String(answer.job_id), workspace: root.workspaceId}
                     root.flushState()
                 }
+                onCameLate: (id, workspace) => root._cameLate({job_id: id, workspace: workspace})
                 onFinishRefused: error => {
                     if (error.code === "model.missing")
                         profilesRead.request()
@@ -457,8 +502,8 @@ FocusScope {
                 onOpenAsked: root._openInReview()
                 onFocusFreed: Qt.callLater(root._refocus)
                 onResultChanged: {
-                    if (result && root.last && root.last.job_id === jobId)
-                        root.lastAsset = {project: root.last.project, asset_id: root.last.asset_id, ref: String(result.ref || "")}
+                    if (result)
+                        root.lastAsset = String(result.ref || "")
                 }
                 onSettledChanged: {
                     if (settled && jobId !== "")

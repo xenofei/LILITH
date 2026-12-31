@@ -14,6 +14,7 @@ import QtQuick
 import QtTest
 import Lilith.Core
 import Lilith.UiKit
+import "../qml/core/Refs.js" as Refs
 import "CoreShapes.js" as Shapes
 
 TestCase {
@@ -89,6 +90,11 @@ TestCase {
         return TestFiles.list(comfy + "/output").length
     }
 
+    // The asset that the job that ended drew into.
+    function assetId() {
+        return Refs.assetOf(panel.status.result.ref).asset_id
+    }
+
     // "Open in Review" shows the round of the job that ended, its first take current.
     function opensInReview() {
         const result = panel.status.result
@@ -97,7 +103,7 @@ TestCase {
         tryVerify(() => review.visible && review.grid.currentRunId === result.run_id, 30000,
                   "Review shows " + result.run_id + "; it shows " + review.grid.currentRunId + ", " + review.message.text)
         compare(review.grid.currentTake, 1)
-        verify(String(review.detail.assetRef).endsWith("/" + panel.last.asset_id), "of its asset: " + review.detail.assetRef)
+        verify(String(review.detail.assetRef).endsWith("/" + assetId()), "of its asset: " + review.detail.assetRef)
         showPanel()
     }
 
@@ -127,7 +133,7 @@ TestCase {
     }
 
     function test_2_a_second_run_goes_into_the_same_asset() { // spec: IMG-142
-        const before = {asset: panel.last.asset_id, run: panel.status.result.run_id}
+        const before = {asset: assetId(), run: panel.status.result.run_id}
         verify(panel.newRoundBox.visible)
         panel.newRoundBox.forceActiveFocus()
         keyClick(Qt.Key_Space)
@@ -136,7 +142,7 @@ TestCase {
         says("runTitle", "Picture 1 of 3")
         goOn("on")
         says("runTitle", "Done: 3 pictures.")
-        compare(panel.last.asset_id, before.asset)
+        compare(assetId(), before.asset)
         verify(panel.status.result.run_id !== before.run, "a round of its own")
         opensInReview()
         compare(shell.docks.review.content.grid.rounds.length, 2)
@@ -180,14 +186,14 @@ TestCase {
         says("runTitle", "Picture 1 of 1")
         goOn("on")
         says("runTitle", "Done: 1 picture.")
-        const draft = {asset: panel.last.asset_id, run: panel.status.result.run_id}
+        const draft = {asset: assetId(), run: panel.status.result.run_id}
         const button = panel.status.finishButton
         tryVerify(() => button.visible && button.button.enabled, 30000, "it can be finished: " + button.why)
         button.button.click()
         says("runTitle", "Finishing the picture.")
         goOn("on")
         says("runTitle", "Done: the picture is finished.")
-        compare(panel.last.asset_id, draft.asset)
+        compare(assetId(), draft.asset)
         verify(panel.status.result.run_id !== draft.run, "a round of its own")
         verify(!button.visible, "a finished picture isn't finished again")
         opensInReview()

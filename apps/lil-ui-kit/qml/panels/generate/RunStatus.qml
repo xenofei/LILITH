@@ -9,6 +9,7 @@
 //   follow(id, count)     the job shown from now on; `count` is how many pictures were asked for, 0
 //                         when that isn't known. The one before, when it isn't over, is counted in
 //                         `earlier` until it ends
+//   clear()               no job is shown any more, nor any earlier one counted
 //
 // It follows `job:<id>`, whose snapshot comes when it is subscribed and after each reconnect, so a
 // core that goes and comes back, or a job that went on while the panel was closed, needs nothing
@@ -19,7 +20,9 @@
 // and ComfyUI may serve pictures without any progress: then it says "Drawing". An attempt that
 // starts over counts from the start.
 //
-// "Finish this one" sends `image.finish` for that picture, and its job is followed as any other.
+// "Finish this one" sends `image.finish` for that picture, and its job is followed as any other. When
+// the window went to another workspace before a Retry or a finish was answered, its job is only told
+// (`cameLate`).
 import QtQuick
 import Lilith.UiKit
 import "../../core/BatchWords.js" as BatchWords
@@ -31,6 +34,8 @@ Column {
     id: root
 
     required property var core
+    // The id of the workspace the window is in: every job here is of that one.
+    property string workspace
     property bool sending: false
     // The model's files are checked before its first picture (`unchecked`).
     property bool firstCheck: false
@@ -60,8 +65,10 @@ Column {
 
     // The last answer to `sending` was long in coming, and "Stop waiting" was chosen.
     signal waitStopped()
-    // The job was sent again as `job`, a JobSummary.
+    // The job was sent again as `job`, a JobSummary, which is followed next.
     signal retried(var job)
+    // A call that was sent in `workspace` became the job `id` after the window left it.
+    signal cameLate(string id, string workspace)
     signal openAsked()
     // Its picture is being finished: `answer` is `image.finish`'s {job_id, project, asset_id, profile}.
     signal finishing(var answer)
@@ -72,7 +79,7 @@ Column {
 
     function follow(id, count) {
         const before = priv.jobId
-        if (before !== "" && before !== id && !settled)
+        if (before !== "" && id !== "" && before !== id && !settled)
             priv.addEarlier(before)
         priv.dropEarlier(id)
         priv.jobId = id
@@ -84,10 +91,18 @@ Column {
         priv.slow = false
         priv.problem = ""
         priv.cancelling = false
+        priv.retrying = false
         priv.finishOut = false
         if (priv.subscription)
             priv.subscription.unsubscribe()
         priv.subscription = id !== "" ? CoreCall.subscribe(core, "job:" + id, root, (kind, seq, data) => priv.event(kind, data)) : null
+    }
+
+    function clear() {
+        sending = false
+        follow("", 0)
+        for (const e of priv.earlier)
+            priv.dropEarlier(e.id)
     }
 
     function answered(id, count) {
@@ -131,21 +146,27 @@ Column {
 
     function retry() {
         const id = jobId
+        const from = workspace
         priv.retrying = true
         priv.problem = ""
         CoreCall.call(core, "job.retry", {job_id: id}, {
             owner: root,
             ok: r => {
-                priv.retrying = false
-                if (id !== root.jobId || !r.structured || !r.structured.job)
-                    return
-                root.follow(r.structured.job.job_id, priv.count)
-                root.retried(r.structured.job)
-            },
-            error: e => {
-                priv.retrying = false
+                const next = r.structured ? r.structured.job : null
+                if (next && from !== root.workspace)
+                    root.cameLate(next.job_id, from)
                 if (id !== root.jobId)
                     return
+                priv.retrying = false
+                if (!next)
+                    return
+                root.retried(next)
+                root.follow(next.job_id, priv.count)
+            },
+            error: e => {
+                if (id !== root.jobId)
+                    return
+                priv.retrying = false
                 if (e.code === "job.unknown")
                     priv.lost = e
                 else
@@ -156,12 +177,17 @@ Column {
 
     function finish() {
         const id = jobId
+        const from = workspace
         priv.finishOut = true
         priv.problem = ""
         CoreCall.call(core, "image.finish", {ref: String(result.ref)}, {
             owner: root,
             ok: r => {
                 const answer = r.structured || {}
+                if (from !== root.workspace) {
+                    root.cameLate(String(answer.job_id), from)
+                    return
+                }
                 // Another request took its place meanwhile.
                 if (id !== root.jobId) {
                     priv.addEarlier(String(answer.job_id))

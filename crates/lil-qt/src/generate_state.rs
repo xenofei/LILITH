@@ -1,8 +1,8 @@
 //! The Generate panel's own state (plan FP; Appendix J "App state"):
 //! `<local dir>\shell\generate.json`, one for every app that shows the panel
 //! ([`crate::shared_state`]), `{"version": 1, "prompt", "negative", "width", "height", "seed_mode",
-//! "seed", "count", "profile", "new_round", "last": {"job_id", "project", "asset_id"}}`: what the
-//! fields held last, and the last job with the asset it draws into.
+//! "seed", "count", "profile", "new_round", "last": {"job_id", "workspace"}}`: what the fields held
+//! last, and the last job with the id of the workspace it was asked for in.
 //!
 //! **The prompt is private.** It is in this file and in the call to `image.generate`, nowhere else,
 //! so nothing here says what the file or a refused update holds: no error, no log line and no
@@ -61,11 +61,11 @@ fn is_side(v: &Value) -> bool {
     v.as_u64().is_some_and(|n| (1..=1 << 16).contains(&n))
 }
 
-/// The last job: exactly its id, its project and its asset.
+/// The last job: exactly its id and its workspace's.
 fn is_last(v: &Value) -> bool {
     v.as_object().is_some_and(|last| {
-        last.len() == 3
-            && ["job_id", "project", "asset_id"]
+        last.len() == 2
+            && ["job_id", "workspace"]
                 .iter()
                 .all(|key| last.get(*key).is_some_and(Value::is_string))
     })
@@ -169,7 +169,7 @@ mod tests {
             "count": 4,
             "profile": "anima",
             "new_round": true,
-            "last": {"job_id": "job_1", "project": "gallery", "asset_id": "img_1"},
+            "last": {"job_id": "job_1", "workspace": "0123456789abcdef"},
         })
     }
 
@@ -207,9 +207,10 @@ mod tests {
             ("count", json!(9)),
             ("new_round", json!("yes")),
             ("last", json!({"job_id": "job_1"})),
+            ("last", json!({"job_id": "job_1", "workspace": 7})),
             (
                 "last",
-                json!({"job_id": "job_1", "project": "p", "asset_id": "a", "prompt": "x"}),
+                json!({"job_id": "job_1", "workspace": "w", "prompt": "x"}),
             ),
         ] {
             let mut file = full();
