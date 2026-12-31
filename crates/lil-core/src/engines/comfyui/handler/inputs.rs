@@ -9,6 +9,7 @@ use super::Attempt;
 use super::args::PromptInput;
 use super::errors::{error, unreachable, untrusted};
 use crate::engines::comfyui::client::{ComfyError, off_runtime};
+use crate::engines::comfyui::salvage::sha256_file;
 use crate::jobs::JobFailure;
 use crate::store::WsPath;
 
@@ -93,8 +94,8 @@ pub fn confine_input(
 }
 
 impl Attempt<'_> {
-    /// Checks every input (its node and its path) before anything is uploaded, then uploads
-    /// them and writes their names into the graph.
+    /// Checks every input (its node, its path and, where it is given, its hash) before anything is
+    /// uploaded, then uploads them and writes their names into the graph.
     pub(super) async fn upload_inputs(
         &mut self,
         graph: &mut Value,
@@ -126,9 +127,24 @@ impl Attempt<'_> {
             }
             // File-system lookups: on a blocking thread.
             let (path, ws, dir) = (input.path.clone(), workspace.clone(), cache.clone());
-            let confined = off_runtime(move || Ok(confine_input(&path, ws.as_deref(), &dir)))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+            let expected = input.sha256.clone();
+            let looked = off_runtime(move || {
+                let confined = confine_input(&path, ws.as_deref(), &dir);
+                let as_expected = match expected {
+                    Some(sha256) => confined.is_ok() && sha256_file(&path)?.1 == sha256,
+                    None => true,
+                };
+                Ok((confined, as_expected))
+            });
+            let (confined, as_expected) =
+                looked.await.unwrap_or_else(|e| (Err(e.to_string()), true));
+            if !as_expected {
+                return Err(JobFailure::Final(error(
+                    &codes::REF_HASH_MISMATCH,
+                    format!("inputs[{i}].path is gone, or isn't the file it was any more."),
+                    self.job,
+                )));
+            }
             confined.map_err(|why| {
                 JobFailure::Final(untrusted(
                     error(

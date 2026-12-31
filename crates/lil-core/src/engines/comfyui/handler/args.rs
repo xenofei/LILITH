@@ -28,6 +28,10 @@ pub struct PromptInput {
     pub input: String,
     /// The file: an absolute path inside the job's workspace or its cache folder.
     pub path: PathBuf,
+    /// The SHA-256 the file has to have when it is sent, for a job of the core's own that has
+    /// looked at it before: a file that is gone or another one by then is `ref.hash_mismatch`.
+    #[serde(skip)]
+    pub sha256: Option<String>,
 }
 
 /// The job's arguments.
