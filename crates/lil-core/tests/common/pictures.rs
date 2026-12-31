@@ -402,6 +402,13 @@ impl Setup {
             .collect()
     }
 
+    /// How often ComfyUI was asked something whose path contains `part`: what it is
+    /// (`/system_stats`), which a job asks first, or what its nodes list (`/object_info/`).
+    pub fn asked(&self, part: &str) -> usize {
+        let requests = self.fake.requests();
+        requests.iter().filter(|r| r.path.contains(part)).count()
+    }
+
     /// Waits until ComfyUI has saved `n` pictures.
     pub fn until_saved(&self, n: usize) {
         until("ComfyUI saves its pictures", || self.output().len() == n);

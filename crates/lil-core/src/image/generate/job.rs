@@ -28,6 +28,7 @@ use crate::image::adapters::{draft_graph, uses_negative};
 use crate::image::check;
 use crate::jobs::{
     JOB_CANCELLED, JobCompletion, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobId,
+    cancelled_error,
 };
 
 /// Runs `image.generate` jobs, and tidies up after those that end between two attempts (module
@@ -74,7 +75,15 @@ impl GenerateHandler {
             .engines
             .upgrade()
             .ok_or_else(|| bug("The engines are gone.", job))?;
-        let files = check(job, &engines, &profile.files, &profile.add_ons).await?;
+        let mut cancel = job.cancel.clone();
+        // Not even for the answer of a silent ComfyUI does a cancelled job wait here: nothing was
+        // sent yet.
+        let files = tokio::select! {
+            files = check(job, &engines, &profile.files, &profile.add_ons) => files?,
+            Ok(_) = cancel.wait_for(|cancelled| *cancelled) => {
+                return Err(JobFailure::Final(cancelled_error(&job.trace_id)));
+            }
+        };
         let graph = draft_graph(&profile, &files, &request.draft()).map_err(|mut e| {
             e.trace_id.clone_from(&job.trace_id);
             JobFailure::Final(e)

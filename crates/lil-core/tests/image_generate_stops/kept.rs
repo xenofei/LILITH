@@ -31,7 +31,7 @@ fn a_cancel_between_two_pictures_keeps_the_first() {
     let run = &rig.runs(&called)[0];
     assert_eq!(run["recipe"]["seed"], 8, "take 1's");
     assert_eq!(rig.manifest(&called).unwrap()["status"], "candidate");
-    assert_eq!(recent(&mut rig, &called), [""; 0]);
+    assert_eq!(recent(&mut rig.pipe, &called), [""; 0]);
 
     let sent = rig.prompts().len();
     rig.cancel(&called);
@@ -102,7 +102,7 @@ fn a_cancel_after_the_last_picture_changes_nothing() {
         let job = rig.done(&called);
         let result = drawn(&rig, &called, &job, &[7, 8, 9]);
         assert_eq!(result.get("stopped"), None, "{point}: {result}");
-        assert_eq!(recent(&mut rig, &called), [""; 0], "{point}");
+        assert_eq!(recent(&mut rig.pipe, &called), [""; 0], "{point}");
     }
 }
 
@@ -148,7 +148,7 @@ fn an_error_at_a_later_picture_keeps_the_ones_before_it() {
     let (called, job) = rig.ran(request(3));
     let error = kept_part(&mut rig, &called, &job, &[7], "failed");
     assert_eq!(error["code"], "comfyui.execution_failed", "{error}");
-    assert_eq!(recent(&mut rig, &called), ["comfyui.execution_failed"]);
+    assert_eq!(recent(&mut rig.pipe, &called), ["comfyui.execution_failed"]);
     assert_eq!(rig.prompts().len(), 1, "it isn't tried again");
     the_lane_goes_on(&mut rig, &job);
 }
@@ -165,7 +165,7 @@ fn out_of_memory_every_time_keeps_the_last_attempts_picture() {
     assert_eq!(error["code"], "comfyui.out_of_memory", "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("also on 2 retries"), "{message}");
-    assert_eq!(recent(&mut rig, &called), ["comfyui.out_of_memory"]);
+    assert_eq!(recent(&mut rig.pipe, &called), ["comfyui.out_of_memory"]);
     assert_eq!(rig.prompts().len(), 3);
     let requests = rig.fake.requests();
     let freed = requests.iter().filter(|r| r.path.ends_with("/free"));
@@ -185,7 +185,7 @@ fn out_of_memory_once_draws_them_all_again() {
     let (called, job) = rig.ran(request(3));
     let result = drawn(&rig, &called, &job, &[7, 8, 9]);
     assert_eq!(result.get("stopped"), None, "{result}");
-    assert_eq!(recent(&mut rig, &called), [""; 0]);
+    assert_eq!(recent(&mut rig.pipe, &called), [""; 0]);
 }
 
 /// Somebody stops the prompt in ComfyUI's own window: nobody cancelled the job, so its picture is
@@ -223,6 +223,6 @@ fn a_lost_connection_loses_no_picture() {
         let result = drawn(&rig, &called, &job, &[7, 8, 9]);
         assert_eq!(result.get("stopped"), None, "{result}");
         assert_eq!(rig.prompts().len(), 1);
-        assert_eq!(recent(&mut rig, &called), [""; 0]);
+        assert_eq!(recent(&mut rig.pipe, &called), [""; 0]);
     }
 }

@@ -50,6 +50,8 @@ pub(super) struct State {
     pub(super) refuse_http: bool,
     pub(super) hold_uploads: bool,
     pub(super) hang_http: bool,
+    /// Part of the paths that are left unanswered.
+    pub(super) hang_at: Option<String>,
     pub(super) refuse_ws: bool,
     pub(super) hold_cancels: bool,
     pub(super) hold_history: bool,
@@ -75,6 +77,12 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether a request for `path` is left unanswered.
+    pub(super) fn hangs(&self, path: &str) -> bool {
+        let at = self.hang_at.as_ref();
+        self.hang_http || at.is_some_and(|part| path.contains(part))
+    }
+
     pub(super) fn prompt_mut(&mut self, id: &str) -> Option<&mut Prompt> {
         self.prompts.iter_mut().find(|p| p.id == id)
     }

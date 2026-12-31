@@ -182,6 +182,13 @@ impl FakeComfy {
         self.shared.hang.notify_waiters();
     }
 
+    /// While set, every HTTP request whose path contains `part` is recorded and left unanswered:
+    /// a ComfyUI that goes silent in the middle of a row of requests. `None` answers them.
+    pub fn hang_at(&self, part: Option<&str>) {
+        self.shared.lock().hang_at = part.map(String::from);
+        self.shared.hang.notify_waiters();
+    }
+
     /// While on, there is no websocket: the open ones are closed and new ones are answered 503.
     /// HTTP goes on.
     pub fn refuse_ws(&self, on: bool) {

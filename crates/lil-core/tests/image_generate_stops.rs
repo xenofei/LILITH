@@ -13,3 +13,9 @@ mod pictures;
 mod after;
 #[path = "image_generate_stops/kept.rs"]
 mod kept;
+#[path = "image_generate_stops/lost.rs"]
+mod lost;
+#[path = "image_generate_stops/none.rs"]
+mod none;
+#[path = "image_generate_stops/way.rs"]
+mod way;

@@ -122,7 +122,7 @@ async fn handle(
     }
     while segments.as_slice() != ["ws"] {
         let released = shared.hang.notified();
-        if !shared.lock().hang_http {
+        if !shared.lock().hangs(&path) {
             break;
         }
         released.await;
