@@ -1,6 +1,6 @@
 // A text of several lines in the Generate panel: its label, and a field that grows with the text up
 // to `maxLines` and scrolls from there. Tab and Shift+Tab move on, as in any field (APP-156);
-// Ctrl+Enter is `submitted`. What is typed goes nowhere but into `text`.
+// Ctrl+Enter is `submitted`, once for as long as it is held. What is typed goes nowhere but into `text`.
 import QtQuick
 import QtQuick.Controls.Basic as QQC
 import Lilith.UiKit
@@ -86,7 +86,8 @@ Column {
                 Keys.onPressed: event => {
                     if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                             && (event.modifiers & Qt.ControlModifier)) {
-                        root.submitted()
+                        if (!event.isAutoRepeat)
+                            root.submitted()
                         event.accepted = true
                     }
                 }
