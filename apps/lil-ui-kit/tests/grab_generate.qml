@@ -1,4 +1,4 @@
-// grab_generate: the Generate panel in every state the plan lists, offscreen, on FakeCore: five states
+// grab_generate: the Generate panel in every state the plan lists, offscreen, on FakeCore: up to five states
 // beside each other in one picture, as <grab dir>/generate-<group>-<variant>.png (LIL_GRAB_DIR, else
 // CMake's build/<preset>/grabs) for the reviewer. The variants: `usual`, the width of the right area;
 // `longer`, the same with every text 30 % longer; `narrow`, a much narrower panel with the longer texts.
@@ -55,10 +55,10 @@ TestCase {
         }
     }
 
-    function answer(core, profile, engines) {
+    function answer(core, profile, engines, refused) {
         for (const c of core.calls.filter(c => c.id in core._open)) {
             if (c.name === "image.profiles")
-                core.respond(c.id, Shapes.imageProfiles(Array.isArray(profile) ? profile : [Shapes.imageProfile(profile || {})]))
+                core.respond(c.id, Shapes.imageProfiles(Array.isArray(profile) ? profile : [Shapes.imageProfile(profile || {})], refused))
             else if (c.name === "engines.status")
                 core.respond(c.id, Shapes.tool({engines: engines || [ShellScene.comfy()]}))
         }
@@ -88,16 +88,26 @@ TestCase {
         }
         const other = Shapes.imageProfile({id: "other", name: "Other", is_default: false, uses_negative: true,
                                            best_for: ["places", "objects"],
-                                           add_ons: [{sha256: "00", size: 1, name: "example.safetensors", strength: "1"}]})
+                                           add_ons: [Shapes.imageAddOn()]})
+        const broken = Shapes.refusedProfile("anima", "My Anima")
         return {
             model: [
                 {},
                 {profile: {state: "unchecked"}},
-                {profile: {state: "missing", missing: [Shapes.missingFile("example_model_v1_fp16.safetensors", 4182218328, "diffusion_models"),
-                                                       Shapes.missingFile("example_text_encoder.safetensors", 1192135096, "text_encoders")]}},
+                {profile: Shapes.filesMissing([Shapes.missingFile("example_model_v1_fp16.safetensors", 4182218328, "diffusion_models"),
+                                               Shapes.missingFile("example_text_encoder.safetensors", 1192135096, "text_encoders")])},
                 {profile: {state: "unknown", why: Shapes.elsewhere}},
                 {profile: {state: "unknown", why: "ComfyUI is not configured."},
                  engines: [ShellScene.comfy({class: "none", state: "stopped", launch_profile: null})]}],
+            // The chosen one refused, the only one refused, several, and a run that couldn't be recorded.
+            refused: [
+                {refused: [Shapes.refusedProfile("other", "Other")]},
+                {profile: [], refused: [broken]},
+                {profile: [], refused: [broken, Shapes.refusedProfile("other", "Other",
+                    "`size.presets[2]` is 1000 x 700, and each side has to be a multiple of 16 from 512 to 2048.")]},
+                {act: ends(Shapes.imageJobFailed("job_1", "manifest.needs_repair",
+                    "The manifest of `img_job_1` can't be read, so nothing was changed in it. Open the asset to repair it.\n"
+                    + "The pictures were made, and are kept in this folder: `.lilith/staging/st_0123456789abcdef`"))}],
             waiting: [
                 {act: (core, panel) => { panel.generateButton.click(); panel.status.answerIsSlow() }},
                 {act: jobIs("queued", {substatus: "waiting"})},
@@ -156,7 +166,7 @@ TestCase {
 
     function test_every_state_data() {
         const rows = []
-        for (const group of ["model", "waiting", "drawing", "ended", "other"]) {
+        for (const group of ["model", "refused", "waiting", "drawing", "ended", "other"]) {
             rows.push({tag: group + "-usual", group: group, panelWidth: 380, longer: false, height: 860})
             rows.push({tag: group + "-longer", group: group, panelWidth: 380, longer: true, height: 960})
             rows.push({tag: group + "-narrow", group: group, panelWidth: 220, longer: true, height: 1300})
@@ -172,8 +182,8 @@ TestCase {
             const panel = createTemporaryObject(panelComponent, sheet.row, {core: core, width: row.panelWidth, height: row.height})
             verify(panel, "the panel")
             tryVerify(() => {
-                answer(core, s.profile, s.engines)
-                return panel.profile !== null && panel.enginesRead.loaded
+                answer(core, s.profile, s.engines, s.refused)
+                return panel.profilesRead.loaded && panel.enginesRead.loaded
             }, 3000)
             panel.promptField.text = "a red cube on a wooden table, soft light from the left, a plain grey wall behind it"
             if (s.act)

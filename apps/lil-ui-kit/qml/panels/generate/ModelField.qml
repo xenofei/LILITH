@@ -1,7 +1,9 @@
 // The Generate panel's model: its name (a choice when there are several), what it is best for, how
-// many add-ons are on, and in plain words whether it can draw now and what to do when it can't. It
-// knows no tool: the panel gives it `image.profiles`' rows and answers `checkAgain`. What the core
-// says goes through Core.shownText (P4a-R8); a file's name, size and folder show as they are.
+// many add-ons are on, and in plain words whether it can draw now and what to do when it can't. Below
+// that, each model the core refuses, with its reason: a broken copy hides the model it is a copy of,
+// so there may be none left. It knows no tool: the panel gives it `image.profiles`' rows and answers
+// `checkAgain`. What the core says goes through Core.shownText (P4a-R8); a file's name, size and
+// folder show as they are.
 import QtQuick
 import Lilith.UiKit
 import "../backups/BackupWords.js" as BackupWords
@@ -14,6 +16,8 @@ Column {
     property var profiles: []
     property string profileId
     readonly property var profile: profiles.find(p => p.id === profileId) || null
+    // The models that can't be used: `image.profiles`' {name, why} and more.
+    property var refused: []
     // The rows were read, and why the last read failed (an ErrorBody), or null.
     property bool loaded: false
     property var error: null
@@ -28,6 +32,12 @@ Column {
         if (!profile)
             return error ? "The list of models can't be read: " + root.shown(error.message, 300)
                  : !loaded ? "Reading which models there are."
+                 : refused.length === 1
+                   ? "No model can be used. The library holds a broken copy, named below. Correct it, or take it out "
+                     + "of the library, then press “Check again”."
+                 : refused.length > 1
+                   ? "No model can be used. The library holds broken copies, named below. Correct them, or take them out "
+                     + "of the library, then press “Check again”."
                  : "There is no model to draw with. It comes with LILITH, so something is wrong: open Diagnostics."
         switch (profile.state) {
         case "installed":
@@ -121,6 +131,19 @@ Column {
             width: root.width
             text: root.shown(modelData.name, 200) + ", " + BackupWords.sizeText(modelData.size) + ", folder “"
                   + root.shown(modelData.folder, 80) + "”"
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+        }
+    }
+
+    Repeater {
+        model: root.refused
+
+        LineText {
+            required property var modelData
+            objectName: "refusedModel"
+            width: root.width
+            tone: "warning"
+            text: "“" + root.shown(modelData.name, 80) + "” can't be used: " + root.shown(modelData.why, 400)
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
         }
     }

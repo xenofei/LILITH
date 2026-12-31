@@ -178,6 +178,17 @@ Column {
             return root.core ? root.core.shownText(String(text || ""), max) : ""
         }
 
+        // An error's words before what to do next, cut at about 400 characters. The last of several
+        // lines stays whole, on a line of its own: it names the folder that pictures are kept in when
+        // they were made and couldn't be added.
+        function errorWords(text) {
+            const lines = String(text || "").trim().split(/\r?\n/)
+            const last = shown(lines.pop(), 400)
+            if (lines.length === 0)
+                return last !== "" ? last + " " : ""
+            return shown(lines.join(" "), Math.max(100, 400 - last.length)) + "\n" + last + "\n"
+        }
+
         function event(kind, data) {
             if (!data)
                 return
@@ -340,9 +351,10 @@ Column {
                         + " What is finished is kept: open it in Review."]
             }
             const e = j.error || {}
-            const said = e.message ? shown(e.message, 400) + " " : ""
+            const said = errorWords(e.message)
+            // Not "made": they may have been, and only couldn't be added.
             if (!retryable)
-                return ["It failed, so no picture was made.", said + "Press Generate to send a new request."]
+                return ["It failed, so no picture was added.", said + "Press Generate to send a new request."]
             const comfy = e.code === "comfyui.unreachable" || e.code === "engine.exited"
             if (j.substatus === "interrupted")
                 return [(comfy ? "ComfyUI" : "LILITH") + " stopped before the pictures were finished.",
@@ -353,7 +365,7 @@ Column {
             if (e.code === "model.missing")
                 return ["A file of the model is missing, so no picture was made.",
                         said + "Put it in its folder, then press Retry."]
-            return ["It failed, so no picture was made.",
+            return ["It failed, so no picture was added.",
                     said + (e.fix && e.fix.user_hint ? shown(e.fix.user_hint, 300) + " " : "") + "Press Retry to try again."]
         }
     }

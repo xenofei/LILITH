@@ -54,7 +54,8 @@ FocusScope {
     readonly property alias enginesRead: enginesRead
 
     readonly property var profiles: profilesRead.result ? profilesRead.result.profiles || [] : []
-    // The model used: the one chosen while it is there, else the default one, else the first.
+    // The model used: the one chosen while it is there and can be used, else the default one, else
+    // the first.
     readonly property var profile: profiles.find(p => p.id === _chosenProfile) || profiles.find(p => p.is_default)
                                    || profiles[0] || null
     property string _chosenProfile
@@ -299,6 +300,7 @@ FocusScope {
                 core: root.core
                 profiles: root.profiles
                 profileId: root.profile ? root.profile.id : ""
+                refused: profilesRead.result ? profilesRead.result.refused || [] : []
                 loaded: profilesRead.loaded
                 error: profilesRead.error
                 unconfigured: root._unconfigured

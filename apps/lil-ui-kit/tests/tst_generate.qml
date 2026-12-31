@@ -85,15 +85,15 @@ TestCase {
         return Object.keys(core._open).map(id => core.calls.find(c => c.id === id)).filter(c => c && c.name === name)
     }
 
-    // Answers the open reads: the models `profiles` and the engines `engines`.
-    function answerReads(core, profiles, engines) {
+    // Answers the open reads: the models `profiles`, those that can't be used and the engines `engines`.
+    function answerReads(core, profiles, engines, refused) {
         for (const c of open_(core, "image.profiles"))
-            core.respond(c.id, Shapes.imageProfiles(profiles))
+            core.respond(c.id, Shapes.imageProfiles(profiles, refused))
         for (const c of open_(core, "engines.status"))
             core.respond(c.id, Shapes.tool({engines: engines || [ShellScene.comfy()]}))
     }
 
-    // A panel whose models are read: {core, panel, shell, host}. `over`: {profiles, engines, dir, core}.
+    // A panel whose models are read: {core, panel, shell, host}. `over`: {profiles, refused, engines, dir, core}.
     function make(over) {
         const o = over || {}
         const core = o.core || createTemporaryObject(fakeComponent, tc)
@@ -102,7 +102,7 @@ TestCase {
         verify(host, "the panel's window")
         tryVerify(() => host.active && host.panel.height > 0, 3000, "the window is there")
         tryVerify(() => open_(core, "image.profiles").length === 1, 3000, "the models are read")
-        answerReads(core, o.profiles || [Shapes.imageProfile()], o.engines)
+        answerReads(core, o.profiles || [Shapes.imageProfile()], o.engines, o.refused)
         return {core: core, panel: host.panel, shell: shell, host: host}
     }
 
@@ -247,7 +247,7 @@ TestCase {
              says: "ComfyUI isn't set up yet. It is the free program that draws the pictures on this PC. Install it, "
                    + "write its folder into suite.toml as “root” under [engines.comfyui], then start LILITH again."},
             {tag: "a file missing", usable: false,
-             profile: {state: "missing", missing: [Shapes.missingFile("example_model.safetensors", 4294967296, "diffusion_models")]},
+             profile: Shapes.filesMissing([Shapes.missingFile("example_model.safetensors", 4294967296, "diffusion_models")]),
              says: "A file of this model is missing. Download it into the folder named here, below ComfyUI's folder "
                    + "“models”, then press “Check again”.",
              file: "example_model.safetensors, 4 GiB, folder “diffusion_models”"}
@@ -274,9 +274,48 @@ TestCase {
     }
 
     function test_the_add_ons_that_are_on_are_counted() { // spec: IMG-099
-        const one = {sha256: "00", size: 1, name: "example.safetensors", strength: "1"}
-        const t = make({profiles: [Shapes.imageProfile({add_ons: [one, one]})]})
+        const t = make({profiles: [Shapes.imageProfile({add_ons: [Shapes.imageAddOn(), Shapes.imageAddOn()]})]})
         compare(lineOf(t.panel, "modelAddOns"), "2 add-ons are on.")
+    }
+
+    // A broken copy hides the model that comes with LILITH: nothing can be drawn, and the panel says
+    // why and what to do, not that LILITH itself is at fault.
+    function test_a_broken_copy_of_the_only_model() { // spec: IMG-099, IMG-142
+        const broken = Shapes.refusedProfile("anima", "My Anima")
+        const t = make({profiles: [], refused: [broken]})
+        t.panel.promptField.text = prompt
+        compare(lineOf(t.panel, "modelState"),
+                "No model can be used. The library holds a broken copy, named below. Correct it, or take it out of the "
+                + "library, then press “Check again”.")
+        compare(lineOf(t.panel, "refusedModel"), "“My Anima” can't be used: `files` has no file with the role `vae`.")
+        compare(t.panel.blocked, "There is no model to draw with. See “Model” above.")
+        // Taken out of the library.
+        t.panel.modelField.checkButton.click()
+        tryVerify(() => open_(t.core, "image.profiles").length === 1, 3000, "it is read again")
+        answerReads(t.core, [Shapes.imageProfile()])
+        compare([lineOf(t.panel, "modelState"), t.panel.blocked], ["Ready.", ""])
+        compare(findChild(t.panel, "refusedModel"), null)
+    }
+
+    // The model chosen before is refused now: the default one is used, and the line says why. Put
+    // right, it is the chosen one again.
+    function test_a_chosen_model_that_is_refused_now() { // spec: IMG-099, IMG-142
+        const usual = Shapes.imageProfile()
+        const other = Shapes.imageProfile({id: "other", name: "Other", is_default: false})
+        const t = make({profiles: [usual, other]})
+        t.panel.modelField.box.activated(1)
+        compare(t.panel.profile.id, "other")
+        const read = (profiles, refused) => {
+            t.core.emit("engines", "event", {engine: "comfyui"})
+            tryVerify(() => open_(t.core, "image.profiles").length === 1, 3000)
+            answerReads(t.core, profiles, undefined, refused)
+        }
+        read([usual], [Shapes.refusedProfile("other", "Other", "x".repeat(900))])
+        compare([t.panel.profile.id, lineOf(t.panel, "modelName"), lineOf(t.panel, "modelState")], ["anima", "Anima", "Ready."])
+        compare(lineOf(t.panel, "refusedModel"), "“Other” can't be used: " + "x".repeat(399) + "…")
+        compare(send(t).args.profile, "anima")
+        read([usual, other])
+        compare(t.panel.profile.id, "other")
     }
 
     function test_models_that_cant_be_read_can_be_read_again() { // spec: IMG-142
@@ -298,6 +337,7 @@ TestCase {
         const q = (sub, over) => Shapes.imageJob("job_1", "queued", Object.assign({substatus: sub}, over || {}))
         const r = (sub, over) => Shapes.imageJob("job_1", "running", Object.assign({substatus: sub}, over || {}))
         const failed = (code, message, over) => Shapes.imageJobFailed("job_1", code, message, over)
+        const keptIn = "The pictures were made, and are kept in this folder: `.lilith/staging/st_0123456789abcdef`"
         const stopped = why => ({stopped: why === "cancelled" ? {why: why}
                                           : {why: why, error: Shapes.errorBody("comfyui.execution_failed", "ComfyUI reported a fault.")}})
         return [
@@ -351,10 +391,18 @@ TestCase {
             {tag: "a file went missing", retry: true, title: "A file of the model is missing, so no picture was made.",
              job: failed("model.missing", "example_model.safetensors isn't in diffusion_models."),
              hint: "example_model.safetensors isn't in diffusion_models. Put it in its folder, then press Retry."},
-            {tag: "failed", retry: true, title: "It failed, so no picture was made.",
+            {tag: "failed", retry: true, title: "It failed, so no picture was added.",
              job: failed("comfyui.execution_failed", "ComfyUI reported a fault."),
              hint: "ComfyUI reported a fault. Press Retry to try again."},
-            {tag: "failed for good", title: "It failed, so no picture was made.", job: failed("core.bug", "Something broke."),
+            // The pictures were made and couldn't be added: the last line names their folder.
+            {tag: "not recorded", retry: true, title: "It failed, so no picture was added.",
+             job: failed("manifest.needs_repair", "The manifest can't be read. " + "It is long. ".repeat(60) + "\n" + keptIn),
+             hint: ("The manifest can't be read. " + "It is long. ".repeat(60)).substring(0, 399 - keptIn.length) + "…\n" + keptIn
+                   + "\nPress Retry to try again."},
+            {tag: "not recorded, in few words", retry: true, title: "It failed, so no picture was added.",
+             job: failed("manifest.needs_repair", "The manifest can't be read.\n" + keptIn),
+             hint: "The manifest can't be read.\n" + keptIn + "\nPress Retry to try again."},
+            {tag: "failed for good", title: "It failed, so no picture was added.", job: failed("core.bug", "Something broke."),
              hint: "Something broke. Press Generate to send a new request."}
         ]
     }
