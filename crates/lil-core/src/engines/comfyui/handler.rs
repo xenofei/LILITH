@@ -100,6 +100,7 @@ mod ingest;
 mod inputs;
 mod keep;
 mod live;
+mod quoted;
 mod run;
 mod withdraw;
 

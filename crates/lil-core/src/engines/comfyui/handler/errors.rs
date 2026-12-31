@@ -4,6 +4,7 @@
 use lil_protocol::{CodeSpec, Detail, ErrorBody, codes};
 use serde_json::{Value, json};
 
+use super::quoted::written;
 use crate::engines::comfyui::client::ComfyError;
 use crate::jobs::{JobCtx, JobFailure};
 
@@ -155,20 +156,6 @@ pub(super) fn without_texts(text: &str, graph: &Value) -> String {
     hide(text, &private)
 }
 
-/// How `text` may stand in a message: as it is, as JSON has it, and as Python's `repr` writes it,
-/// which leaves `"` alone and escapes `'` only in a text that has both.
-fn written(text: &str) -> [String; 4] {
-    let json = Value::from(text).to_string();
-    let repr = text
-        .replace('\\', r"\\")
-        .replace('\n', r"\n")
-        .replace('\r', r"\r")
-        .replace('\t', r"\t");
-    let both = repr.replace('\'', r"\'");
-    let json = json[1..json.len() - 1].to_string();
-    [text.to_string(), json, repr, both]
-}
-
 fn hide(text: &str, private: &[String]) -> String {
     let hidden = |clean: String, value: &String| clean.replace(value, HIDDEN);
     private.iter().fold(text.to_string(), hidden)
@@ -296,13 +283,43 @@ mod tests {
         assert_eq!(without_texts("as it is", &Value::Null), "as it is");
     }
 
-    /// Python writes a text into a message with `repr`, and the message may stand in JSON.
+    /// Python 3 writes a text into a message with `repr` or `json.dumps`, as these are, and the
+    /// message may stand in JSON.
     #[test] // spec: ARCH-060, QA-084
     fn a_text_is_hidden_however_it_is_written() {
-        for (text, repr) in [
-            ("a \"stop\" sign\nat night", r#"'a "stop" sign\nat night'"#),
-            ("it's a \"stop\"\tsign", r#"'it\'s a "stop"\tsign'"#),
-            (r"a C:\ prompt", r"'a C:\\ prompt'"),
+        for (text, repr, dumps) in [
+            (
+                "a \"stop\" sign\nat night",
+                r#"'a "stop" sign\nat night'"#,
+                r#""a \"stop\" sign\nat night""#,
+            ),
+            (
+                "it's a \"stop\"\tsign",
+                r#"'it\'s a "stop"\tsign'"#,
+                r#""it's a \"stop\"\tsign""#,
+            ),
+            (r"a C:\ prompt", r"'a C:\\ prompt'", r#""a C:\\ prompt""#),
+            (
+                "a cup\u{a0}of café",
+                r"'a cup\xa0of café'",
+                r#""a cup\u00a0of caf\u00e9""#,
+            ),
+            // An emoji joined of two, and one with tags.
+            (
+                "a \u{1f469}\u{200d}\u{1f4bb} at a desk",
+                "'a \u{1f469}\\u200d\u{1f4bb} at a desk'",
+                r#""a \ud83d\udc69\u200d\ud83d\udcbb at a desk""#,
+            ),
+            (
+                "a \u{1f3f4}\u{e0067}\u{e007f} flag",
+                "'a \u{1f3f4}\\U000e0067\\U000e007f flag'",
+                r#""a \ud83c\udff4\udb40\udc67\udb40\udc7f flag""#,
+            ),
+            (
+                "a\u{7}b \u{7f} end",
+                r"'a\x07b \x7f end'",
+                r#""a\u0007b \u007f end""#,
+            ),
         ] {
             let graph = json!({"1": {"inputs": {"text": text}}});
             let hidden = format!("KeyError: '{HIDDEN}'");
@@ -311,6 +328,9 @@ mod tests {
             let body = json!({"error": {"message": said}}).to_string();
             let left = json!({"error": {"message": hidden}}).to_string();
             assert_eq!(without_texts(&body, &graph), left);
+            let said = format!("no such text: {dumps}");
+            let hidden = format!("no such text: \"{HIDDEN}\"");
+            assert_eq!(without_texts(&said, &graph), hidden);
         }
     }
 
