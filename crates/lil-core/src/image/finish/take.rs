@@ -4,7 +4,8 @@
 
 use lil_protocol::ErrorBody;
 use lil_protocol::codes::{
-    ASSET_UNKNOWN, REF_HASH_MISMATCH, REF_INVALID, STATUS_INVALID_TRANSITION,
+    ASSET_UNKNOWN, CodeSpec, PARAMS_INVALID, REF_HASH_MISMATCH, REF_INVALID,
+    STATUS_INVALID_TRANSITION,
 };
 use lil_schema::{AssetRef, CandidateRun, Manifest};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use crate::image::generate::MAX_SEED;
 use crate::projects::Resolver;
 use crate::store::{StoreError, WsPath, path_key};
 use crate::tools::CallCtx;
-use crate::tools::asset_tools::{Asset, invalid};
+use crate::tools::asset_tools::Asset;
 
 /// A picture that can be finished.
 pub(super) struct Take {
@@ -69,27 +70,12 @@ pub(super) struct MadeWith {
 /// trashed; `params.invalid` for a picture that is finished already or that `image.generate` didn't
 /// make; `ref.hash_mismatch` for one whose file is gone or changed; the store's errors.
 pub(super) async fn take(ctx: &CallCtx, text: &str) -> Result<Take, ErrorBody> {
-    let refuse = |code, why: String| {
-        ErrorBody::new(code, why, ctx.trace_id.clone()).about(json!({ "ref": text }))
-    };
+    let refuse = |code, why| refused(ctx, text, code, why);
     let traced = |mut error: ErrorBody| {
         error.trace_id.clone_from(&ctx.trace_id);
         error
     };
-    let open = ctx.workspace()?;
-    let parsed: AssetRef = text
-        .parse()
-        .map_err(|why: String| refuse(&REF_INVALID, why))?;
-    let (AssetRef::Sealed { ws, .. } | AssetRef::Candidate { ws, .. }) = &parsed;
-    if *ws != open.ws.id {
-        return Err(refuse(
-            &REF_INVALID,
-            format!(
-                "This ref is of another workspace ({ws}); this session's workspace is {}.",
-                open.ws.id
-            ),
-        ));
-    }
+    let parsed = in_this_workspace(ctx, text)?;
     let AssetRef::Candidate { run, file, .. } = &parsed else {
         return Err(refuse(
             &REF_INVALID,
@@ -99,6 +85,7 @@ pub(super) async fn take(ctx: &CallCtx, text: &str) -> Result<Take, ErrorBody> {
         ));
     };
     // An old name of the asset leads to where it is now.
+    let open = ctx.workspace()?;
     let resolver = Resolver::load(&open.index, &open.store)
         .await
         .map_err(traced)?;
@@ -136,20 +123,19 @@ pub(super) async fn take(ctx: &CallCtx, text: &str) -> Result<Take, ErrorBody> {
 
     let recipe = recipe_of(&manifest, run_id);
     if is_finished(&recipe) {
-        return Err(refuse_picture(
-            ctx,
-            text,
-            "This picture is finished already. Pick one that image.generate made.",
+        return Err(refuse(
+            &PARAMS_INVALID,
+            "This picture is finished already. Pick one that image.generate made.".into(),
         ));
     }
     let seed = file.seed.and_then(|seed| u64::try_from(seed).ok());
     let seed = seed.filter(|seed| *seed <= MAX_SEED);
     let (Some(made), Some(seed), Some(sha256)) = (made(&recipe), seed, &file.sha256) else {
-        return Err(refuse_picture(
-            ctx,
-            text,
+        return Err(refuse(
+            &PARAMS_INVALID,
             "This picture can't be finished, because it isn't one that image.generate made, or \
-             its recipe can't be read. Pick another one.",
+             its recipe can't be read. Pick another one."
+                .into(),
         ));
     };
 
@@ -223,6 +209,21 @@ fn made(recipe: &Value) -> Option<Made> {
     ours.then(|| Made::deserialize(recipe).ok()).flatten()
 }
 
-fn refuse_picture(ctx: &CallCtx, text: &str, why: &str) -> ErrorBody {
-    invalid(ctx, why.to_string()).about(json!({ "ref": text }))
+/// The ref `text`, which is one of the session's workspace.
+fn in_this_workspace(ctx: &CallCtx, text: &str) -> Result<AssetRef, ErrorBody> {
+    let refuse = |why: String| refused(ctx, text, &REF_INVALID, why);
+    let parsed: AssetRef = text.parse().map_err(refuse)?;
+    let (AssetRef::Sealed { ws, .. } | AssetRef::Candidate { ws, .. }) = &parsed;
+    let ours = &ctx.workspace()?.ws.id;
+    if ws != ours {
+        return Err(refuse(format!(
+            "This ref is of another workspace ({ws}); this session's workspace is {ours}."
+        )));
+    }
+    Ok(parsed)
+}
+
+/// A refusal of the ref `text`.
+fn refused(ctx: &CallCtx, text: &str, code: &CodeSpec, why: String) -> ErrorBody {
+    ErrorBody::new(code, why, ctx.trace_id.clone()).about(json!({ "ref": text }))
 }
