@@ -11,30 +11,55 @@ use std::sync::Arc;
 
 use lil_protocol::{ErrorBody, codes};
 use lil_schema::attribution::ActorKind;
-use lil_schema::model_profile::ModelProfile;
 use lil_schema::{Actor, Manifest, StatusBy};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::args::PictureArgs;
+use super::{bug, traced};
 use crate::engines::Engines;
 use crate::engines::comfyui::environment::record_part;
 use crate::engines::comfyui::handler::StagedOutput;
+use crate::image::IMAGE_ASSET;
 use crate::image::adapters::picture_of;
-use crate::image::recipe::{UsedProfile, draft_recipe};
-use crate::image::{IMAGE_ASSET, Installed};
 use crate::jobs::JobCtx;
 use crate::pipeline::candidate::read_manifest;
-use crate::pipeline::{NewRun, RecordPlan, StagedFile, open_run, plan_run};
+use crate::pipeline::{NewRun, RecordPlan, StagedFile, actor_of, open_run, plan_run, status_by};
 use crate::projects::{ProjectFile, read_project, unknown_project};
 use crate::store::{STAGING_DIR, StagingHandle, Store, StoreError, WsPath};
+use crate::tools::CallCtx;
 use crate::workspace::OpenWorkspace;
 
-/// What the pictures were drawn with.
-pub(super) struct Drawn<'a> {
-    pub(super) request: &'a PictureArgs,
-    pub(super) profile: &'a ModelProfile,
-    pub(super) files: &'a Installed,
+/// Who asked, as a manifest has them: a job's record is written for its caller.
+#[derive(Serialize, Deserialize)]
+pub(in crate::image) struct Asker {
+    /// `StatusBy`.
+    by: String,
+    /// `Actor`.
+    actor: Value,
 }
+
+impl Asker {
+    pub(in crate::image) fn of(ctx: &CallCtx) -> Asker {
+        let caller = &ctx.session.caller;
+        Asker {
+            by: status_by(caller).as_str().to_string(),
+            actor: actor_of(caller).to_value(),
+        }
+    }
+}
+
+/// What a job's pictures are recorded with.
+pub(in crate::image) struct Drawn<'a> {
+    /// One for each picture, in the order of the graph's branches.
+    pub(in crate::image) seeds: &'a [u64],
+    /// The asset is this job's own and has no folder yet.
+    pub(in crate::image) new_asset: bool,
+    pub(in crate::image) asker: &'a Asker,
+    /// The run's recipe, of the seed of its first picture and the engine's environment.
+    pub(in crate::image) recipe: RecipeOf<'a>,
+}
+
+type RecipeOf<'a> = &'a (dyn Fn(u64, Option<Value>) -> Result<Value, ErrorBody> + Send + Sync);
 
 /// A run ready to be recorded.
 pub(super) struct Round {
@@ -79,22 +104,15 @@ async fn plan(
     drawn: Drawn<'_>,
     staged: Vec<StagedOutput>,
 ) -> Result<Round, ErrorBody> {
-    let Drawn {
-        request,
-        profile,
-        files,
-    } = drawn;
     let store = &open.store;
     let failed = |e: StoreError| e.to_error(&job.trace_id);
     let (Some(project), Some(asset_id)) = (job.spec.project.clone(), job.spec.asset_id.clone())
     else {
         return Err(bug("A picture job names no asset.", job));
     };
-    let pictures = by_branch(staged, request.seeds.len()).map_err(|why| bug(&why, job))?;
+    let pictures = by_branch(staged, drawn.seeds.len()).map_err(|why| bug(&why, job))?;
     if read_project(store, &project).await.map_err(failed)? == ProjectFile::Missing {
-        let mut error = unknown_project(&project);
-        error.trace_id.clone_from(&job.trace_id);
-        return Err(error);
+        return Err(traced(job, unknown_project(&project)));
     }
     let dir = WsPath::parse(&format!("projects/{project}/assets/{asset_id}")).map_err(failed)?;
     store.refuse_links(&dir).await.map_err(failed)?;
@@ -105,7 +123,7 @@ async fn plan(
         .join(&format!("{asset_id}.manifest.json"))
         .map_err(failed)?;
     // Under the version lock, which a trash takes too.
-    if !request.new_asset
+    if !drawn.new_asset
         && read_manifest(store, &manifest)
             .await
             .map_err(failed)?
@@ -118,18 +136,9 @@ async fn plan(
         ));
     }
     let run_id = opened.run_id().to_string();
-    let seed_of = |branch: u32| request.seeds[branch as usize - 1];
+    let seed_of = |branch: u32| drawn.seeds[branch as usize - 1];
     let first = pictures.keys().next().copied().unwrap_or(1);
-    let used = UsedProfile {
-        id: &request.profile.id,
-        hash: &request.profile.hash,
-        profile,
-    };
-    let recipe = draft_recipe(&used, files, &request.draft(), seed_of(first), environment)
-        .map_err(|mut e| {
-            e.trace_id.clone_from(&job.trace_id);
-            e
-        })?;
+    let recipe = (drawn.recipe)(seed_of(first), environment).map_err(|e| traced(job, e))?;
     let made = pictures.len();
     let staged: Vec<StagedFile> = (1_u32..)
         .zip(pictures)
@@ -158,8 +167,8 @@ async fn plan(
         files: staged,
         recipe: Some(recipe),
         also: None,
-        by: StatusBy::from_wire(&request.by),
-        actor: actor(&request.actor),
+        by: StatusBy::from_wire(&drawn.asker.by),
+        actor: actor(&drawn.asker.actor),
         who: job.writer,
         progress: format!("made {made} picture(s) in {asset_id} as candidate run {run_id}"),
     };
@@ -241,12 +250,4 @@ async fn kept_in(store: &Arc<Store>, dir: PathBuf, mut error: ErrorBody) -> Erro
     );
     store.let_go(StagingHandle { id, dir }).await;
     error
-}
-
-fn bug(what: &str, job: &JobCtx) -> ErrorBody {
-    ErrorBody::new(
-        &codes::CORE_BUG,
-        format!("{what} This is a bug in LILITH."),
-        job.trace_id.clone(),
-    )
 }

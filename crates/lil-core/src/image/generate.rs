@@ -5,36 +5,32 @@
 //! name of a new asset are drawn here, so a job that runs again draws the same pictures into the
 //! same asset. The core never judges a prompt.
 //!
-//! [`job`] is the job, `args` what it is given, and `round` the run it records.
+//! [`job`] is the job, and `args` what it is given.
 
 pub(super) mod args;
 pub mod job;
-mod round;
 
 use std::sync::Arc;
 
-use lil_protocol::{EffectClass, ErrorBody, codes};
-use lil_schema::Status;
+use lil_protocol::{EffectClass, ErrorBody};
 use lil_schema::model_profile::SizeRules;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use self::args::{GENERATE_KIND, PictureArgs, ProfileArgs, estimate_key};
-pub use self::job::GenerateHandler;
+use self::args::{GENERATE_KIND, PictureArgs, estimate_key};
+use super::IMAGE_MODULE;
 use super::adapters::MAX_PICTURES;
+use super::asset::existing;
 use super::files::{State, missing_error, state};
+use super::job::{Asker, ProfileArgs, submit};
 use super::profiles::{Chosen, choose};
 use super::size::nearest_side;
-use super::{IMAGE_ASSET, IMAGE_MODULE};
 use crate::engines::comfyui::handler::DEFAULT_EXPECTED_SECS;
 use crate::engines::tools::{EnginesSlot, engines_of};
-use crate::jobs::{EngineKind, EstimateKey, JobSpec, Lane, Priority};
-use crate::pipeline::candidate::damaged;
-use crate::pipeline::{actor_of, status_by};
+use crate::jobs::EstimateKey;
 use crate::resources::Resources;
-use crate::store::StoreError;
-use crate::tools::asset_tools::{Asset, asset_of, invalid, read_manifest, unknown_asset};
+use crate::tools::asset_tools::{Asset, asset_of, invalid};
 use crate::tools::{CallCtx, Registry, typed_tool, with_estimate_key};
 
 /// The largest seed: what a JavaScript number, and so the app's panel, holds exactly.
@@ -141,7 +137,6 @@ async fn generate(
         return Err(missing_error(&files, &ctx.trace_id));
     }
 
-    let caller = &ctx.session.caller;
     let file_names = model.files.iter().map(|f| f.name.clone());
     let add_on_names = model.add_ons.iter().map(|a| a.name.clone());
     let job = PictureArgs {
@@ -157,29 +152,14 @@ async fn generate(
         height: args.height,
         seeds: seeds.clone(),
         new_asset: args.asset_id.is_none(),
-        by: status_by(caller).as_str().to_string(),
-        actor: actor_of(caller).to_value(),
+        asker: Asker::of(ctx),
     };
+    let secs = DEFAULT_EXPECTED_SECS + SECS_EACH * (count - 1);
+    let bytes = most_bytes(args.width, args.height, count);
+    let job_id = submit(ctx, GENERATE_KIND, &asset, &job, secs, bytes).await?;
     let Asset {
         project, asset_id, ..
     } = asset;
-    let spec = JobSpec {
-        kind: GENERATE_KIND,
-        lane: Lane::GpuHeavy,
-        priority: Priority::for_caller(caller, false),
-        module: IMAGE_MODULE.to_string(),
-        args: serde_json::to_value(job).expect("the job's arguments serialise"),
-        project: Some(project.clone()),
-        asset_id: Some(asset_id.clone()),
-        doc_id: None,
-        expected_secs: DEFAULT_EXPECTED_SECS + SECS_EACH * (count - 1),
-        expected_output_bytes: most_bytes(args.width, args.height, count),
-        vram_need_mib: None,
-        engine: Some(EngineKind::ComfyUi),
-        group: None,
-        external_side_effects: false,
-    };
-    let job_id = ctx.jobs.submit(&ctx.job_caller(), spec).await?.job_id;
     let summary = format!("making {count} picture(s) in {asset_id}: job {job_id}");
     Ok((
         GenerateResult {
@@ -190,55 +170,6 @@ async fn generate(
             seeds,
         },
         summary,
-    ))
-}
-
-/// The asset `asset_id`, for a new round.
-///
-/// # Errors
-/// [`asset_of`]'s; `asset.unknown`; `manifest.needs_repair`; `params.invalid` for an asset of
-/// another type; `status.invalid_transition` for one that takes no new run.
-async fn existing(
-    ctx: &CallCtx,
-    project: Option<String>,
-    asset_id: &str,
-) -> Result<Asset, ErrorBody> {
-    let asset = asset_of(ctx, project, asset_id).await?;
-    let error = |e: StoreError| e.to_error(&ctx.trace_id);
-    let manifest = read_manifest(asset.store(), &asset.manifest)
-        .await
-        .map_err(error)?;
-    let Some(manifest) = manifest else {
-        return Err(unknown_asset(ctx, &asset));
-    };
-    if damaged(&manifest) {
-        return Err(error(StoreError::NeedsRepair(asset.manifest.clone())));
-    }
-    let view = manifest.view();
-    let kind = view.asset_type.unwrap_or_default();
-    if kind != IMAGE_ASSET {
-        return Err(invalid(
-            ctx,
-            format!(
-                "The asset `{asset_id}` is of the type `{}`, and pictures go into one of the type \
-                 `{IMAGE_ASSET}`. Leave asset_id out to make a new asset.",
-                lil_parse::shown_text(&kind, 80)
-            ),
-        ));
-    }
-    let undo = match view.status {
-        Some(Status::Blocked) => "Unblock it",
-        Some(Status::Deprecated) => "Bring it back",
-        _ => return Ok(asset),
-    };
-    let status = view.status.map_or("", Status::as_str);
-    Err(ErrorBody::new(
-        &codes::STATUS_INVALID_TRANSITION,
-        format!(
-            "The asset `{asset_id}` is {status}, so it takes no new pictures. {undo} first, or \
-             leave asset_id out to make a new asset."
-        ),
-        ctx.trace_id.clone(),
     ))
 }
 

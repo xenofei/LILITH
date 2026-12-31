@@ -2,9 +2,9 @@
 //! changed since the call.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::image::adapters::Draft;
+use crate::image::job::{Asker, ProfileArgs};
 use crate::jobs::EstimateKey;
 
 /// The job kind, the tool's name.
@@ -24,18 +24,8 @@ pub(super) struct PictureArgs {
     pub(super) models: Vec<String>,
     /// The asset is this request's own and has no folder until the run is recorded.
     pub(super) new_asset: bool,
-    /// Who asked: `StatusBy` and `Actor` as a manifest has them.
-    pub(super) by: String,
-    pub(super) actor: Value,
-}
-
-/// The profile as it was when the call was accepted.
-#[derive(Serialize, Deserialize)]
-pub(super) struct ProfileArgs {
-    pub(super) id: String,
-    /// [`profile_hash`](crate::image::profile_hash) of `data`.
-    pub(super) hash: String,
-    pub(super) data: Value,
+    #[serde(flatten)]
+    pub(super) asker: Asker,
 }
 
 impl PictureArgs {

@@ -7,7 +7,8 @@
 //! - [`adapters`]: the graph that a profile and a request become.
 //! - [`recipe`]: what a run keeps of them, so the graph can be built again.
 //! - [`size`]: the sizes a model draws.
-//! - [`generate`]: `image.generate`, its job and the run it records.
+//! - [`generate`]: `image.generate` and its job.
+//! - [`job`]: what every picture job does, and the run it records.
 //! - [`rescue`]: the pictures an earlier core left in ComfyUI's folder.
 //! - [`tools`] has `image.profiles`, and registers both tools.
 //!
@@ -16,8 +17,10 @@
 //! none of the modules it uses names it.
 
 pub mod adapters;
+mod asset;
 pub mod files;
 pub mod generate;
+pub mod job;
 pub mod profiles;
 pub mod recipe;
 pub mod rescue;
@@ -25,13 +28,22 @@ pub mod size;
 pub mod tools;
 mod words;
 
+use std::sync::Weak;
+
+use crate::engines::Engines;
+
 pub use files::{Absence, Installed, MissingFile, State, check, missing_error, state};
-pub use generate::GenerateHandler;
+pub use job::PictureHandler;
 pub use profiles::{Chosen, choose, profile_hash};
 pub use tools::register_image_tools;
 
 /// The type of an asset that holds pictures.
 const IMAGE_ASSET: &str = "image";
+
+/// The handler of each kind of job that draws pictures; each is a completion too.
+pub fn picture_handlers(engines: &Weak<Engines>) -> Vec<PictureHandler> {
+    vec![generate::job::handler(engines.clone())]
+}
 
 /// The kinds of the jobs that draw pictures into a run of their asset.
 const PICTURE_JOBS: &[&str] = &[generate::args::GENERATE_KIND];
