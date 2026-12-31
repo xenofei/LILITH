@@ -176,10 +176,12 @@ impl State {
                 ("RuntimeError", "refused".to_string())
             }
         };
+        // ComfyUI sends the inputs of the failing node; here they are those of every node.
+        let inputs = self.prompt(id).map(|p| p.graph.clone());
         let data = json!({
             "prompt_id": id, "node_id": node.0, "node_type": node.1, "executed": [],
             "exception_message": message, "exception_type": exception_type, "traceback": [],
-            "current_inputs": {}, "current_outputs": {}, "timestamp": now_ms(),
+            "current_inputs": inputs, "current_outputs": {}, "timestamp": now_ms(),
         });
         if let Some(p) = self.prompt_mut(id) {
             p.error = Some(data.clone());

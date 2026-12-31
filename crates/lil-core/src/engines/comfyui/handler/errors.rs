@@ -127,6 +127,38 @@ pub(super) fn untrusted(mut e: ErrorBody, text: &str) -> ErrorBody {
     e
 }
 
+/// What stands in an error for a text of the graph.
+const HIDDEN: &str = "[a text of the workflow]";
+
+/// ComfyUI's `text` without the texts of `graph` that it quotes: a prompt is private, and an error
+/// goes into events, logs and Diagnostics. A text is an input that holds white space, or whose name
+/// says it is one; a file's name (`ckpt_name`) and a choice (`euler`) stay readable. Hide them
+/// before the text is cut, or half of one may stay.
+pub(super) fn without_texts(text: &str, graph: &Value) -> String {
+    let nodes = graph.as_object().into_iter().flat_map(|n| n.values());
+    let inputs = nodes.filter_map(|n| n["inputs"].as_object()).flatten();
+    let mut private: Vec<&str> = inputs
+        .filter(|(name, _)| !name.contains("name"))
+        .filter_map(|(name, value)| Some((name, value.as_str()?.trim())))
+        .filter(|(name, value)| {
+            let named = name.contains("text") || name.contains("prompt");
+            value.len() > 2 && (named || value.contains(char::is_whitespace))
+        })
+        .map(|(_, value)| value)
+        .collect();
+    // One text may hold another.
+    private.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    // Python escapes what isn't ASCII in its JSON; written again, it has the escapes of ours.
+    let parsed: Option<Value> = serde_json::from_str(text).ok();
+    let mut clean = parsed.map_or_else(|| text.to_string(), |v| v.to_string());
+    for value in private {
+        let escaped = Value::from(value).to_string();
+        clean = clean.replace(value, HIDDEN);
+        clean = clean.replace(&escaped[1..escaped.len() - 1], HIDDEN);
+    }
+    clean
+}
+
 /// The failure of a request to ComfyUI that didn't answer: retried with backoff. What it
 /// said is detail, untrusted.
 pub(super) fn unreachable(e: &ComfyError, job: &JobCtx) -> JobFailure {
@@ -205,6 +237,38 @@ mod tests {
             "torch.AcceleratorError",
             "CUDA error: illegal address"
         ));
+    }
+
+    #[test] // spec: ARCH-060, QA-084
+    fn a_text_of_the_graph_is_hidden() {
+        let graph = json!({
+            "1": {"inputs": {"text": "a \"red\" cube, café", "clip": ["4", 0]}},
+            "2": {"inputs": {"text": "cube"}},
+            "3": {"inputs": {"note": "a red cube\non a table", "seed": 7, "sampler_name": "euler"}},
+            "4": {"inputs": {"ckpt_name": "my model.safetensors", "text": ""}},
+        });
+        for (said, left) in [
+            (
+                "bad: a \"red\" cube, café!",
+                "bad: [a text of the workflow]!",
+            ),
+            ("no 'cube' here", "no '[a text of the workflow]' here"),
+            (
+                r"repr 'a red cube\non a table'",
+                "repr '[a text of the workflow]'",
+            ),
+            (
+                r#"{"error":"a \"red\" cube, caf\u00e9"}"#,
+                r#"{"error":"[a text of the workflow]"}"#,
+            ),
+            (
+                "euler can't use my model.safetensors",
+                "euler can't use my model.safetensors",
+            ),
+        ] {
+            assert_eq!(without_texts(said, &graph), left);
+        }
+        assert_eq!(without_texts("as it is", &Value::Null), "as it is");
     }
 
     #[test] // spec: ARCH-060

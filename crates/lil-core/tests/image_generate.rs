@@ -9,6 +9,8 @@ mod pictures;
 
 #[path = "image_generate/call.rs"]
 mod call;
+#[path = "image_generate/private.rs"]
+mod private;
 #[path = "image_generate/recipe.rs"]
 mod recipe;
 #[path = "image_generate/run.rs"]

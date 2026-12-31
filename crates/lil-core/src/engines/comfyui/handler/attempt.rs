@@ -9,6 +9,7 @@ use super::args::{DEFAULT_PREVIEW_METHOD, PromptArgs, prefix_outputs};
 use super::earlier::earlier_prompt;
 use super::errors::{
     MAX_DETAIL_BYTES, MAX_NODE_ERRORS, error, rejection_detail, stopping, unreachable, untrusted,
+    without_texts,
 };
 use super::ingest::succeeded;
 use super::keep::Left;
@@ -280,7 +281,7 @@ impl Attempt<'_> {
                              wrong.",
                             self.job,
                         ),
-                        &rejection_detail(&body),
+                        &rejection_detail(&without_texts(&body, &self.graph)),
                     )));
                 }
                 Err(ComfyError::Http(status, body)) if status != 429 && status < 500 => {
@@ -291,7 +292,7 @@ impl Attempt<'_> {
                             format!("ComfyUI refused the prompt with HTTP {status}."),
                             self.job,
                         ),
-                        &body,
+                        &without_texts(&body, &self.graph),
                     )));
                 }
                 Err(e) => e,

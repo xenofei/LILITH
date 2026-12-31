@@ -5,7 +5,7 @@ use lil_protocol::codes;
 use serde_json::Value;
 
 use super::Attempt;
-use super::errors::{error, is_oom, untrusted};
+use super::errors::{error, is_oom, untrusted, without_texts};
 use super::ingest::succeeded;
 use super::keep::{Keep, Left};
 use super::run::PromptRun;
@@ -147,7 +147,7 @@ impl Attempt<'_> {
 
     /// An `execution_error` (ARCH-060, ARCH-072).
     async fn engine_error(&self, exception_type: &str, message: &str) -> JobFailure {
-        let text = format!("{exception_type}: {message}");
+        let text = without_texts(&format!("{exception_type}: {message}"), &self.graph);
         if !is_oom(exception_type, message) {
             return JobFailure::Final(untrusted(
                 error(
