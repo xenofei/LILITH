@@ -27,6 +27,20 @@ pub enum Keep {
     WhatWasMade,
 }
 
+/// What an attempt that ended without a result says of the files its job has in ComfyUI's output
+/// folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// The attempt sent no prompt and learned nothing of an earlier one's.
+    AsBefore,
+    /// ComfyUI is done with the attempt's prompt, and the job may run again: should it end instead,
+    /// nobody wants them.
+    Unwanted,
+    /// They stay. ComfyUI may still be drawing, a picture could not be fetched, or the core stops;
+    /// or the attempt ended the job, and has removed what may go.
+    Stays,
+}
+
 /// A stopped prompt whose job ends with it.
 pub(super) struct Stopped {
     /// What the job ends with.
@@ -108,23 +122,27 @@ impl Attempt<'_> {
         })
     }
 
+    /// Whether the job ends with `result`, as far as the attempt can tell.
+    fn ends_job(&self, result: &Result<PromptRun, JobFailure>) -> bool {
+        match result {
+            Ok(_) => true,
+            Err(JobFailure::Final(_)) if !self.cancelled() => true,
+            Err(JobFailure::Final(_) | JobFailure::Retryable(_)) => self.job.cancelling(),
+            Err(JobFailure::Interrupted { .. } | JobFailure::Unknown(_)) => false,
+        }
+    }
+
     /// Removes the files that earlier attempts of the job left in ComfyUI's output folder, once
     /// `result` ends the job. None while it will run again: ComfyUI may serve the next attempt
     /// from its cache, which names the old files. None either when what this attempt made isn't
     /// known.
     pub(super) async fn remove_left_behind(&self, result: &Result<PromptRun, JobFailure>) {
-        let ends = match result {
-            Ok(_) => true,
-            Err(JobFailure::Final(_)) if !self.cancelled() => true,
-            Err(JobFailure::Final(_) | JobFailure::Retryable(_)) => self.job.cancelling(),
-            Err(JobFailure::Interrupted { .. } | JobFailure::Unknown(_)) => false,
-        };
-        if self.keep == Keep::Nothing || !ends || self.shut() {
+        if self.keep == Keep::Nothing || !self.ends_job(result) || self.shut() {
             return;
         }
         let own = match &self.listed {
             Some(listed) => listed.clone(),
-            None if !self.accepted => HashSet::new(),
+            None if self.left == Left::AsBefore => HashSet::new(),
             None => return,
         };
         if let Some(root) = &self.endpoint.root {

@@ -232,3 +232,39 @@ async fn giving_way_before_the_prompt_is_sent_leaves_older_files() {
     assert_eq!(prompts(&fake).len(), 2, "the first attempt sent none");
     assert!(!output(&fake).contains(&old), "{:?}", output(&fake));
 }
+
+/// Cancelled while nobody can tell whether its prompt arrived, a job removes nothing: ComfyUI may
+/// be drawing, or have drawn, what the job's prefix names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_that_may_have_arrived_removes_no_files() {
+    let env = TestEnv::new();
+    let fake = Arc::new(FakeComfy::start());
+    let rig = Rig::new(&env, &fake);
+    let (arrived, on_arrival) = std::sync::mpsc::channel();
+    let (go, on_go) = std::sync::mpsc::channel::<()>();
+    let on_go = Mutex::new(on_go);
+    let of_fake = Arc::downgrade(&fake);
+    fake.on_prompt(move |body| {
+        let fake = of_fake.upgrade().unwrap();
+        let prefix = &body["prompt"]["21"]["inputs"]["filename_prefix"];
+        let old = format!("{}_00007_.png", prefix.as_str().unwrap());
+        lil_testkit::files::write_file(&fake.output_dir().join(&old), b"a picture of the job's");
+        arrived.send(old).unwrap();
+        // The job is cancelled now; then the answer is lost, and no look gets one either.
+        on_go.lock().unwrap().recv().unwrap();
+        fake.drop_after_accept(true);
+        fake.refuse_http(true);
+    });
+    let id = rig.submit_kept(json!({"graph": saves(1)})).await;
+    let old = tokio::task::spawn_blocking(move || on_arrival.recv().unwrap())
+        .await
+        .unwrap();
+    let cancel = rig.cancel(&id);
+    let answers = async {
+        rig.until(&id, "cancelling").await;
+        go.send(()).unwrap();
+    };
+    tokio::join!(cancel, answers);
+    assert_eq!(rig.done(&id).await.status, JobStatus::Cancelled);
+    assert!(output(&fake).contains(&old), "{:?}", output(&fake));
+}

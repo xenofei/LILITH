@@ -130,7 +130,7 @@ pub use errors::{MAX_DETAIL_BYTES, MAX_NODE_ERRORS, is_oom, rejection_detail};
 pub use follow::{INGESTING_PHASE, phase_of};
 pub use ingest::safe_name;
 pub use inputs::confine_input;
-pub use keep::Keep;
+pub use keep::{Keep, Left};
 pub(crate) use live::SuitePrompts;
 pub use run::{PromptRun, StagedOutput, cancel_prompt, run_prompt};
 pub use withdraw::ComfyWithdraw;
@@ -228,6 +228,8 @@ struct Attempt<'a> {
     ran: bool,
     /// The files the prompt's `/history` lists, once it was read; none for a prompt that never ran.
     listed: Option<HashSet<String>>,
+    /// What the attempt can say of the job's files in ComfyUI's folder, as it stands.
+    left: Left,
 }
 
 impl Attempt<'_> {

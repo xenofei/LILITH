@@ -11,6 +11,7 @@ use super::errors::{
     MAX_DETAIL_BYTES, MAX_NODE_ERRORS, error, rejection_detail, stopping, unreachable, untrusted,
 };
 use super::ingest::succeeded;
+use super::keep::Left;
 use super::run::PromptRun;
 use crate::engines::comfyui::client::{ComfyError, RemoteState};
 use crate::engines::comfyui::graph;
@@ -21,6 +22,7 @@ impl Attempt<'_> {
         // CORE-120: an earlier attempt's prompt is asked about before anything is posted. A
         // row that can't be read says nothing about one, so nothing is posted (fail closed; paid
         // work may have been sent).
+        self.left = Left::Stays;
         let row = earlier_prompt(self.job).await?;
         let earlier = match (row.external_id, row.withdrawn_id) {
             (Some(prompt_id), _) => Some(prompt_id),
@@ -90,6 +92,7 @@ impl Attempt<'_> {
                 Err(e) => return Err(unreachable(&e, self.job)),
             }
         }
+        self.left = Left::AsBefore;
         let mut graph = args.graph;
         if !graph.is_object() {
             return Err(JobFailure::Final(error(
@@ -250,6 +253,7 @@ impl Attempt<'_> {
                 self.job,
             )));
         }
+        self.left = Left::Stays;
         for resubmit in [false, true] {
             if resubmit {
                 tracing::warn!(
@@ -268,6 +272,7 @@ impl Attempt<'_> {
                     return Ok(());
                 }
                 Err(ComfyError::Http(400, body)) => {
+                    self.left = Left::AsBefore;
                     return Err(JobFailure::Final(untrusted(
                         error(
                             &codes::COMFYUI_EXECUTION_FAILED,
@@ -279,6 +284,7 @@ impl Attempt<'_> {
                     )));
                 }
                 Err(ComfyError::Http(status, body)) if status != 429 && status < 500 => {
+                    self.left = Left::AsBefore;
                     return Err(JobFailure::Final(untrusted(
                         error(
                             &codes::COMFYUI_EXECUTION_FAILED,
@@ -321,6 +327,7 @@ impl Attempt<'_> {
                     // It never left: a later attempt may send a new one.
                     let _ = self.job.clear_external_id().await;
                 }
+                self.left = Left::AsBefore;
                 return Err(unreachable(&failed, self.job));
             }
         }

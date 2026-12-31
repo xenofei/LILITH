@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::args::{PromptArgs, job_prefix};
 use super::earlier::earlier_prompt;
 use super::errors::{error, stopping};
-use super::keep::Keep;
+use super::keep::{Keep, Left};
 use super::live::{LiveGuard, cancel_if_it_lands_late, send_cancel};
 use super::{Attempt, cancel_set};
 use crate::engines::Engines;
@@ -169,6 +169,7 @@ pub async fn run_prompt(
         keep,
         ran: false,
         listed: None,
+        left: Left::AsBefore,
     };
     // The attempt's run on the engine is over however it ends (a panic included): the
     // fit signal's job ends (ARCH-071).
