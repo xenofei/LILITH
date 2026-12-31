@@ -667,6 +667,7 @@ impl InventoryHandler {
             artifacts: Vec::new(),
             record: None,
             windows: Vec::new(),
+            stopped: None,
         })
     }
 }

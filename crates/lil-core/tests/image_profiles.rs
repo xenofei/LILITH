@@ -161,6 +161,7 @@ impl JobHandler for Check {
                 artifacts: Vec::new(),
                 record: None,
                 windows: Vec::new(),
+                stopped: None,
             })
         })
     }

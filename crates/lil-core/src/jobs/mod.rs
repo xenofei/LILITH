@@ -857,7 +857,7 @@ pub struct ExecWindow {
     pub ok: bool,
 }
 
-/// What a handler returns for a job that worked.
+/// What a handler returns for a job that is done.
 #[derive(Debug)]
 pub struct JobDone {
     pub structured: serde_json::Value,
@@ -865,6 +865,10 @@ pub struct JobDone {
     /// Applied through `apply_record` in the job's workspace once the completions ran.
     pub record: Option<RecordPlan>,
     pub windows: Vec<ExecWindow>,
+    /// Why the job ended before all of its work was done, when it is done with a part of it:
+    /// `job.cancelled` for a cancel. The runner ends the job as any other; the completions read
+    /// it (its error is a failure's, and its time measured only a part of the work).
+    pub stopped: Option<ErrorBody>,
 }
 
 /// Why a job's attempt didn't work.

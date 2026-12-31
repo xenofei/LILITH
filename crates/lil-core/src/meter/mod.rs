@@ -35,7 +35,8 @@
 //!   ([`JobCompletion::succeeded`]), so a job whose Record step failed, or one a shutdown
 //!   interrupted and that runs again, never counts: the time of its execution windows, and
 //!   its GPU-seconds and whole-system energy (0 without windows), so the estimator learns from
-//!   it (CORE-161). A run with `all_cached` measured the cache, not the work, and adds none.
+//!   it (CORE-161). A run with `all_cached` measured the cache, not the work, and adds none;
+//!   neither does a job that is done with a part of its work ([`JobDone::stopped`]).
 //!   The set of jobs that own their line is in memory: an entry goes at the job's
 //!   completion (for an `interrupted_unknown` job, when you resolve it), and with the core.
 //! - **Summaries** ([`summary`], `usage.summary`).
@@ -190,6 +191,8 @@ pub struct Meter {
     awaiting: Mutex<HashMap<String, Vec<Logged>>>,
     /// Jobs whose handler recorded a draft of its own (they own their usage line).
     own: Mutex<HashSet<String>>,
+    /// Jobs that are done with a part of their work, until their end is written: no history.
+    partly: Mutex<HashSet<String>>,
     /// The `suite.toml` money problems the last read found ([`newly_found`]).
     money_problems: Mutex<Vec<String>>,
 }
@@ -239,6 +242,7 @@ impl Meter {
             open: Mutex::new(HashMap::new()),
             awaiting: Mutex::new(HashMap::new()),
             own: Mutex::new(HashSet::new()),
+            partly: Mutex::new(HashSet::new()),
             money_problems: Mutex::new(Vec::new()),
         })
     }
@@ -1284,13 +1288,20 @@ impl JobCompletion for Meter {
         &'a self,
         job: &'a JobCtx,
         outcome: &'a Outcome<ToolOutput>,
-        _done: Option<&'a JobDone>,
+        done: Option<&'a JobDone>,
     ) -> JobFuture<'a, ()> {
+        if done.is_some_and(|done| done.stopped.is_some()) {
+            lock(&self.partly).insert(job.id.to_string());
+        }
         Box::pin(self.job_completed(job, outcome))
     }
 
     fn succeeded<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
-        Box::pin(self.job_stats(job))
+        Box::pin(async move {
+            if !lock(&self.partly).remove(job.id.as_str()) {
+                self.job_stats(job).await;
+            }
+        })
     }
 }
 

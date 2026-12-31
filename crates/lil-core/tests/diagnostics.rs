@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::diagnostics::{bundle, path_of, session_in as session, wait_done};
+use common::diagnostics::{bundle, path_of, session_in as session, store_path, wait_done};
 use lil_core::diagnostics::{
     DIAGNOSTICS_MODULE, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, RECENT_CAPACITY,
     Redactor, STORE_FILE, Store, register_diagnostics_tools,
@@ -441,6 +441,53 @@ fn a_jobs_failure_is_a_recent_error_with_its_id_and_a_redacted_message() {
     let message = row["last_message"].as_str().unwrap();
     assert!(!message.contains("SECRET-PROBE-41"), "{message}");
     assert!(message.contains("<redacted>"), "{message}");
+}
+
+/// A job that is done with a part of its work says why it stopped: an error is a recent error like
+/// a failed job's, a cancel is none, and in both cases its run is one that didn't work.
+#[test] // spec: QA-083, QA-110
+fn a_job_that_stopped_early_is_a_recent_error_and_no_good_run() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut pipe = session(&env, None);
+    let mut start = |args: Value, key: &str| {
+        let started = pipe.tool_ok("test.job", args, Some(key));
+        started["job"]["job_id"].as_str().unwrap().to_string()
+    };
+    let failed = start(json!({"lane": "cpu", "fail": "stopped"}), "stopped-1");
+    let cancelled = start(
+        json!({"lane": "gpu-heavy", "fail": "stopped", "gated": true}),
+        "stopped-2",
+    );
+    let whole = start(json!({"lane": "cpu"}), "whole-1");
+    // Cancelled only once it runs: a job cancelled while it waits has done no part of its work.
+    let deadline = Instant::now() + DEADLINE;
+    let look = json!({"job_id": cancelled, "timeout_s": 1});
+    while pipe.tool_ok("job.wait", look.clone(), None)["job"]["status"] != "running" {
+        assert!(Instant::now() < deadline, "the gated job never ran");
+    }
+    pipe.tool_ok("job.cancel", json!({"job_id": cancelled}), Some("cancel-1"));
+    for id in [&failed, &cancelled, &whole] {
+        assert_eq!(wait_done(&mut pipe, id)["status"], "succeeded");
+    }
+
+    let recent = pipe.tool_ok("diagnostics.recent", json!({}), None);
+    let rows: Vec<&Value> = recent["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g.get("last_job_id").is_some())
+        .collect();
+    assert_eq!(rows.len(), 1, "not the cancel: {recent}");
+    assert_eq!(rows[0]["code"], "store.io");
+    assert_eq!(rows[0]["last_job_id"], failed.as_str());
+    let conn = rusqlite::Connection::open(store_path(&env)).unwrap();
+    let ok = |id: &str| -> Option<bool> {
+        conn.query_row("SELECT ok FROM runs WHERE key = ?1", [id], |r| r.get(0))
+            .unwrap()
+    };
+    let ended = [&failed, &cancelled, &whole].map(|id| ok(id));
+    assert_eq!(ended, [Some(false), Some(false), Some(true)]);
 }
 
 /// Polls the core's sockets on a thread until stopped; every socket table it saw that wasn't

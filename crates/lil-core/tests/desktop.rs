@@ -66,6 +66,7 @@ impl JobHandler for Gated {
                 artifacts: Vec::new(),
                 record: None,
                 windows: Vec::new(),
+                stopped: None,
             })
         })
     }

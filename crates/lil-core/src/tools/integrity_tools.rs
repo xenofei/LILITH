@@ -716,6 +716,7 @@ fn done(result: &RunResult) -> JobDone {
         artifacts: Vec::new(),
         record: None,
         windows: Vec::new(),
+        stopped: None,
     }
 }
 

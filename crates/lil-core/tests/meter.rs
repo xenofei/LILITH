@@ -62,7 +62,8 @@ const KIND: &str = "meter.test_job";
 /// cancel), or `interrupt_once` (the handler's first such attempt is interrupted by its engine,
 /// later ones work). A working run with `cached: "all"` was all cached, with `"some"` partly;
 /// with `record: true` it leaves a record, which fails its Record step (the rig has no
-/// workspace). With `engine_ticks: n` it runs on the `comfyui` engine for `n` samples, as the
+/// workspace), and with `stopped: true` it was done with a part of its work. With
+/// `engine_ticks: n` it runs on the `comfyui` engine for `n` samples, as the
 /// ComfyUI handler tells the telemetry (`job_started` at `execution_start`, `job_ended` after).
 #[derive(Default)]
 struct WindowHandler {
@@ -125,6 +126,7 @@ impl WindowHandler {
                 artifacts: Vec::new(),
                 record: (args["record"] == true).then(record_plan),
                 windows: Vec::new(),
+                stopped: (args["stopped"] == true).then(|| cancelled_error(&job.trace_id)),
             }),
         }
     }
@@ -1921,7 +1923,8 @@ async fn job_done(rig: &Rig, args: Value) -> lil_core::jobs::JobSummary {
 /// `meter` writes a job's history row (Appendix G) only when the job ends `succeeded` and its
 /// handler gave it an estimate key: its execution windows' time, its SM-weighted GPU-seconds
 /// and its whole-system energy, as its `JobEnergy` has them. An all-cached run adds none, a
-/// partly cached one does (plan 4a ruling, 2026-10-24).
+/// partly cached one does (plan 4a ruling, 2026-10-24); a job that stopped before all its work
+/// was done adds none (plan FP, 2026-12-30).
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-161, CORE-065
 async fn job_stats_written_only_for_succeeded_jobs_with_a_key() {
     let rig = Rig::new(&busy());
@@ -1949,6 +1952,12 @@ async fn job_stats_written_only_for_succeeded_jobs_with_a_key() {
     )
     .await;
     assert_eq!(partly.status, JobStatus::Succeeded);
+    let part = job_done(
+        &rig,
+        json!({"key": "k", "windows": windows, "stopped": true}),
+    )
+    .await;
+    assert_eq!(part.status, JobStatus::Succeeded);
 
     let e = rig.energy(&ok.job_id).await.expect("the job's energy");
     let p = rig.energy(&partly.job_id).await.expect("its energy");

@@ -68,7 +68,9 @@
 //!   topic as `{kind: "error", code, tool?, at}`.
 //!   A job's final failure is one too: as a [`JobCompletion`] it records the error with the job's
 //!   kind as the tool and the job's id; a cancel, a job that never started and a resolved unknown
-//!   job are not failures. Every message is kept redacted as a bundle's entries are, then with its
+//!   job are not failures. The error that stopped a job which is done with a part of its work
+//!   ([`JobDone::stopped`]) is one like a failed job's, unless it is a cancel, and its run counts
+//!   as one that didn't work. Every message is kept redacted as a bundle's entries are, then with its
 //!   paths cut by the rule the core and the apps share (Appendix M "App reports"), as all free text
 //!   the store keeps: an occurrence's message and an event's free-text fields ([`EVENT_TEXT_KEYS`];
 //!   [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
@@ -168,8 +170,8 @@ use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
 use crate::events::{Op, PlaceComponent, Reporter, app_op, app_op_subject};
 use crate::jobs::{
-    COMPLETION_GRACE, JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started,
-    resolved_unknown,
+    COMPLETION_GRACE, JOB_CANCELLED, JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled,
+    never_started, resolved_unknown,
 };
 use crate::session::Session;
 use crate::store::FailPoints;
@@ -827,7 +829,7 @@ impl JobCompletion for Diagnostics {
         &'a self,
         job: &'a JobCtx,
         outcome: &'a Outcome<ToolOutput>,
-        _done: Option<&'a JobDone>,
+        done: Option<&'a JobDone>,
     ) -> JobFuture<'a, ()> {
         Box::pin(async move {
             // Not failures: a cancel, a job that never started, an unknown one you resolved.
@@ -836,12 +838,16 @@ impl JobCompletion for Diagnostics {
             {
                 self.record_job_error(job, error);
             }
+            let stopped = done.and_then(|done| done.stopped.as_ref());
+            if let Some(error) = stopped.filter(|e| e.code != JOB_CANCELLED) {
+                self.record_job_error(job, error);
+            }
             // Its run ends ([`envrecord`]), its error among its findings; a job that never
             // started in this core has none.
             self.run_closed(
                 &job_run(job),
                 job.id.as_str(),
-                matches!(outcome, Outcome::Ok(_)),
+                matches!(outcome, Outcome::Ok(_)) && stopped.is_none(),
             );
             // An inventory read ComfyUI's version and nodes again: from now on they are the
             // environment ([`envrecord`]), without waiting past what a shutdown gives a completion.

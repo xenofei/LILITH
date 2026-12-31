@@ -231,6 +231,7 @@ impl Attempt<'_> {
                 artifacts,
                 record: None,
                 windows,
+                stopped: None,
             },
             files: staged.into_iter().map(|(_, output)| output).collect(),
             stopped: None,

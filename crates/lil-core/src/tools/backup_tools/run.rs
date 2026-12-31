@@ -287,6 +287,7 @@ impl Backups {
             artifacts: Vec::new(),
             record: None,
             windows: Vec::new(),
+            stopped: None,
         })
     }
 
