@@ -85,9 +85,9 @@ Tasks 9 to 14 don't wait for the comparison: Anima is the starting model, and th
 
 ## Diagnostics this plan adds
 
-- **Findings, events and error codes:** none new.
+- **Events:** none new.
 - **Recent errors:** a job that ends as done but stopped on a failure is kept there with that failure's own code, as a failed job is, and doesn't count as a run that worked (Task 12).
-- **Error codes:** `model.missing` gets its first use, so its row in the allow list is brought up to date (Task 10).
+- **Findings and error codes:** `model.unreadable` is new: a file that lists model folders, a model folder or a model file can't be read (Task 6). `model.missing` gets its first use, so its row in the allow list is brought up to date (Task 10).
 
 ---
 
