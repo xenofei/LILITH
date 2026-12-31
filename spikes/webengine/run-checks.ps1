@@ -29,8 +29,9 @@
        line shows script_ok/sent and base64_chars == base64 length of the stamped fixture bytes.
        Negative probe: 5 hostile arguments (quote, backslash, '<', raw JSON, trailing newline) are
        each refused ("argument rejected", nothing sent, no flag) and the tabs stay unchanged.
-    2  readGraph: node ids (top level and subgraphs) and links equal the stamped fixture, and
-       extra.worldwright survives.
+    2  readGraph: node ids (top level and subgraphs) and links equal the stamped fixture, each link
+       compared by the names of its output and input, and extra.worldwright survives. Whether the slot
+       numbers are equal too is only recorded.
     3  hidden output == the visible tab's Export (API) for both fixtures (JSON with sorted keys).
     4  user\default snapshot (file list, sha256, comfy.settings.json content) identical before and
        after the hidden phase. Recorded either way (decision input for IMG-124).
@@ -44,6 +45,8 @@
   ComfyUI is started at -ComfyUrl only if nothing answers there, and only a process this script
   started is stopped. If ComfyUI was already running, the down phase is not run (criterion 7:
   not_verified).
+  Each phase opens a window. With `$env:QT_QPA_PLATFORM = 'offscreen'` none opens, and the screenshots
+  are empty.
 
 .PARAMETER ComfyUrl
   ComfyUI's address, always on 127.0.0.1.
@@ -250,20 +253,37 @@ function Get-TextSha([string]$text) {
 }
 
 # --- graph structure (criterion 2) ------------------------------------------------------------
-function Get-GraphShape($g) {
-    $linkKey = { param($l)
-        if ($l -is [System.Collections.IList]) { ($l[0..5] | ForEach-Object { "$_" }) -join ',' }
-        else { (@($l.id, $l.origin_id, $l.origin_slot, $l.target_id, $l.target_slot, $l.type) | ForEach-Object { "$_" }) -join ',' } }
-    $shape = [ordered]@{
-        nodes = @($g.nodes | ForEach-Object { [string]$_.id } | Sort-Object)
-        links = @($g.links | ForEach-Object { & $linkKey $_ } | Sort-Object)
-        subgraphs = [ordered]@{}
+function Get-LinkFields($l) {
+    if ($l -is [System.Collections.IList]) { return @($l[0..5]) }
+    @($l.id, $l.origin_id, $l.origin_slot, $l.target_id, $l.target_slot, $l.type)
+}
+# A slot by its name, as the frontend numbers a node's inputs anew when it loads a graph (1.61.21 also
+# lists the inputs that are widgets). -10 and -20 are a subgraph's own inputs and outputs.
+function Get-SlotName($part, $byId, $node, $slot, [string]$side) {
+    if ($byId.ContainsKey("$node")) { return $byId["$node"].$side[$slot].name }
+    if ("$node" -eq '-10') { return $part.inputs[$slot].name }
+    $part.outputs[$slot].name
+}
+function Get-PartShape($part, [bool]$slotNumbers) {
+    $byId = @{}
+    foreach ($n in $part.nodes) { $byId["$($n.id)"] = $n }
+    [ordered]@{
+        nodes = @($part.nodes | ForEach-Object { [string]$_.id } | Sort-Object)
+        links = @(foreach ($l in $part.links) {
+            $id, $from, $out, $to, $in, $type = Get-LinkFields $l
+            if (-not $slotNumbers) {
+                $out = Get-SlotName $part $byId $from $out 'outputs'
+                $in = Get-SlotName $part $byId $to $in 'inputs'
+            }
+            "$id,$from,$out,$to,$in,$type"
+        }) | Sort-Object
     }
+}
+function Get-GraphShape($g, [bool]$slotNumbers = $false) {
+    $shape = Get-PartShape $g $slotNumbers
+    $shape.subgraphs = [ordered]@{}
     foreach ($s in @($g.definitions.subgraphs)) {
-        if (-not $s) { continue }
-        $shape.subgraphs[[string]$s.id] = [ordered]@{
-            nodes = @($s.nodes | ForEach-Object { [string]$_.id } | Sort-Object)
-            links = @($s.links | ForEach-Object { & $linkKey $_ } | Sort-Object) }
+        if ($s) { $shape.subgraphs[[string]$s.id] = Get-PartShape $s $slotNumbers }
     }
     $shape
 }
@@ -410,9 +430,10 @@ foreach ($name in $FixtureNames) {
     $rg = Get-Content -Raw -Encoding utf8 $readPath | ConvertFrom-Json -Depth 100
     $sf = Get-GraphShape $fx; $sr = Get-GraphShape $rg
     $jf = $sf | ConvertTo-Json -Depth 10 -Compress; $jr = $sr | ConvertTo-Json -Depth 10 -Compress
+    $sameNumbers = ((Get-GraphShape $fx $true) | ConvertTo-Json -Depth 10 -Compress) -eq ((Get-GraphShape $rg $true) | ConvertTo-Json -Depth 10 -Compress)
     $stampF = $fx.extra.worldwright | ConvertTo-Json -Compress; $stampR = $rg.extra.worldwright | ConvertTo-Json -Compress
     $ok2 = ($jf -eq $jr) -and ($null -ne $rg.extra.worldwright) -and ($stampF -eq $stampR)
-    $c2rows += [ordered]@{ fixture = $name; pass = [bool]$ok2; shape_equal = ($jf -eq $jr); stamp_equal = ($stampF -eq $stampR)
+    $c2rows += [ordered]@{ fixture = $name; pass = [bool]$ok2; shape_equal = ($jf -eq $jr); slot_numbers_equal = $sameNumbers; stamp_equal = ($stampF -eq $stampR)
                            stamp_sent = $fx.extra.worldwright; stamp_read = $rg.extra.worldwright
                            fixture_shape = $sf; readgraph_shape = if ($jf -eq $jr) { 'same as fixture_shape' } else { $sr }
                            readgraph_bytes = (Get-Item $readPath).Length }
