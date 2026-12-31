@@ -5,6 +5,8 @@
 //! Durations are failure deadlines and poll pauses only (QA-031).
 #![allow(dead_code, reason = "each test program uses some of these")]
 
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -296,6 +298,43 @@ impl Setup {
             .filter(|r| r.method == "POST" && r.path.trim_end_matches('/').ends_with("/prompt"))
             .filter_map(|r| r.body.map(|b| b["prompt"].clone()))
             .collect()
+    }
+
+    /// The start of the names under which ComfyUI saves the job's pictures.
+    pub fn prefix(&self, called: &Value) -> String {
+        let id = called["job_id"].as_str().expect("a job id");
+        let id = id.strip_prefix("j_").expect("a job id");
+        format!("lil_{}_", &id[..id.len().min(16)])
+    }
+
+    /// The last graph that the job sent.
+    pub fn graph_of(&self, called: &Value) -> Value {
+        let prefix = self.prefix(called);
+        let mut graphs = self.graphs().into_iter().rev();
+        let sent = graphs.find(|graph| graph.to_string().contains(&prefix));
+        sent.expect("the job sent a graph")
+    }
+
+    /// The job's files in ComfyUI's output folder.
+    pub fn left_of(&self, called: &Value) -> Vec<String> {
+        let prefix = self.prefix(called);
+        let mut left = self.output();
+        left.retain(|name| name.starts_with(&prefix));
+        left
+    }
+
+    /// Cancels the prompt sent last, as somebody does in ComfyUI's own window.
+    pub fn cancel_in_comfyui(&self) {
+        let prompt = self.prompts().pop().expect("a prompt was sent");
+        let mut to = TcpStream::connect(("127.0.0.1", self.fake.port())).expect("ComfyUI is there");
+        let request = format!(
+            "POST /api/jobs/{prompt}/cancel HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\
+             content-length: 0\r\n\r\n"
+        );
+        to.write_all(request.as_bytes()).expect("it listens");
+        let mut answer = String::new();
+        to.read_to_string(&mut answer).expect("it answers");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 
     /// The prompt ids ComfyUI was sent, oldest first.

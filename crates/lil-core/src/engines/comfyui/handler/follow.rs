@@ -9,7 +9,7 @@ use serde_json::json;
 use super::args::judged_nodes;
 use super::ending::{Ended, LOST, ended_from_history};
 use super::ingest::succeeded;
-use super::live::send_cancel;
+use super::live::{send_cancel, send_lost_cancel};
 use super::run::PromptRun;
 use super::{Attempt, Keep, Left, cancel_set};
 use crate::engines::EngineClass;
@@ -280,8 +280,10 @@ impl Attempt<'_> {
                 },
                 () = tokio::time::sleep(Duration::from_millis(250)) => {
                     match self.client.state(prompt_id).await {
-                        Ok(RemoteState::Queued) => {}
-                        Ok(RemoteState::Running) => self.ran = true,
+                        Ok(state @ (RemoteState::Queued | RemoteState::Running)) => {
+                            self.ran |= matches!(state, RemoteState::Running);
+                            send_lost_cancel(&self.live, &self.client, self.job.id.as_str()).await;
+                        }
                         Ok(RemoteState::Done(_) | RemoteState::Cancelled | RemoteState::Gone) => {
                             let_go = true;
                             break;

@@ -43,6 +43,8 @@ pub(crate) struct Live {
 pub(super) struct Posted {
     pub(super) prompt_id: Option<String>,
     pub(super) cancel_sent: bool,
+    /// The cancel got no answer or a refusal: ComfyUI may not know of it.
+    cancel_lost: bool,
     /// A withdrawal sent its delete for this prompt id and never saw where the prompt went
     /// (plan 4a ruling, 2026-10-24): finding it gone later is the withdrawal's doing, not an
     /// outside cancel.
@@ -144,7 +146,24 @@ pub(super) async fn send_cancel(live: &Live, client: &ComfyClient, job: &str) {
         return;
     }
     posted.cancel_sent = true;
-    match client.cancel(&prompt_id).await {
+    posted.cancel_lost = !post_cancel(client, &prompt_id, job).await;
+}
+
+/// Posts a cancel that was lost once more, for a ComfyUI that answers again and still has the
+/// prompt.
+pub(super) async fn send_lost_cancel(live: &Live, client: &ComfyClient, job: &str) {
+    let mut posted = live.posted.lock().await;
+    if let Some(prompt_id) = posted.prompt_id.clone()
+        && posted.cancel_lost
+    {
+        posted.cancel_lost = !post_cancel(client, &prompt_id, job).await;
+    }
+}
+
+/// The per-job cancel of `prompt_id`; whether ComfyUI took it.
+async fn post_cancel(client: &ComfyClient, prompt_id: &str, job: &str) -> bool {
+    let sent = client.cancel(prompt_id).await;
+    match &sent {
         Ok(()) => tracing::info!(
             job_id = job,
             prompt_id,
@@ -152,6 +171,7 @@ pub(super) async fn send_cancel(live: &Live, client: &ComfyClient, job: &str) {
         ),
         Err(e) => tracing::warn!(job_id = job, prompt_id, error = %e, "the per-job cancel failed"),
     }
+    sent.is_ok()
 }
 
 /// How often, and how many times, an abandoned prompt is looked at after its cancel

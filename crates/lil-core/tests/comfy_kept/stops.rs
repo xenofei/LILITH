@@ -179,22 +179,21 @@ async fn a_core_that_stops_ends_the_wait() {
     assert_eq!(output(&fake).len(), 1, "nothing is removed");
 }
 
-/// A cancel that never reached ComfyUI leaves the prompt in its queue. Once the job has waited its
-/// minute it ends as cancelled and removes nothing: what the prompt makes isn't known.
+/// A prompt that ComfyUI doesn't stop is still running once the job has waited its minute: the job
+/// ends as cancelled and removes nothing, for what the prompt makes isn't known.
 #[tokio::test(flavor = "current_thread")]
-async fn a_prompt_that_never_left_removes_no_files() {
+async fn a_prompt_that_never_stops_removes_no_files() {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
-    fake.add_outside_prompt(true, None);
+    fake.hold_prompts(true);
+    fake.hold_cancels(true);
     let rig = Rig::new(&env, &fake);
     let id = rig.submit_kept(json!({"graph": saves(1)})).await;
-    rig.until(&id, "queued_in_engine").await;
+    rig.until(&id, "executing").await;
     let old = format!("lil_{}__00007_.png", id.strip_prefix("j_").unwrap());
     lil_testkit::files::write_file(&fake.output_dir().join(&old), b"a picture of the job's");
     let prompt = prompts(&fake).remove(0);
-    fake.refuse_http(true);
     rig.cancel(&id).await;
-    fake.refuse_http(false);
     let before = looks(&fake, &prompt);
     until("it waits", || looks(&fake, &prompt) > before + 1).await;
     pass(Duration::from_secs(61)).await;
