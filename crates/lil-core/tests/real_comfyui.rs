@@ -245,11 +245,12 @@ async fn real_telemetry_snapshot_has_measured_gpu_energy() {
     telemetry.shutdown().await.expect("telemetry.db closes");
 }
 
-/// `job.wait` (90 s at a time) until the job is done, at most [`DEADLINE`].
+/// `job.wait` until the job is done, at most [`DEADLINE`]: 20 s at a time, since the pipe gives up
+/// on an answer after 30 s.
 fn wait_done(pipe: &mut RawPipe, id: &str) -> Value {
     let started = Instant::now();
     loop {
-        let waited = pipe.tool_ok("job.wait", json!({"job_id": id, "timeout_s": 90}), None);
+        let waited = pipe.tool_ok("job.wait", json!({"job_id": id, "timeout_s": 20}), None);
         if waited["done"] == true {
             return waited["job"].clone();
         }
