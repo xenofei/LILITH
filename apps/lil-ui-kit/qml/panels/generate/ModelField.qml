@@ -1,9 +1,10 @@
 // The Generate panel's model: its name (a choice when there are several), what it is best for, how
-// many add-ons are on, and in plain words whether it can draw now and what to do when it can't. Below
-// that, each model the core refuses, with its reason: a broken copy hides the model it is a copy of,
-// so there may be none left. It knows no tool: the panel gives it `image.profiles`' rows and answers
-// `checkAgain`. What the core says goes through Core.shownText (P4a-R8); a file's name, size and
-// folder show as they are.
+// many add-ons are on, and in plain words whether it can draw now and what to do when it can't. Each
+// file it lacks has a line, with what stands in its place when something does: then a download alone
+// doesn't help. Below that, each model the core refuses, with its reason: a broken copy hides the
+// model it is a copy of, so there may be none left. It knows no tool: the panel gives it
+// `image.profiles`' rows and answers `checkAgain`. What the core says goes through Core.shownText
+// (P4a-R8); a file's name, size and folder show as they are.
 import QtQuick
 import Lilith.UiKit
 import "../backups/BackupWords.js" as BackupWords
@@ -27,6 +28,8 @@ Column {
     // Whether the model can be asked for pictures now.
     readonly property bool usable: !!profile && (profile.state === "installed" || profile.state === "unchecked")
     readonly property var missing: profile && profile.state === "missing" ? profile.missing || [] : []
+    // How many of them have nothing in their place, and have to be downloaded.
+    readonly property int _absent: missing.filter(f => !f.instead).length
 
     readonly property string stateText: {
         if (!profile)
@@ -45,8 +48,15 @@ Column {
         case "unchecked":
             return "Ready. Its files are checked once, before the first picture. That can take a few minutes."
         case "missing":
+            if (_absent === 0)
+                return (missing.length === 1 ? "A file of this model can't be used yet. The line below says why."
+                                             : "Files of this model can't be used yet. The lines below say why.")
+                       + " Put that right, then press “Check again”."
             return (missing.length === 1 ? "A file of this model is missing. Download it into the folder named here, below"
-                                         : "Files of this model are missing. Download each into the folder named here, below")
+                    : _absent === missing.length
+                      ? "Files of this model are missing. Download each into the folder named here, below"
+                    : "Files of this model are missing or can't be used yet. Where a line below says why a file can't be "
+                      + "used, put that right. Download the rest, each into the folder named here, below")
                    + " ComfyUI's folder “models”, then press “Check again”."
         default:
             return unconfigured
@@ -65,6 +75,12 @@ Column {
 
     function shown(text, max) {
         return core ? core.shownText(String(text), max) : ""
+    }
+
+    // The core's words for what stands in a file's place, as a sentence.
+    function sentence(words) {
+        const said = shown(words, 200)
+        return said.charAt(0).toUpperCase() + said.slice(1) + "."
     }
 
     spacing: Theme.spacing / 2
@@ -131,6 +147,7 @@ Column {
             width: root.width
             text: root.shown(modelData.name, 200) + ", " + BackupWords.sizeText(modelData.size) + ", folder “"
                   + root.shown(modelData.folder, 80) + "”"
+                  + (modelData.instead ? ". " + root.sentence(modelData.instead) : "")
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
         }
     }

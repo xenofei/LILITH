@@ -56,13 +56,14 @@ pub struct MissingFile {
     pub size: u64,
     /// ComfyUI's kind of model, a folder below its `models`.
     pub folder: String,
-    #[serde(skip)]
-    pub absence: Absence,
+    /// What stands in its place and why that isn't used; left out when nothing is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instead: Option<&'static str>,
 }
 
 /// What stands in a missing file's place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Absence {
+pub(super) enum Absence {
     Nothing,
     /// A file of its name with another content.
     OtherContent,
@@ -187,7 +188,7 @@ fn missing(want: &Wanted, absence: Absence) -> MissingFile {
         name: want.name.to_string(),
         size: want.size,
         folder: want.folder.to_string(),
-        absence,
+        instead: words::instead(absence),
     }
 }
 

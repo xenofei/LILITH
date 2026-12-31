@@ -109,7 +109,8 @@ TestCase {
                 {profile: {state: "unknown", why: Shapes.elsewhere}},
                 {profile: {state: "unknown", why: "ComfyUI is not configured."},
                  engines: [ShellScene.comfy({class: "none", state: "stopped", launch_profile: null})]}],
-            // The chosen one refused, the only one refused, several, and a run that couldn't be recorded.
+            // The chosen one refused, the only one refused, several, a run that couldn't be recorded, and
+            // files that are missing beside some that can't be used.
             refused: [
                 {refused: [Shapes.refusedProfile("other", "Other")]},
                 {profile: [], refused: [broken]},
@@ -117,7 +118,10 @@ TestCase {
                     "`size.presets[2]` is 1000 x 700, and each side has to be a multiple of 16 from 512 to 2048.")]},
                 {act: ends(Shapes.imageJobFailed("job_1", "manifest.needs_repair",
                     "The manifest of `img_job_1` can't be read, so nothing was changed in it. Open the asset to repair it.\n"
-                    + "The pictures were made, and are kept in this folder: `.lilith/staging/st_0123456789abcdef`"))}],
+                    + "The pictures were made, and are kept in this folder: `.lilith/staging/st_0123456789abcdef`"))},
+                {profile: Shapes.filesMissing([Shapes.missingFile("example_model_v1_fp16.safetensors", 4182218328, "diffusion_models"),
+                                               Shapes.missingFile("example_text_encoder.safetensors", 1192135096, "text_encoders", Shapes.anotherFile),
+                                               Shapes.missingFile("example_vae.safetensors", 253806246, "vae", Shapes.onlyInTheCloud)])}],
             waiting: [
                 {act: (core, panel) => { panel.generateButton.click(); panel.status.answerIsSlow() }},
                 {act: jobIs("queued", {substatus: "waiting"})},

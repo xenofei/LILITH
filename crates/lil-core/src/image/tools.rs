@@ -26,7 +26,8 @@ const PROFILES_DESCRIPTION: &str = "Lists the model profiles a picture can be ma
     sizes each accepts, whether it uses a negative prompt, its licence note, and state: whether \
     its model files are in ComfyUI's folders. installed; unchecked (files of the right size are \
     there, and the job reads them before the first picture); missing (missing names each file, \
-    its size and its folder below ComfyUI's models); or unknown (why says the reason). \
+    its size, its folder below ComfyUI's models and, in instead, what stands in its place and \
+    can't be used, if anything does); or unknown (why says the reason). \
     finish has state, why and missing again, for the files image.finish needs; it is null for a \
     profile that finishes no pictures. is_default marks the one a picture gets when none is \
     named, for project or, without it, the current project. refused lists the profiles that \

@@ -60,21 +60,26 @@ pub(super) fn not_found(files: &[MissingFile]) -> String {
     )
 }
 
+/// What stands in a missing file's place, and why it isn't used; `None` for nothing.
+pub(super) fn instead(absence: Absence) -> Option<&'static str> {
+    match absence {
+        Absence::Nothing => None,
+        Absence::OtherContent => Some("the file with that name there is another one"),
+        Absence::Hidden => Some(
+            "a file that may be it is there, but another one of the same name comes first in \
+             ComfyUI's folders",
+        ),
+        Absence::InCloud => Some("it is there, but only in the cloud: keep it on this device"),
+        Absence::Unreadable => Some("a file that may be it is there, but can't be read"),
+    }
+}
+
 /// Each of `files` with its size, its folder and what stands in its place.
 fn list_of(files: &[MissingFile]) -> String {
     let each: Vec<String> = files
         .iter()
         .map(|file| {
-            let instead = match file.absence {
-                Absence::Nothing => "",
-                Absence::OtherContent => " (the file with that name there is another one)",
-                Absence::Hidden => {
-                    " (a file that may be it is there, but another one of the same name comes \
-                     first in ComfyUI's folders)"
-                }
-                Absence::InCloud => " (it is there, but only in the cloud: keep it on this device)",
-                Absence::Unreadable => " (a file that may be it is there, but can't be read)",
-            };
+            let instead = file.instead.map_or(String::new(), |i| format!(" ({i})"));
             format!(
                 "`{}`, {}, in `models\\{}`{instead}",
                 shown(&file.name),

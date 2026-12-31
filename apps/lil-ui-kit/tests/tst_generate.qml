@@ -250,6 +250,22 @@ TestCase {
              profile: Shapes.filesMissing([Shapes.missingFile("example_model.safetensors", 4294967296, "diffusion_models")]),
              says: "A file of this model is missing. Download it into the folder named here, below ComfyUI's folder "
                    + "“models”, then press “Check again”.",
+             file: "example_model.safetensors, 4 GiB, folder “diffusion_models”"},
+            {tag: "a file only in the cloud", usable: false,
+             profile: Shapes.filesMissing([Shapes.missingFile("example_model.safetensors", 4294967296, "diffusion_models", Shapes.onlyInTheCloud)]),
+             says: "A file of this model can't be used yet. The line below says why. Put that right, then press “Check again”.",
+             file: "example_model.safetensors, 4 GiB, folder “diffusion_models”. It is there, but only in the cloud: keep it on this device."},
+            {tag: "two files that can't be used", usable: false,
+             profile: Shapes.filesMissing([Shapes.missingFile("example_model.safetensors", 4294967296, "diffusion_models", Shapes.anotherFile),
+                                           Shapes.missingFile("example_vae.safetensors", 4294967296, "vae", Shapes.onlyInTheCloud)]),
+             says: "Files of this model can't be used yet. The lines below say why. Put that right, then press “Check again”.",
+             file: "example_model.safetensors, 4 GiB, folder “diffusion_models”. The file with that name there is another one."},
+            {tag: "one file missing, and one that can't be used", usable: false,
+             profile: Shapes.filesMissing([Shapes.missingFile("example_model.safetensors", 4294967296, "diffusion_models"),
+                                           Shapes.missingFile("example_vae.safetensors", 4294967296, "vae", Shapes.onlyInTheCloud)]),
+             says: "Files of this model are missing or can't be used yet. Where a line below says why a file can't be used, "
+                   + "put that right. Download the rest, each into the folder named here, below ComfyUI's folder “models”, "
+                   + "then press “Check again”.",
              file: "example_model.safetensors, 4 GiB, folder “diffusion_models”"}
         ]
     }

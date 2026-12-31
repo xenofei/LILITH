@@ -84,7 +84,8 @@ async fn another_content_under_the_right_name_is_missing() {
     assert_eq!(
         error.data,
         Some(json!({"missing": [
-            {"name": MODEL.1, "size": MODEL.2.len(), "folder": MODEL.0}]}))
+            {"name": MODEL.1, "size": MODEL.2.len(), "folder": MODEL.0,
+             "instead": "the file with that name there is another one"}]}))
     );
     assert!(!sent(&fake));
     // Read once, it is known to be another one.
@@ -116,7 +117,8 @@ async fn every_missing_file_is_named_with_an_add_on_among_them() {
 }
 
 /// A file ComfyUI can't see behind another one of its name, and one that is only in the cloud,
-/// aren't there.
+/// aren't there. The sentence and the list of the missing files say so of each, and nothing of one
+/// that is simply not there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-130, ARCH-053
 async fn a_hidden_file_and_one_in_the_cloud_are_not_there() {
     let fake = fitting_comfy();
@@ -141,6 +143,32 @@ async fn a_hidden_file_and_one_in_the_cloud_are_not_there() {
     ] {
         assert!(error.message.contains(part), "{part}: {}", error.message);
     }
+    let mut data = profile();
+    data["finish"] = finish();
+    Fx::save(&fx.workspace_library(), "mine", "Mine", &data);
+    let answer = fx.call("image.profiles", json!({})).await.unwrap();
+    let mut rows = answer["profiles"].as_array().unwrap().iter();
+    let mine = rows.find(|row| row["id"] == "mine").unwrap();
+    let instead = |files: &Value| -> Vec<(Value, Option<Value>)> {
+        let files = files.as_array().unwrap().iter();
+        files
+            .map(|f| (f["name"].clone(), f.get("instead").cloned()))
+            .collect()
+    };
+    let hidden = "a file that may be it is there, but another one of the same name comes first in \
+                  ComfyUI's folders";
+    let cloud = "it is there, but only in the cloud: keep it on this device";
+    let shared = [
+        (json!(ENCODER.1), Some(json!(hidden))),
+        (json!(VAE.1), Some(json!(cloud))),
+    ];
+    assert_eq!(instead(&mine["missing"]), shared);
+    let of_finish = instead(&mine["finish"]["missing"]);
+    assert_eq!(
+        of_finish[..2],
+        [(json!(FINISH_MODEL.1), None), (json!(UPSCALER.1), None)]
+    );
+    assert_eq!(of_finish[2..], shared);
 }
 
 /// With a folder that can't be read, a file that isn't found may still be there; one that is

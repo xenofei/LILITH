@@ -1196,16 +1196,21 @@ function refusedProfile(id, name, why) {
 
 // What a model has over imageProfile() when `files` ({name, size, folder} each) aren't there.
 function filesMissing(files) {
-    const list = files.map(f => "`" + f.name + "`, " + f.size + " bytes, in `models\\" + f.folder + "`").join("; ")
+    const list = files.map(f => "`" + f.name + "`, " + f.size + " bytes, in `models\\" + f.folder + "`"
+                                + (f.instead ? " (" + f.instead + ")" : "")).join("; ")
     return {state: "missing", missing: files,
             why: files.length === 1 ? "A model file is missing in ComfyUI's folder: " + list + ". Put it there and try again."
                                     : "Model files are missing in ComfyUI's folder: " + list + ". Put each one there and try again."}
 }
 
-// A file `missing` names.
-function missingFile(name, size, folder) {
-    return {name: name, size: size, folder: folder}
+// A file `missing` names. `instead`: what stands in its place, for one where something does.
+function missingFile(name, size, folder, instead) {
+    return Object.assign({name: name, size: size, folder: folder}, instead ? {instead: instead} : {})
 }
+
+// Two of the words for `instead` (image/words.rs).
+const onlyInTheCloud = "it is there, but only in the cloud: keep it on this device"
+const anotherFile = "the file with that name there is another one"
 
 // `why` of a model whose ComfyUI is another program's (image/words.rs `elsewhere`).
 const elsewhere = "The ComfyUI that answers on port 8188 takes its models from `D:\\art\\ComfyUI`, and not from the ComfyUI that "

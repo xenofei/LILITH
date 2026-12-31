@@ -34,9 +34,7 @@ use std::sync::Weak;
 
 use crate::engines::Engines;
 
-pub use files::{
-    Absence, Installed, MissingFile, State, check, finish_files, missing_error, state,
-};
+pub use files::{Installed, MissingFile, State, check, finish_files, missing_error, state};
 pub use job::PictureHandler;
 pub use profiles::{Chosen, choose, profile_hash};
 pub use tools::register_image_tools;
