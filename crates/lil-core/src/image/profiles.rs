@@ -14,7 +14,7 @@ use crate::settings::SettingSource;
 use crate::tools::CallCtx;
 
 /// The resource kind of a model profile.
-const PROFILE_KIND: &str = "model_profile";
+const PROFILE_RESOURCE: &str = "model_profile";
 /// The profile of a workspace that names none.
 pub const DEFAULT_PROFILE: &str = "anima";
 /// The settings' task whose profile draws a picture.
@@ -58,7 +58,7 @@ pub(super) async fn all(
     ctx: &CallCtx,
     resources: &Resources,
 ) -> Result<Vec<Result<Chosen, Refused>>, ErrorBody> {
-    let mut stored = resources.read_kind(ctx, PROFILE_KIND).await?;
+    let mut stored = resources.read_kind(ctx, PROFILE_RESOURCE).await?;
     let mut seen = HashSet::new();
     stored.retain(|s| seen.insert(s.id.clone()));
     stored.sort_by(|a, b| a.id.cmp(&b.id));
@@ -131,7 +131,7 @@ pub async fn choose(
         let ids: Vec<String> = profiles.iter().map(id_of).collect();
         let mut error = unknown(
             ctx,
-            PROFILE_KIND,
+            PROFILE_RESOURCE,
             &id,
             format!(
                 "There is no model profile `{}`.{stands_in} The profiles there are: `{}`.",
