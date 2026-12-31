@@ -33,10 +33,8 @@ pub use tools::register_image_tools;
 /// The type of an asset that holds pictures.
 const IMAGE_ASSET: &str = "image";
 
-/// Whether a job of `kind` draws pictures into a run of its asset.
-fn is_picture_job(kind: &str) -> bool {
-    kind == generate::args::GENERATE_KIND
-}
+/// The kinds of the jobs that draw pictures into a run of their asset.
+const PICTURE_JOBS: &[&str] = &[generate::args::GENERATE_KIND];
 
 /// The tools' module (CORE-014).
 pub const IMAGE_MODULE: &str = "image";

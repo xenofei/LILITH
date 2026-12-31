@@ -29,8 +29,7 @@ mod stuck;
 
 use self::known::Known;
 use self::stuck::{Stuck, code_of};
-use super::generate::args::GENERATE_KIND;
-use super::is_picture_job;
+use super::PICTURE_JOBS;
 use crate::engines::Engines;
 use crate::engines::comfyui::client::ComfyError;
 use crate::engines::comfyui::handler::job_prefix;
@@ -44,8 +43,8 @@ use crate::workspace::OpenWorkspace;
 /// How often ComfyUI is asked for the prompts it holds.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 
-/// How many of the newest ended picture jobs are looked at for a prompt that ComfyUI still holds.
-/// The suite sends one prompt at a time, so an older one's is long over.
+/// How many of the newest ended picture jobs of each kind are looked at for a prompt that ComfyUI
+/// still holds. The suite sends one prompt at a time, so an older one's is long over.
 const NEWEST_ENDED: u32 = 100;
 
 /// Brings the pictures of `open`'s dead jobs in, in a task of its own that ends with `stop` or when
@@ -108,7 +107,9 @@ impl DeadJob {
 
 /// Whether the job of `row` is a picture job that ended without a run.
 fn is_dead(row: &JobRow) -> bool {
-    is_picture_job(&row.kind) && row.status.is_final() && row.status != JobStatus::Succeeded
+    PICTURE_JOBS.contains(&row.kind.as_str())
+        && row.status.is_final()
+        && row.status != JobStatus::Succeeded
 }
 
 impl Rescue {
@@ -219,26 +220,29 @@ impl Rescue {
         let Some(open) = self.open.upgrade() else {
             return Vec::new();
         };
-        let ended = JobFilter {
-            status: Some(StatusSel::Many(
-                [JobStatus::Failed, JobStatus::Cancelled]
-                    .map(|s| s.wire().to_string())
-                    .to_vec(),
-            )),
-            kind: Some(GENERATE_KIND.to_string()),
-            ..JobFilter::default()
-        };
-        match record::list_brief(&open.state, &ended, None, NEWEST_ENDED, None).await {
-            Ok(rows) => {
-                let jobs = rows.into_iter().filter(is_dead).map(DeadJob::new);
-                jobs.filter(|job| job.prompt.is_some()).collect()
-            }
-            Err(e) => {
-                self.stuck.unlisted = true;
-                self.stuck.unread(&e);
-                Vec::new()
+        let mut jobs = Vec::new();
+        for kind in PICTURE_JOBS {
+            let ended = JobFilter {
+                status: Some(StatusSel::Many(
+                    [JobStatus::Failed, JobStatus::Cancelled]
+                        .map(|s| s.wire().to_string())
+                        .to_vec(),
+                )),
+                kind: Some(kind.to_string()),
+                ..JobFilter::default()
+            };
+            match record::list_brief(&open.state, &ended, None, NEWEST_ENDED, None).await {
+                Ok(rows) => {
+                    let dead = rows.into_iter().filter(is_dead).map(DeadJob::new);
+                    jobs.extend(dead.filter(|job| job.prompt.is_some()));
+                }
+                Err(e) => {
+                    self.stuck.unlisted = true;
+                    self.stuck.unread(&e);
+                }
             }
         }
+        jobs
     }
 
     /// The jobs whose pictures are to be brought in: every dead one with files in ComfyUI's folder,
