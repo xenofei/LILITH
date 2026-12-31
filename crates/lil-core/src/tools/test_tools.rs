@@ -24,9 +24,9 @@
 //! `test.job` submits a job that [`TestJobHandler`] runs (the core registers it on test
 //! channels): a gated one waits until `test.job_release` (or a cancel), `transient_2` fails
 //! its first two attempts with a retryable `store.io`, `final` fails once with
-//! `params.invalid`, `disk_full` once with `store.disk_full`; `stopped` ends it as done with a part of its work,
-//! stopped by a `store.io`, or by its cancel when it is gated. Its priority is the argument,
-//! else the caller's class (CORE-124). A job with `engine` passes through `submitting` and the
+//! `params.invalid`, `disk_full` once with `store.disk_full`; `stopped` ends it as done with a
+//! part of its work, stopped by a `store.io`, or by its cancel when it is gated. Its priority is
+//! the argument, else the caller's class (CORE-124). A job with `engine` passes through `submitting` and the
 //! fail points `jobs.after_post` and `jobs.after_outputs`, as an engine job would;
 //! `external_side_effects` marks it as hosted or paid work would be (CORE-128). Plan 4a's
 //! test contract (Global Constraints, "Test-channel tools"): `phases` are set in order once it

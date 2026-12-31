@@ -71,10 +71,10 @@
 //!   job are not failures. The error that stopped a job which is done with a part of its work
 //!   ([`JobDone::stopped`]) is one like a failed job's, unless it is a cancel, and its run counts
 //!   as one that didn't work; so is the error of a Record step that failed, which ends a job
-//!   whose handler worked as failed ([`JobCompletion::record_failed`]). Every message is kept redacted as a bundle's entries are, then with its
-//!   paths cut by the rule the core and the apps share (Appendix M "App reports"), as all free text
-//!   the store keeps: an occurrence's message and an event's free-text fields ([`EVENT_TEXT_KEYS`];
-//!   [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
+//!   whose handler worked as failed ([`JobCompletion::record_failed`]). Every message is kept
+//!   redacted as a bundle's entries are, then with its paths cut by the rule the core and the apps
+//!   share (Appendix M "App reports"), as all free text the store keeps: an occurrence's message
+//!   and an event's free-text fields ([`EVENT_TEXT_KEYS`]; [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
 //!   redacted, and only the values under [`PATH_KEYS`] are cut: the rest, such as an id the core
 //!   reads back, is kept as it is.
 //! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the server hands every
