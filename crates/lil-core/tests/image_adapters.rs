@@ -1,6 +1,6 @@
 //! The graph a profile and a request become (Appendix H "Model profiles", "Picture jobs",
 //! "Picture recipes"; PFP-R1, PFP-R8, PFP-R12): its nodes and their ids, the texts in it, and
-//! which picture a node belongs to. No engine runs here: each graph is checked against the node
+//! which picture a node belongs to; and the graph of a finish ("Finish"; PFP-R13). No engine runs here: each graph is checked against the node
 //! classes as ComfyUI describes them.
 //!
 //! The whole graphs are the committed files under `tests/image_adapters/`. Set
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use lil_core::image::Installed;
 use lil_core::image::adapters::{
-    ANIMA_VERSION, Draft, draft_graph, draft_texts, picture_of, version,
+    ANIMA_VERSION, Draft, draft_graph, draft_texts, finish_graph, picture_of, version,
 };
 use lil_protocol::codes;
 use lil_schema::model_profile::{FileRole, ModelProfile};
@@ -24,24 +24,31 @@ use serde_json::{Value, json};
 const MODEL: &str = "draw.safetensors";
 const ENCODER: &str = "words.safetensors";
 const VAE: &str = "pixels.safetensors";
+const FINISH_MODEL: &str = "fine.safetensors";
+const UPSCALER: &str = "larger.safetensors";
 /// One as ComfyUI on Windows spells a file in a folder.
 const ADD_ONS: [&str; 2] = ["first.safetensors", r"more\second.safetensors"];
 
 /// Every node class the graphs use. The checks on the real engine look for each of them there.
-const NODE_CLASSES: [&str; 9] = [
+const NODE_CLASSES: [&str; 14] = [
     "CLIPLoader",
     "CLIPTextEncode",
     "EmptyLatentImage",
+    "ImageScale",
+    "ImageUpscaleWithModel",
     "KSampler",
+    "LoadImage",
     "LoraLoaderModelOnly",
     "SaveImage",
     "UNETLoader",
+    "UpscaleModelLoader",
     "VAEDecode",
+    "VAEEncode",
     "VAELoader",
 ];
 
 /// The committed graphs.
-const GOLDENS: [&str; 3] = ["anima_one", "anima_three", "anima_add_ons"];
+const GOLDENS: [&str; 4] = ["anima_one", "anima_three", "anima_add_ons", "anima_finish"];
 
 /// A profile whose quick settings have `cfg` and the given texts.
 fn profile(cfg: f64, prefix: &str, negative: &str) -> ModelProfile {
@@ -61,6 +68,42 @@ fn profile(cfg: f64, prefix: &str, negative: &str) -> ModelProfile {
         "licence": {"name": "A licence", "note": "Any use.", "read": "2026-12-24"},
     }))
     .unwrap()
+}
+
+/// [`profile`] with a finish that has texts of its own.
+fn finishing() -> ModelProfile {
+    let file = |role: &str, name: &str| json!({"role": role, "folder": "x", "name": name, "size": 1, "sha256": "a".repeat(64)});
+    let finish = json!({
+        "adapter": "anima",
+        "dialect": "anima",
+        "files": [file("model", MODEL), file("text_encoder", ENCODER), file("vae", VAE)],
+        "draft": {"steps": 8, "cfg": 1, "sampler": "euler", "scheduler": "simple",
+                  "prefix": "a sketch, ", "negative": "blurry, "},
+        "finish": {
+            "files": [file("finish_model", FINISH_MODEL), file("upscaler", UPSCALER)],
+            "pass": {"steps": 12, "cfg": 4.5, "sampler": "dpmpp_2m", "scheduler": "karras",
+                     "prefix": "a painting, ", "negative": "rough, "},
+            "scale": 1.5,
+            "denoise": 0.35,
+        },
+        "size": {"multiple": 16, "min_side": 512, "max_side": 1536, "presets": [[1024, 1024]]},
+        "loras": true,
+        "licence": {"name": "A licence", "note": "Any use.", "read": "2026-12-24"},
+    });
+    ModelProfile::parse(&finish).unwrap()
+}
+
+/// The files of a finish: not the drafts' model.
+fn installed_finish(add_ons: &[(&str, f64)]) -> Installed {
+    Installed {
+        files: vec![
+            (FileRole::FinishModel, FINISH_MODEL.into()),
+            (FileRole::Upscaler, UPSCALER.into()),
+            (FileRole::TextEncoder, ENCODER.into()),
+            (FileRole::Vae, VAE.into()),
+        ],
+        ..installed(add_ons)
+    }
 }
 
 /// A profile without texts of its own.
@@ -144,6 +187,46 @@ fn the_graph_with_add_ons_and_the_profiles_own_texts() {
     assert_golden("anima_add_ons", &draft_graph(&p, &add_ons, &d).unwrap());
 }
 
+/// It has the finish's own texts and settings before the person's words, and none of the quick ones;
+/// the negative text counts at its CFG.
+#[test] // spec: IMG-187, IMG-100, PFP-R13
+fn the_graph_of_a_finish() {
+    let files = installed_finish(&[(ADD_ONS[0], 0.8), (ADD_ONS[1], -0.25)]);
+    let d = draft("a red cube on a table", "a blue ball", &[7]);
+    let picture = PathBuf::from("a draft.png");
+    let (graph, inputs) = finish_graph(&finishing(), &files, &d, picture.clone()).unwrap();
+    assert_golden("anima_finish", &graph);
+    // The one file that is sent along goes to the node that loads it.
+    let [input] = &inputs[..] else {
+        panic!("{inputs:?}");
+    };
+    assert_eq!(input.path, picture);
+    assert_eq!(graph[&input.node]["class_type"], "LoadImage");
+    assert!(graph[&input.node]["inputs"][&input.input].is_string());
+}
+
+/// What only the caller can see to is a fault in the core, and no message has a text.
+#[test] // spec: IMG-187
+fn a_finish_makes_one_picture_with_a_profile_that_has_a_finish() {
+    let files = installed_finish(&[]);
+    let refused = |p: &ModelProfile, files: &Installed, seeds: &[u64]| {
+        let d = draft("a cube", "a ball", seeds);
+        let error = finish_graph(p, files, &d, PathBuf::new()).unwrap_err();
+        assert_eq!(error.code, codes::CORE_BUG.code, "{}", error.message);
+        assert!(!error.message.contains("cube") && !error.message.contains("ball"));
+        error.message
+    };
+    let p = finishing();
+    refused(&p, &files, &[]);
+    refused(&p, &files, &[7, 8]);
+    refused(&plain(4.5), &files, &[7]);
+    // The drafts' files alone have neither its model nor the upscaler.
+    assert!(refused(&p, &installed(&[]), &[7]).contains("`finish_model`"));
+    let mut other = p.clone();
+    other.adapter = "other".into();
+    assert!(refused(&other, &files, &[7]).contains("`other`"));
+}
+
 /// Panics unless `value` is what a node class takes as an input it describes as `spec`.
 fn assert_fits(place: &str, spec: &Value, value: &Value, graph: &Value, classes: &Value) {
     let Some(kind) = spec[0].as_str() else {
@@ -152,6 +235,11 @@ fn assert_fits(place: &str, spec: &Value, value: &Value, graph: &Value, classes:
         return;
     };
     match kind {
+        // A list as ComfyUI's newer classes describe one.
+        "COMBO" => {
+            let offered = spec[1]["options"].as_array().unwrap();
+            assert!(offered.contains(value), "{place}: {value} isn't offered");
+        }
         "INT" => assert!(value.is_u64(), "{place}: {value}"),
         "FLOAT" => assert!(value.is_f64(), "{place}: {value}"),
         "STRING" => assert!(value.is_string(), "{place}: {value}"),
@@ -172,11 +260,12 @@ fn assert_fits(place: &str, spec: &Value, value: &Value, graph: &Value, classes:
 #[test] // spec: IMG-099
 fn every_node_fits_its_class() {
     let classes = for_pictures(&ModelFiles {
-        diffusion_models: &[MODEL],
+        diffusion_models: &[MODEL, FINISH_MODEL],
         text_encoders: &[ENCODER],
         vae: &[VAE],
         loras: &ADD_ONS,
-        ..ModelFiles::default()
+        upscale_models: &[UPSCALER],
+        input: &["draft.png"],
     });
     let mut used = BTreeSet::new();
     for name in GOLDENS {
@@ -252,7 +341,7 @@ proptest! {
 #[test] // spec: IMG-099, IMG-140
 fn the_profiles_text_stands_before_the_persons() {
     let texts = |own: &str, given: &str| {
-        let texts = draft_texts(&profile(4.5, own, own), given, given);
+        let texts = draft_texts(&profile(4.5, own, own).draft, given, given);
         assert_eq!(texts.prompt, texts.negative, "both are joined alike");
         texts.prompt
     };
@@ -270,7 +359,7 @@ fn the_profiles_text_stands_before_the_persons() {
 fn at_a_cfg_of_1_or_less_there_is_no_negative_text() {
     for (cfg, negative) in [(0.0, ""), (1.0, ""), (1.01, "blurry, a blue ball")] {
         let p = profile(cfg, "a sketch", "blurry");
-        let texts = draft_texts(&p, "a cube", "a blue ball");
+        let texts = draft_texts(&p.draft, "a cube", "a blue ball");
         assert_eq!(texts.prompt, "a sketch, a cube");
         assert_eq!(texts.negative, negative, "at {cfg}");
         let graph = sent(&p, &installed(&[]), &draft("a cube", "a blue ball", &[7]));
