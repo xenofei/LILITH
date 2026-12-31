@@ -6,7 +6,7 @@
 //! are, listed as orphans, and the error says in which folder.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use lil_protocol::{ErrorBody, codes};
@@ -69,6 +69,9 @@ pub(super) struct Round {
     /// Each take's path in the workspace.
     pub(super) paths: Vec<String>,
     pub(super) plan: RecordPlan,
+    /// Where the pictures may be when the plan can't be applied: the run's folder, where the
+    /// Record step moves them first, and the staging folder.
+    pub(super) folders: Vec<WsPath>,
 }
 
 /// The run of `staged`, the pictures the job's prompt made. Its plan holds the asset's version
@@ -86,12 +89,15 @@ pub(super) async fn round(
     let Some(open) = &job.workspace else {
         return Err(bug("A picture job has no workspace.", job));
     };
-    let folder = staged.first().and_then(|f| f.path.parent());
-    let folder = folder.map(Path::to_path_buf);
+    let handle = staged.first().and_then(|f| handle_of(&f.path));
+    let in_staging = handle.as_ref().map(folder_of);
     match plan(job, open, engines, drawn, staged).await {
-        Ok(round) => Ok(round),
-        Err(error) => Err(match folder {
-            Some(folder) => kept_in(&open.store, folder, error).await,
+        Ok(mut round) => {
+            round.folders.extend(in_staging);
+            Ok(round)
+        }
+        Err(error) => Err(match handle {
+            Some(handle) => kept_in(&open.store, handle, error).await,
             None => error,
         }),
     }
@@ -155,10 +161,10 @@ async fn plan(
             trust: None,
         })
         .collect();
-    let folder = format!("{dir}/candidates/{run_id}/");
+    let folder = dir.join(&format!("candidates/{run_id}")).map_err(failed)?;
     let paths = staged
         .iter()
-        .map(|f| format!("{folder}{}", f.name))
+        .map(|f| format!("{folder}/{}", f.name))
         .collect();
     let run = NewRun {
         project,
@@ -173,12 +179,13 @@ async fn plan(
         progress: format!("made {made} picture(s) in {asset_id} as candidate run {run_id}"),
     };
     let (mut plan, refs) = plan_run(&open.ws.id, opened, run).map_err(failed)?;
-    say_where(&mut plan, asset_id, folder);
+    say_why(&mut plan, asset_id);
     Ok(Round {
         run_id,
         first_ref: refs.into_iter().next().unwrap_or_default(),
         paths,
         plan,
+        folders: vec![folder],
     })
 }
 
@@ -217,9 +224,11 @@ fn actor(value: &Value) -> Actor {
     }
 }
 
-/// Makes the refusal of an asset that takes no new run (blocked or deprecated meanwhile) say
-/// where the pictures are: the Record step moved them into `folder` before it asked the manifest.
-fn say_where(plan: &mut RecordPlan, asset_id: String, folder: String) {
+/// Makes the refusal of an asset that takes no new run (blocked or deprecated meanwhile) say so in
+/// plain words. Where the pictures are, the Record step's error says itself ([`JobDone::folders`]).
+///
+/// [`JobDone::folders`]: crate::jobs::JobDone::folders
+fn say_why(plan: &mut RecordPlan, asset_id: String) {
     let Some((_, edit)) = plan.commit.manifest.as_mut() else {
         return;
     };
@@ -230,7 +239,7 @@ fn say_where(plan: &mut RecordPlan, asset_id: String, folder: String) {
             (StoreError::InvalidTransition(_), Some(status)) => {
                 StoreError::InvalidTransition(format!(
                     "The asset `{asset_id}` is {status} now, so the new pictures were not added \
-                     to it. They were made, and are kept in this folder: `{folder}`"
+                     to it."
                 ))
             }
             (e, _) => e,
@@ -238,16 +247,26 @@ fn say_where(plan: &mut RecordPlan, asset_id: String, folder: String) {
     });
 }
 
-/// `error`, saying that the pictures stay in the staging folder `dir`. The handle is given back,
-/// so the folder is listed among the orphans from now on.
-async fn kept_in(store: &Arc<Store>, dir: PathBuf, mut error: ErrorBody) -> ErrorBody {
-    let id = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-    let id = id.unwrap_or_default();
+/// The staging handle that holds `file`.
+fn handle_of(file: &Path) -> Option<StagingHandle> {
+    let dir = file.parent()?.to_path_buf();
+    let id = dir.file_name()?.to_string_lossy().into_owned();
+    Some(StagingHandle { id, dir })
+}
+
+fn folder_of(handle: &StagingHandle) -> WsPath {
+    WsPath::from_disk(format!("{STAGING_DIR}/{}", handle.id))
+}
+
+/// `error`, saying that the pictures stay in the staging folder of `handle`. The handle is given
+/// back, so the folder is listed among the orphans from now on.
+async fn kept_in(store: &Arc<Store>, handle: StagingHandle, mut error: ErrorBody) -> ErrorBody {
     // A line of its own, its path last (Appendix M "App reports").
     error.message = format!(
-        "{}\nThe pictures were made, and are kept in this folder: `{STAGING_DIR}/{id}`",
-        error.message
+        "{}\nThe pictures were made, and are kept in this folder: `{}`",
+        error.message,
+        folder_of(&handle).as_str()
     );
-    store.let_go(StagingHandle { id, dir }).await;
+    store.let_go(handle).await;
     error
 }

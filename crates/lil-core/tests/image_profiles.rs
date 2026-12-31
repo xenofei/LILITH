@@ -162,6 +162,7 @@ impl JobHandler for Check {
                 record: None,
                 windows: Vec::new(),
                 stopped: None,
+                folders: Vec::new(),
             })
         })
     }

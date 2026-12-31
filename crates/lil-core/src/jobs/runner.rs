@@ -38,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use super::estimate::{self, Estimator};
+use super::kept;
 use super::pause::{PauseReason, RESTART_REASON};
 use super::queue::{self, Candidate};
 use super::record::{self, Change, Inserted, JobRow, LiveView, RunReport};
@@ -2389,8 +2390,11 @@ impl Shared {
                         crate::pipeline::merge_warnings(map, recorded.warnings);
                     }
                 }
-                Err(error) => {
+                Err(mut error) => {
                     tracing::warn!(job_id = %info.id, code = %error.code, "a job's Record step failed");
+                    if let Some(open) = info.scope.workspace() {
+                        kept::say_where(&open.store, done.folders, &mut error).await;
+                    }
                     if let Some(run) =
                         event_span::current().filter(|s| s.kind() == SpanKind::Consumer)
                     {

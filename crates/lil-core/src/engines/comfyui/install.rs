@@ -363,6 +363,7 @@ impl NodeInstallHandler {
                     record: None,
                     windows: Vec::new(),
                     stopped: None,
+                    folders: Vec::new(),
                 })
             }
             Ended::Exited(code) => Err(JobFailure::Final(trace(failed(

@@ -234,6 +234,7 @@ impl TestHandler {
             record,
             windows: Vec::new(),
             stopped: None,
+            folders: Vec::new(),
         })
     }
 }

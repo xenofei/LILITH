@@ -271,6 +271,7 @@ pub(super) async fn done(
         record: Some(round.plan),
         windows: run.done.windows,
         stopped: stopped.map(Box::new),
+        folders: round.folders,
     })
 }
 

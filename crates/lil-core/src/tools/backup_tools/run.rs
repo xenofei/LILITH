@@ -288,6 +288,7 @@ impl Backups {
             record: None,
             windows: Vec::new(),
             stopped: None,
+            folders: Vec::new(),
         })
     }
 

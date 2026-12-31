@@ -249,6 +249,7 @@ impl Attempt<'_> {
                 record: None,
                 windows,
                 stopped: None,
+                folders: Vec::new(),
             },
             files: staged.into_iter().map(|(_, output)| output).collect(),
             stopped: None,

@@ -97,6 +97,7 @@
 //! the next start's recovery marks it `interrupted` with its result, as after a crash).
 
 pub mod estimate;
+mod kept;
 pub mod pause;
 pub mod queue;
 pub mod record;
@@ -122,7 +123,7 @@ use serde::{Deserialize, Serialize};
 use crate::events::EventBus;
 use crate::pipeline::RecordPlan;
 use crate::state::StateDb;
-use crate::store::Writer;
+use crate::store::{Writer, WsPath};
 use crate::workspace::OpenWorkspace;
 
 pub use runner::{Jobs, RETRY_ACTION, cancelled_error};
@@ -873,6 +874,9 @@ pub struct JobDone {
     /// `job.cancelled` for a cancel. The runner ends the job as any other; the completions read
     /// it (its error is a failure's, and its time measured only a part of the work).
     pub stopped: Option<Box<ErrorBody>>,
+    /// The folders of the workspace that may hold the job's files when `record` can't be applied:
+    /// the error names the first one that does.
+    pub folders: Vec<WsPath>,
 }
 
 /// Why a job's attempt didn't work.

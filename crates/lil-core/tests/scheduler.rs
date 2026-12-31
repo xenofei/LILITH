@@ -110,6 +110,7 @@ impl JobHandler for Gates {
                 record: None,
                 windows: Vec::new(),
                 stopped: None,
+                folders: Vec::new(),
             })
         })
     }

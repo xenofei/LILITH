@@ -98,6 +98,7 @@ fn a_full_disk_at_the_record_keeps_the_pictures() {
     let run = runs.iter().find(|r| recorded != r.as_str()).unwrap();
     let asset = called["asset_id"].as_str().unwrap();
     let folder = format!("projects/demo/assets/{asset}/candidates/{run}");
+    assert_eq!(folder_in(&job["error"]), folder, "{job}");
     kept(&mut rig, &called, &folder, &[7, 8, 9]);
     assert_eq!(rig.prompts().len(), 2, "not again by itself");
     assert_eq!(recent(&mut rig.pipe, &called), ["store.disk_full"]);
@@ -138,6 +139,10 @@ fn an_asset_that_changed_takes_no_run() {
         assert_eq!(job["status"], "failed", "{change}: {job}");
         assert_eq!(job["error"]["code"], code, "{change}: {job}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), changed, "{change}");
+        if change != "broken" {
+            let said = job["error"]["message"].as_str().unwrap();
+            assert!(said.contains(&format!("` is {change} now")), "{said}");
+        }
         let folder = folder_in(&job["error"]);
         kept(&mut rig, &called, &folder, seeds);
         let recent = recent(&mut rig.pipe, &called);

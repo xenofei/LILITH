@@ -187,6 +187,7 @@ impl TestJobHandler {
             record: None,
             windows: Vec::new(),
             stopped: stopped.map(Box::new),
+            folders: Vec::new(),
         };
         if args.engine.is_some() {
             job.failpoint("jobs.after_post").map_err(io)?;
