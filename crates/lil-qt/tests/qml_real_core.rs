@@ -140,7 +140,7 @@ fn the_backups_panel_acknowledges_its_sheet_to_a_real_core() {
 }
 
 /// The real Generate panel against a real test-channel core and the stand-in for ComfyUI: requests
-/// that end, a new round, a cancel and a missing model file, and the core's answers beside the
+/// that end, a new round, a cancel, a missing model file and a finish, and the core's answers beside the
 /// shapes the kit's other tests use (`tst_real_core_generate.qml`).
 #[test] // spec: IMG-142, IMG-099
 #[ignore = "CTest's tst_real_core runs it: it needs the QML test runner that CMake builds"]
@@ -158,7 +158,7 @@ fn the_generate_panel_draws_with_a_real_core() {
         ],
         || pictures.answer(),
     );
-    assert_eq!(pictures.prompts().len(), 4, "one prompt for each request");
+    assert_eq!(pictures.prompts().len(), 7, "one prompt for each request");
 }
 
 /// Runs the QML file `qml_var` names in the runner, copied as `lil-image.exe` beside the test

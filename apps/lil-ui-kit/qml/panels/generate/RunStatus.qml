@@ -1,6 +1,7 @@
 // The Generate panel's last request (plan FP; Appendix H "Picture jobs"): what happened to it and
-// what to do next, in plain words, with ComfyUI's preview while it draws, Cancel from the click on,
-// and at the end Retry or "Open in Review". The panel sends the request; this follows its job.
+// what to do next, in plain words (runWords.js), with ComfyUI's preview while it draws, Cancel from
+// the click on, and at the end Retry, "Open in Review" or, for a request that made one picture,
+// "Finish this one". The panel sends the request; this follows its job.
 //
 //   sending               a request is on its way; it goes back to false when none was taken
 //   answered(id, count)   the request became the job `id`: it is followed, and cancelled when Cancel
@@ -17,10 +18,14 @@
 // the node's id: Call.pictureOf). A panel opened in the middle doesn't know how many were asked for,
 // and ComfyUI may serve pictures without any progress: then it says "Drawing". An attempt that
 // starts over counts from the start.
+//
+// "Finish this one" sends `image.finish` for that picture, and its job is followed as any other.
 import QtQuick
 import Lilith.UiKit
-import "../jobs/PausedText.js" as PausedText
+import "../../core/BatchWords.js" as BatchWords
+import "../../core/ErrorWords.js" as ErrorWords
 import "generateCall.js" as Call
+import "runWords.js" as RunWords
 
 Column {
     id: root
@@ -29,6 +34,8 @@ Column {
     property bool sending: false
     // The model's files are checked before its first picture (`unchecked`).
     property bool firstCheck: false
+    // Whether a picture of the job's model can be finished (FinishState.js).
+    property var finishState: ({shown: false, on: false, why: "", check: false})
 
     readonly property alias jobId: priv.jobId
     // The job as the core last gave it, or null.
@@ -44,6 +51,7 @@ Column {
     readonly property alias retryButton: retryButton
     readonly property alias openButton: openButton
     readonly property alias cancelButton: cancelButton
+    readonly property alias finishButton: finishButton
     readonly property alias slowLine: slowLine
     readonly property alias preview: preview
     readonly property string title: priv.words[0]
@@ -55,6 +63,10 @@ Column {
     // The job was sent again as `job`, a JobSummary.
     signal retried(var job)
     signal openAsked()
+    // Its picture is being finished: `answer` is `image.finish`'s {job_id, project, asset_id, profile}.
+    signal finishing(var answer)
+    // `image.finish` was refused with `error`.
+    signal finishRefused(var error)
     // A button that had the keyboard is gone.
     signal focusFreed()
 
@@ -72,6 +84,7 @@ Column {
         priv.slow = false
         priv.problem = ""
         priv.cancelling = false
+        priv.finishOut = false
         if (priv.subscription)
             priv.subscription.unsubscribe()
         priv.subscription = id !== "" ? CoreCall.subscribe(core, "job:" + id, root, (kind, seq, data) => priv.event(kind, data)) : null
@@ -141,6 +154,37 @@ Column {
         })
     }
 
+    function finish() {
+        const id = jobId
+        priv.finishOut = true
+        priv.problem = ""
+        CoreCall.call(core, "image.finish", {ref: String(result.ref)}, {
+            owner: root,
+            ok: r => {
+                const answer = r.structured || {}
+                // Another request took its place meanwhile.
+                if (id !== root.jobId) {
+                    priv.addEarlier(String(answer.job_id))
+                    return
+                }
+                root.follow(String(answer.job_id), 1)
+                root.finishing(answer)
+            },
+            error: e => {
+                if (id === root.jobId) {
+                    priv.finishOut = false
+                    const sent = BatchWords.outcome(e, priv.shown)
+                    priv.problem = sent.kind === "unknown"
+                                   ? "The connection was lost before an answer came, so the picture may be on its way. "
+                                     + "Look in the Jobs panel before you press again."
+                                   : "It wasn't finished: "
+                                     + (sent.kind === "unsent" ? sent.why + "." : ErrorWords.words(e.message, priv.shown))
+                }
+                root.finishRefused(e)
+            }
+        })
+    }
+
     // The answer is slow in coming (CoreCall's `slow`).
     function answerIsSlow() {
         slowLine.shown = true
@@ -169,24 +213,14 @@ Column {
         property bool cancelSent: false
         property bool cancelling: false
         property bool retrying: false
-        // Why the last Cancel or Retry didn't go through.
+        property bool finishOut: false
+        // Why the last Cancel, Retry or "Finish this one" didn't go through.
         property string problem
         // The earlier jobs that aren't over: [{id, subscription}].
         property var earlier: []
 
         function shown(text, max) {
             return root.core ? root.core.shownText(String(text || ""), max) : ""
-        }
-
-        // An error's words before what to do next, cut at about 400 characters. The last of several
-        // lines stays whole, on a line of its own: it names the folder that pictures are kept in when
-        // they were made and couldn't be added.
-        function errorWords(text) {
-            const lines = String(text || "").trim().split(/\r?\n/)
-            const last = shown(lines.pop(), 400)
-            if (lines.length === 0)
-                return last !== "" ? last + " " : ""
-            return shown(lines.join(" "), Math.max(100, 400 - last.length)) + "\n" + last + "\n"
         }
 
         function event(kind, data) {
@@ -258,116 +292,12 @@ Column {
         readonly property bool retryable: !!job && job.status === "failed" && !(job.error && job.error.retry === "never")
 
         // What happened, and what to do next: [title, hint].
-        readonly property var words: {
-            if (root.sending)
-                return cancelSent ? ["Cancelling your request.", ""] : ["Sending your request.", ""]
-            if (jobId === "")
-                return ["", ""]
-            if (lost)
-                return lost.code === "job.unknown"
-                       ? ["This request isn't known any more.",
-                          "If it made pictures, they are in the Asset browser. You can send a new request at any time."]
-                       : ["Your last request can't be read: " + shown(lost.message, 300), "You can send a new request at any time."]
-            // `over` still tells of the last request for a moment when a new one takes its place.
-            if (job && root.over)
-                return ended(job)
-            if (!root.connected)
-                return ["LILITH's core is away.",
-                        "Your request goes on if it can, and it shows here again as soon as the core is back."]
-            if (cancelling || (job && job.substatus === "cancelling"))
-                return ["Stopping.", "Pictures that are already finished are kept."]
-            if (!job)
-                return ["Looking for your last request.", ""]
-            return job.status === "queued" ? waiting(job) : running(job)
-        }
-
-        function waiting(j) {
-            const reasons = j.pause_reasons || []
-            if (j.substatus === "queue_paused" || reasons.length > 0) {
-                const alone = reasons.length === 1 && reasons[0] === "fullscreen"
-                return [reasons.indexOf("restart") >= 0 ? "Held after a restart." : PausedText.label(reasons, root.core) + ".",
-                        alone ? "It goes on by itself when no program fills the screen any more."
-                              : "Resume the queue in the Jobs panel, and your pictures are drawn."]
-            }
-            if (j.substatus === "waiting_for_vram")
-                return ["Waiting for free memory on the graphics card.",
-                        "It starts by itself. Closing other programs that use the graphics card helps."]
-            if (j.waiting_for_earlier_prompt || j.substatus === "queued_in_engine")
-                return ["Waiting for its turn in ComfyUI.", "It starts by itself."]
-            if (j.substatus === "submitting")
-                return starting()
-            return ["Waiting behind other work.", "It starts by itself. The Jobs panel shows what comes before it."]
-        }
-
-        function starting() {
-            return root.firstCheck
-                   ? ["Checking the model's files.",
-                      "This is done once, before the first picture with this model. It can take a few minutes."]
-                   : ["Getting ready to draw.",
-                      "ComfyUI, the program that draws the pictures, may have to start first. That can take a minute."]
-        }
-
-        function running(j) {
-            const retry = /^retrying_(\d+)_of_(\d+)$/.exec(j.substatus || "")
-            if (retry)
-                return ["Something went wrong, so it is tried again (" + retry[1] + " of " + retry[2] + ").",
-                        "You don't have to do anything."]
-            if (j.substatus === "ingesting")
-                return ["Saving the pictures.", ""]
-            if (j.substatus === "interrupted_unknown")
-                return ["Nobody can tell whether this request was finished.",
-                        "Press Cancel to clear it, and look for its pictures in the Asset browser."]
-            if (j.status !== "running" || j.substatus !== "executing")
-                return ["This request is “" + shown(j.substatus || j.status, 60) + "”, which this version doesn't know.",
-                        "The Jobs panel shows more about it."]
-            const hint = quiet ? "ComfyUI hasn't said anything for a while. It may still be working: you can wait, or press Cancel."
-                       : slow ? "This is taking longer than usual." : ""
-            if (pictures.length > 0 && count > 0)
-                return ["Picture " + Math.min(pictures.length, count) + " of " + count, hint]
-            if (pictures.length === 0 && root.firstCheck && !j.phase && !j.progress)
-                return starting()
-            if (pictures.length === 0 && j.phase === "loading_models")
-                return ["Loading the model.", hint || "The first request after a start takes the longest."]
-            return ["Drawing", hint]
-        }
-
-        function pictureCount(n) {
-            return n === 1 ? "1 picture" : n + " pictures"
-        }
-
-        function ended(j) {
-            if (j.status === "cancelled")
-                return ["Cancelled. No picture was made.", "Press Generate to start again."]
-            if (j.status === "succeeded") {
-                const r = root.result
-                if (!r)
-                    return ["Done.", "The pictures are in the Asset browser."]
-                if (!r.stopped)
-                    return ["Done: " + pictureCount(r.made) + ".", "Open them in Review to choose the ones you like."]
-                const e = r.stopped.error
-                return ["Stopped early: " + r.made + " of " + pictureCount(r.requested) + (r.made === 1 ? " is" : " are") + " finished.",
-                        (r.stopped.why === "cancelled" ? "You cancelled the rest."
-                         : "Then it failed" + (e && e.message ? ": " + shown(e.message, 300) : "."))
-                        + " What is finished is kept: open it in Review."]
-            }
-            const e = j.error || {}
-            const said = errorWords(e.message)
-            // Not "made": they may have been, and only couldn't be added.
-            if (!retryable)
-                return ["It failed, so no picture was added.", said + "Press Generate to send a new request."]
-            const comfy = e.code === "comfyui.unreachable" || e.code === "engine.exited"
-            if (j.substatus === "interrupted")
-                return [(comfy ? "ComfyUI" : "LILITH") + " stopped before the pictures were finished.",
-                        said + "Press Retry to draw them again."]
-            if (comfy)
-                return ["ComfyUI can't be used right now, so no picture was made.",
-                        said + "Then press Retry: LILITH starts ComfyUI itself when it isn't running."]
-            if (e.code === "model.missing")
-                return ["A file of the model is missing, so no picture was made.",
-                        said + "Press Retry when it is there."]
-            return ["It failed, so no picture was added.",
-                    said + (e.fix && e.fix.user_hint ? shown(e.fix.user_hint, 300) + " " : "") + "Press Retry to try again."]
-        }
+        readonly property var words: RunWords.words({
+            core: root.core, connected: root.connected, sending: root.sending, cancelSent: cancelSent, jobId: jobId,
+            job: job, over: root.over, lost: lost, cancelling: cancelling, count: count, named: pictures.length,
+            quiet: quiet, slow: slow, retryable: retryable,
+            firstCheck: job && job.kind === "image.finish" ? root.finishState.check : root.firstCheck
+        })
     }
 
     spacing: Theme.spacing / 2
@@ -452,6 +382,18 @@ Column {
             text: "Open in Review"
             onClicked: root.openAsked()
             onVisibleChanged: if (!visible && focus) root.focusFreed()
+        }
+
+        ReasonButton {
+            id: finishButton
+            visible: openButton.visible && !!root.job && root.job.kind === "image.generate" && !!root.result && root.result.made === 1
+                     && root.finishState.shown
+            core: root.core
+            on: root.finishState.on && !priv.finishOut
+            why: priv.finishOut ? "" : priv.shown(root.finishState.why, 600)
+            text: priv.finishOut ? "Finishing…" : "Finish this one"
+            onClicked: root.finish()
+            onKeyboardLost: root.focusFreed()
         }
 
         LButton {

@@ -86,6 +86,16 @@ TestCase {
             for (const node of ["101", "201"])
                 core.emit("job:job_1", "event", Shapes.jobProgressAt(node, 3, 10))
         }
+        const fileMissing = Shapes.filesMissing([Shapes.missingFile("example_finish_v3.safetensors", 4182230672, "diffusion_models")])
+        const pressFinish = (core, panel) => {
+            panel.status.finishButton.button.click()
+            return core.calls.filter(c => c.name === "image.finish" && c.id in core._open)[0]
+        }
+        const finishing = (core, panel, job) => {
+            ends(Shapes.imageJobDone("job_1", ref, 1, 1))(core, panel)
+            core.respond(pressFinish(core, panel).id, Shapes.imageFinishing("job_2", "img_job_1"))
+            core.emit("job:job_2", "event", Shapes.jobStatusEvent(Shapes.finishJob(job)))
+        }
         const other = Shapes.imageProfile({id: "other", name: "Other", is_default: false, uses_negative: true,
                                            best_for: ["places", "objects"],
                                            add_ons: [Shapes.imageAddOn()]})
@@ -132,6 +142,18 @@ TestCase {
                     stopped: {why: "failed", error: Shapes.errorBody("comfyui.execution_failed", "ComfyUI reported a fault while it drew.")}}))},
                 {act: ends(Shapes.imageJob("job_1", "cancelled"))},
                 {act: ends(Shapes.imageJobFailed("job_1", "comfyui.unreachable", "ComfyUI stopped answering.", {substatus: "interrupted"}))}],
+            // One picture that can be finished, one that can't yet (its tip shows), a refusal, a finish
+            // under way and one that is done.
+            finish: [
+                {act: ends(Shapes.imageJobDone("job_1", ref, 1, 1))},
+                {profile: {finish: fileMissing}, act: ends(Shapes.imageJobDone("job_1", ref, 1, 1)),
+                 last: panel => panel.status.finishButton.forceActiveFocus(Qt.TabFocusReason)},
+                {act: (core, panel) => {
+                    ends(Shapes.imageJobDone("job_1", ref, 1, 1))(core, panel)
+                    core.respond(pressFinish(core, panel).id, Shapes.refusal("model.missing", fileMissing.why))
+                }},
+                {act: (core, panel) => finishing(core, panel, Shapes.imageJob("job_2", "running", {phase: "sampling"}))},
+                {act: (core, panel) => finishing(core, panel, Shapes.imageJobDone("job_2", ref, 1, 1))}],
             other: [
                 {act: ends(Shapes.imageJobFailed("job_1", "comfyui.execution_failed", "ComfyUI reported a fault."))},
                 {act: (core, panel) => { send(core, panel, "job_1"); core.emit("job:job_1", "snapshot", Shapes.jobGone("job_1")) }},
@@ -166,7 +188,7 @@ TestCase {
 
     function test_every_state_data() {
         const rows = []
-        for (const group of ["model", "refused", "waiting", "drawing", "ended", "other"]) {
+        for (const group of ["model", "refused", "waiting", "drawing", "ended", "finish", "other"]) {
             rows.push({tag: group + "-usual", group: group, panelWidth: 380, longer: false, height: 860})
             rows.push({tag: group + "-longer", group: group, panelWidth: 380, longer: true, height: 960})
             rows.push({tag: group + "-narrow", group: group, panelWidth: 220, longer: true, height: 1300})
@@ -193,6 +215,13 @@ TestCase {
             wait(50)
             if (row.longer)
                 lengthenAll(panel)
+        }
+        const shows = list.findIndex(s => s.last)
+        if (shows >= 0) {
+            sheet.requestActivate()
+            tryVerify(() => sheet.active, 3000)
+            list[shows].last(sheet.row.children[shows])
+            wait(600)
         }
         save(sheet, row.tag)
     }

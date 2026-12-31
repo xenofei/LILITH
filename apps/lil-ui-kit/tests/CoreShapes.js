@@ -1176,7 +1176,7 @@ function imageProfile(over) {
                           min_side: 512, max_side: 2048, uses_negative: false, add_ons: [],
                           licence: {name: "Test licence", url: "https://example.com/licence", note: "A note.",
                                     flags: ["non_commercial"], read: "2026-12-01"},
-                          state: "installed", missing: []}, over || {})
+                          state: "installed", missing: [], finish: {state: "installed", missing: []}}, over || {})
 }
 
 // An add-on of a model.
@@ -1240,6 +1240,24 @@ function imageJobFailed(id, code, message, over) {
     if (e.retry !== "never")
         Object.assign(e, {retry: "after_resolve", fix: {ui_action: {id: "retry_job", label: "Retry the job"}}})
     return imageJob(id, "failed", Object.assign({error: e}, over || {}))
+}
+
+// `image.finish`'s answer.
+function imageFinishing(jobId, assetId, over) {
+    return tool(Object.assign({job_id: jobId, project: "sketchbook", asset_id: assetId, profile: "anima"}, over || {}))
+}
+
+// An `image.finish` job's summary, from any `image.generate` one: a finish is recorded as a round of
+// one picture.
+function finishJob(job) {
+    return Object.assign({}, job, {kind: "image.finish"})
+}
+
+// What a run's recipe says of how it was made (image/recipe.rs), the parts the kit reads and the
+// prompt, which it never shows. `pass`: "draft" or "finish".
+function pictureRecipe(pass, profile) {
+    return {source: pass === "finish" ? "image.finish" : "image.generate", pass: pass, prompt: "a red cube on a table",
+            profile: {id: profile || "anima", hash: "a".repeat(64)}}
 }
 
 // A progress event of the engine's, which names the node it is at.

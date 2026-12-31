@@ -26,10 +26,25 @@ const FILES: [(&str, &str, &str, &[u8]); 3] = [
     ),
     ("vae", "vae", "pixels.safetensors", b"the vae"),
 ];
+/// The files of its finish.
+const FINISH_FILES: [(&str, &str, &str, &[u8]); 2] = [
+    (
+        "finish_model",
+        "diffusion_models",
+        "fine.safetensors",
+        b"the finish model",
+    ),
+    (
+        "upscaler",
+        "upscale_models",
+        "larger.safetensors",
+        b"the upscaler",
+    ),
+];
 /// Its add-on.
 const ADD_ON: (&str, &[u8]) = ("lines.safetensors", b"the add-on");
 /// How many of the panel's requests wait after their first picture.
-const REQUESTS: usize = 3;
+const REQUESTS: usize = 5;
 
 /// The stand-in, and the folder in which the QML asks for its waits to end.
 pub struct Pictures {
@@ -43,17 +58,19 @@ impl Pictures {
     pub fn new(env: &TestEnv, ws: &Path) -> Pictures {
         let fake = FakeComfy::start();
         let models = fake.root().join("models");
-        for (_, folder, name, content) in FILES {
+        for (_, folder, name, content) in FILES.into_iter().chain(FINISH_FILES) {
             write_file(&models.join(folder).join(name), content);
         }
         write_file(&models.join("loras").join(ADD_ON.0), ADD_ON.1);
         fake.set_argv(&[&fake.root().join("main.py").display().to_string()]);
         let [model, words, pixels] = FILES.map(|(_, _, name, _)| name);
+        let [finish_model, upscaler] = FINISH_FILES.map(|(_, _, name, _)| name);
         fake.set_object_info(for_pictures(&ModelFiles {
-            diffusion_models: &[model],
+            diffusion_models: &[model, finish_model],
             text_encoders: &[words],
             vae: &[pixels],
             loras: &[ADD_ON.0],
+            upscale_models: &[upscaler],
             ..ModelFiles::default()
         }));
         for _ in 0..REQUESTS {
@@ -120,15 +137,22 @@ impl Pictures {
 
 /// The profile's data, with something in every list that `image.profiles` shows.
 fn profile() -> Value {
+    let file = |(role, folder, name, content): (&str, &str, &str, &[u8])| {
+        json!({"role": role, "folder": folder, "name": name, "size": content.len(),
+               "sha256": sha256_bytes(content)})
+    };
     json!({
         "adapter": "anima",
         "dialect": "anima",
         "best_for": ["tests"],
-        "files": FILES.map(|(role, folder, name, content)| {
-            json!({"role": role, "folder": folder, "name": name, "size": content.len(),
-                   "sha256": sha256_bytes(content)})
-        }),
+        "files": FILES.map(file),
         "draft": {"steps": 8, "cfg": 4.0, "sampler": "euler", "scheduler": "simple"},
+        "finish": {
+            "files": FINISH_FILES.map(file),
+            "pass": {"steps": 12, "cfg": 4.5, "sampler": "euler", "scheduler": "simple"},
+            "scale": 1.5,
+            "denoise": 0.35,
+        },
         "size": {"multiple": 16, "min_side": 512, "max_side": 1536, "presets": [[512, 768]]},
         "loras": true,
         "add_ons": [{"sha256": sha256_bytes(ADD_ON.1), "size": ADD_ON.1.len(), "name": ADD_ON.0,

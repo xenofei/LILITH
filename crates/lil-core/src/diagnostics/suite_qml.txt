@@ -22,11 +22,14 @@ apps/lil-ui-kit/qml/controls/LStars.qml
 apps/lil-ui-kit/qml/controls/LTabs.qml
 apps/lil-ui-kit/qml/controls/LTextField.qml
 apps/lil-ui-kit/qml/controls/LToggle.qml
+apps/lil-ui-kit/qml/controls/ReasonButton.qml
 apps/lil-ui-kit/qml/controls/SlowWaitLine.qml
 apps/lil-ui-kit/qml/core/BatchWords.js
 apps/lil-ui-kit/qml/core/CopyOut.qml
 apps/lil-ui-kit/qml/core/CoreCall.js
 apps/lil-ui-kit/qml/core/CoreGate.js
+apps/lil-ui-kit/qml/core/ErrorWords.js
+apps/lil-ui-kit/qml/core/FinishState.js
 apps/lil-ui-kit/qml/core/NotePins.qml
 apps/lil-ui-kit/qml/core/NoteRows.js
 apps/lil-ui-kit/qml/core/NoteWords.js
@@ -112,6 +115,7 @@ apps/lil-ui-kit/qml/panels/generate/RunStatus.qml
 apps/lil-ui-kit/qml/panels/generate/SeedField.qml
 apps/lil-ui-kit/qml/panels/generate/SizeField.qml
 apps/lil-ui-kit/qml/panels/generate/generateCall.js
+apps/lil-ui-kit/qml/panels/generate/runWords.js
 apps/lil-ui-kit/qml/panels/hardware/AlertsStrip.qml
 apps/lil-ui-kit/qml/panels/hardware/ChartTile.qml
 apps/lil-ui-kit/qml/panels/hardware/EnergyTable.qml

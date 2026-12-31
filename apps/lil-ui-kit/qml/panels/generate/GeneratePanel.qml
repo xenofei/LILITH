@@ -21,6 +21,7 @@
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/FinishState.js" as FinishState
 import "../../core/Refs.js" as Refs
 import "../inspector/InspectorScroll.js" as Scroll
 import "generateCall.js" as Call
@@ -118,6 +119,7 @@ FocusScope {
                 root._sendCall = null
                 root.last = {job_id: String(s.job_id), project: String(s.project), asset_id: String(s.asset_id)}
                 root._seeds = {job: root.last.job_id, seeds: s.seeds || []}
+                root._drawnWith = String(s.profile || "")
                 status.answered(root.last.job_id, (s.seeds || []).length)
                 root.flushState()
             },
@@ -147,6 +149,10 @@ FocusScope {
     property var _seeds: ({job: "", seeds: []})
     // Only when every picture was made: then take n drew with the nth seed.
     readonly property var lastSeeds: status.result && !status.result.stopped && _seeds.job === status.jobId ? _seeds.seeds : []
+
+    // The model of the last request that this panel sent. A job found again after a restart doesn't
+    // tell its own, so its picture counts as the chosen model's: the core decides by its recipe.
+    property string _drawnWith
 
     function _openInReview() {
         const r = status.result
@@ -424,6 +430,8 @@ FocusScope {
                 width: parent.width
                 core: root.core
                 firstCheck: !!root.profile && root.profile.state === "unchecked"
+                finishState: FinishState.of(profilesRead.result ? root.profiles : null,
+                                            root._drawnWith || (root.profile ? root.profile.id : ""))
                 onWaitStopped: {
                     if (root._sendCall)
                         root._sendCall.cancel()
@@ -435,6 +443,16 @@ FocusScope {
                 onRetried: job => {
                     root.last = Object.assign({}, root.last, {job_id: job.job_id})
                     root.flushState()
+                }
+                onFinishing: answer => {
+                    // The seeds are still those of the last picture.
+                    root._seeds = {job: String(answer.job_id), seeds: root._seeds.seeds}
+                    root.last = {job_id: String(answer.job_id), project: String(answer.project), asset_id: String(answer.asset_id)}
+                    root.flushState()
+                }
+                onFinishRefused: error => {
+                    if (error.code === "model.missing")
+                        profilesRead.request()
                 }
                 onOpenAsked: root._openInReview()
                 onFocusFreed: Qt.callLater(root._refocus)

@@ -4,8 +4,8 @@
 // ComfyUI is lil-testkit's stand-in: LIL_QML_COMFY is its folder. The library holds a small model in
 // the shipped one's place, and a broken one.
 //
-// The stand-in keeps each of the panel's prompts waiting once its first picture is saved. It goes on
-// when a folder is made in LIL_QML_COMFY_ASK (`goOn`), so nothing here waits for a time.
+// The stand-in keeps each of the panel's prompts, a finish's too, waiting once its first picture is
+// saved. It goes on when a folder is made in LIL_QML_COMFY_ASK (`goOn`), so nothing here waits for a time.
 //
 // The tests are one story in the order of their numbers: each finds the panel as the one before it left
 // it. The last one compares the core's answers with the shapes that every other test of the kit uses
@@ -174,6 +174,25 @@ TestCase {
         compare([line("missingFile"), panel.blocked], ["", ""])
     }
 
+    function test_5_one_picture_is_finished_from_the_panel() { // spec: IMG-142, APP-112
+        panel.countBox.currentIndex = 0
+        panel.generateButton.click()
+        says("runTitle", "Picture 1 of 1")
+        goOn("on")
+        says("runTitle", "Done: 1 picture.")
+        const draft = {asset: panel.last.asset_id, run: panel.status.result.run_id}
+        const button = panel.status.finishButton
+        tryVerify(() => button.visible && button.button.enabled, 30000, "it can be finished: " + button.why)
+        button.button.click()
+        says("runTitle", "Finishing the picture.")
+        goOn("on")
+        says("runTitle", "Done: the picture is finished.")
+        compare(panel.last.asset_id, draft.asset)
+        verify(panel.status.result.run_id !== draft.run, "a round of its own")
+        verify(!button.visible, "a finished picture isn't finished again")
+        opensInReview()
+    }
+
     // ---- the shapes -----------------------------------------------------------------------------
 
     // A tool's answer.
@@ -204,7 +223,7 @@ TestCase {
         compare(JSON.stringify(made(real)), JSON.stringify(made(built)), what)
     }
 
-    function test_5_the_kits_shapes_are_the_cores() { // spec: IMG-099, IMG-142
+    function test_6_the_kits_shapes_are_the_cores() { // spec: IMG-099, IMG-142
         const add = {best_for: ["tests"], add_ons: [Shapes.imageAddOn()]}
         const profiles = coreCall("image.profiles", {})
         const usable = Shapes.imageProfiles([Shapes.imageProfile(add)], [Shapes.refusedProfile("broken", "Broken test model")])
@@ -222,6 +241,18 @@ TestCase {
         sameShape(job.result, done, "a job that is done")
         sameShape(stoppedResult, Shapes.imageJobDone("j", ref, 1, 3, {stopped: {why: "cancelled"}}).result,
                   "a job that was stopped early")
+        const finishing = coreCall("image.finish", {ref: job.result.structured.ref})
+        sameShape(finishing.structured, Shapes.imageFinishing("j", "a").structured, "image.finish")
+        const finished = coreCall("job.wait", {job_id: finishing.structured.job_id}).structured.job
+        compare([finished.status, finished.kind], ["succeeded", Shapes.finishJob({}).kind], JSON.stringify(finished.error))
+        sameShape(finished.result, Shapes.imageJobDone("j", ref, 1, 1).result, "a finish that is done")
+        const runs = coreCall("asset.get", {project: "gallery", asset_id: sent.structured.asset_id}).structured.candidate_runs
+        for (const [run, pass] of [[job.result.structured.run_id, "draft"], [finished.result.structured.run_id, "finish"]]) {
+            const recipe = runs.find(r => r.run_id === run).recipe
+            const built = Shapes.pictureRecipe(pass)
+            compare([recipe.source, recipe.pass, recipe.profile.id, typeof recipe.prompt],
+                    [built.source, built.pass, built.profile.id, "string"], pass)
+        }
         // The paths and the refs are built alike too.
         const plain = text => String(text).replace(/r_\d{8}_\d{4}(_\w+)?(?=[/_])/g, "RUN").replace(/\/\/[0-9a-f]{16}\//, "//WS/")
         for (const [real, built] of [[job.result.structured.files, done.structured.files],

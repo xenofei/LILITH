@@ -421,6 +421,57 @@ TestCase {
             verify(!new RegExp("\\b" + word, "i").test(row.title + " " + row.hint), "no " + word + " in plain words")
     }
 
+    function test_the_words_of_a_finish_data() {
+        const q = (sub, over) => Shapes.imageJob("job_2", "queued", Object.assign({substatus: sub}, over || {}))
+        const r = (sub, over) => Shapes.imageJob("job_2", "running", Object.assign({substatus: sub}, over || {}))
+        const failed = (code, message, over) => Shapes.imageJobFailed("job_2", code, message, over)
+        const keptIn = "The pictures were made, and are kept in this folder: `.lilith/staging/st_0123456789abcdef`"
+        return [
+            {tag: "paused by you", job: q("queue_paused", {pause_reasons: ["manual"]}), title: "Paused by you.",
+             hint: "Resume the queue in the Jobs panel, and your picture is finished.", cancel: true},
+            {tag: "starting", job: q("submitting"), title: "Getting ready to finish the picture.",
+             hint: "ComfyUI, the program that draws the pictures, may have to start first. That can take a minute.", cancel: true},
+            {tag: "checking the files", job: q("submitting"), unchecked: true, title: "Checking the model's files.",
+             hint: "This is done once, before it finishes its first picture. It can take a few minutes.", cancel: true},
+            {tag: "finishing", job: r("executing", {phase: "sampling"}), title: "Finishing the picture.", hint: "", cancel: true},
+            {tag: "its node is named", job: r("executing", {phase: "sampling", progress: {value: 3, max: 20, node: "102"}}),
+             title: "Finishing the picture.", hint: "", cancel: true},
+            {tag: "saving", job: r("ingesting"), title: "Saving the picture.", hint: "", cancel: true},
+            {tag: "stopping", job: r("cancelling"), title: "Stopping.", hint: "The draft is kept.", cancel: true},
+            {tag: "done", job: Shapes.imageJobDone("job_2", ref, 1, 1), title: "Done: the picture is finished.",
+             hint: "Open it in Review. It is a round of its own, beside its draft.", open: true},
+            {tag: "cancelled", job: Shapes.imageJob("job_2", "cancelled"), title: "Cancelled. The picture wasn't finished.",
+             hint: "The draft is still in Review."},
+            {tag: "ComfyUI stopped", retry: true, title: "ComfyUI stopped before the picture was finished.",
+             job: failed("comfyui.unreachable", "ComfyUI stopped answering.", {substatus: "interrupted"}),
+             hint: "ComfyUI stopped answering. Press Retry to try again."},
+            {tag: "another ComfyUI", retry: true, title: "ComfyUI can't be used right now, so the picture wasn't finished.",
+             job: failed("comfyui.unreachable", Shapes.elsewhere),
+             hint: Shapes.elsewhere + " Then press Retry: LILITH starts ComfyUI itself when it isn't running."},
+            {tag: "a file went missing", retry: true, title: "A file of the model is missing, so the picture wasn't finished.",
+             job: failed("model.missing", "A model file is missing. Put it there and try again."),
+             hint: "A model file is missing. Put it there and try again. Press Retry when it is there."},
+            {tag: "not recorded", retry: true, title: "It failed, so the picture wasn't finished.",
+             job: failed("store.io", "The manifest can't be written.\n" + keptIn),
+             hint: "The manifest can't be written.\n" + keptIn + "\nPress Retry to try again."},
+            {tag: "failed for good", title: "It failed, so the picture wasn't finished.", job: failed("core.bug", "Something broke."),
+             hint: "Something broke."}
+        ]
+    }
+
+    function test_the_words_of_a_finish(row) { // spec: IMG-142, APP-156
+        const t = make({profiles: [Shapes.imageProfile(row.unchecked ? {finish: {state: "unchecked", missing: []}} : {})]})
+        one(t)
+        finish(t)
+        status(t, Shapes.finishJob(row.job))
+        compare(lineOf(t.panel, "runTitle"), row.title)
+        compare(lineOf(t.panel, "runHint"), row.hint)
+        compare(t.panel.status.cancelButton.visible, !!row.cancel)
+        compare(t.panel.status.openButton.visible, !!row.open)
+        compare(t.panel.status.retryButton.visible, !!row.retry)
+        verify(!t.panel.status.finishButton.visible, "a finished picture isn't finished again")
+    }
+
     // "Picture 2 of 4" counts the different pictures that progress named, whatever their order.
     function test_the_pictures_are_counted_by_what_progress_names() { // spec: IMG-142
         const t = make()
@@ -604,6 +655,123 @@ TestCase {
         status(t, Shapes.imageJobDone("job_1", ref, 4, 4))
         t.panel.status.openButton.click()
         compare(t.shell.asked, [{id: "review", method: "showView", arg: {ref: ref, view: "grid", run: "r_20261230_0901"}, focus: true}])
+    }
+
+    // A request that made one picture, `job_1`.
+    function one(t) {
+        run(t, "job_1", [11])
+        status(t, Shapes.imageJobDone("job_1", ref, 1, 1))
+    }
+
+    // Presses "Finish this one", which becomes `job_2`.
+    function finish(t) {
+        t.panel.status.finishButton.button.click()
+        const sent = open_(t.core, "image.finish")
+        compare(sent.length, 1, "one picture is to be finished")
+        compare(sent[0].args, {ref: ref + "@candidate/r_20261230_0901/r_20261230_0901_1.png"})
+        t.core.respond(sent[0].id, Shapes.imageFinishing("job_2", "img_job_1"))
+        compare(t.panel.status.jobId, "job_2")
+    }
+
+    function test_when_a_picture_can_be_finished_data() {
+        const missing = Shapes.filesMissing([Shapes.missingFile("example_finish.safetensors", 4182230672, "diffusion_models")])
+        return [
+            {tag: "one picture", there: true, on: true},
+            {tag: "never checked", finish: {state: "unchecked", missing: []}, there: true, on: true},
+            {tag: "one of four, stopped", requested: 4, over: {stopped: {why: "cancelled"}}, there: true, on: true},
+            {tag: "two pictures", made: 2, requested: 2},
+            {tag: "a model without a finish", finish: null},
+            {tag: "a file missing", finish: missing, there: true, why: missing.why},
+            {tag: "another ComfyUI", finish: {state: "unknown", why: Shapes.elsewhere, missing: []}, there: true, why: Shapes.elsewhere}
+        ]
+    }
+
+    function test_when_a_picture_can_be_finished(row) { // spec: IMG-099, IMG-142, APP-156
+        const t = make({profiles: [Shapes.imageProfile("finish" in row ? {finish: row.finish} : {})]})
+        const made = row.made || 1
+        run(t, "job_1", [11, 22, 33, 44].slice(0, row.requested || made))
+        const button = t.panel.status.finishButton
+        verify(!button.visible, "not before it is done")
+        status(t, Shapes.imageJobDone("job_1", ref, made, row.requested || made, row.over))
+        compare([button.visible, button.visible && button.button.enabled], [!!row.there, !!row.on])
+        compare(button.why, row.why || "")
+        compare(walk.report(t.panel), [])
+        if (!row.why)
+            return
+        // Off, it is a tab stop that says why.
+        t.panel.status.openButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Tab)
+        verify(button.activeFocus, "the next stop")
+        tryVerify(() => button.tip.visible, 3000, "its tip shows")
+        compare(button.tip.contentItem.text, row.why)
+        verify(LilShim.accessibleOf(button).name.indexOf(row.why) > 0, LilShim.accessibleOf(button).name)
+    }
+
+    function test_a_picture_is_finished() { // spec: IMG-142, CORE-160
+        const dir = TestFiles.newDir("generate")
+        const t = make({dir: dir})
+        one(t)
+        const s = t.panel.status
+        s.openButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Tab)
+        verify(s.finishButton.button.activeFocus, "after Open in Review")
+        keyClick(Qt.Key_Return)
+        compare([s.finishButton.text, s.finishButton.button.enabled], ["Finishing…", false])
+        const c = open_(t.core, "image.finish")
+        t.core.respond(c[0].id, Shapes.imageFinishing("job_2", "img_job_1"))
+        status(t, Shapes.finishJob(Shapes.imageJob("job_2", "running")))
+        compare(lineOf(t.panel, "runTitle"), "Finishing the picture.")
+        tryVerify(() => s.cancelButton.activeFocus, 2000, "the keyboard went on to Cancel")
+        compare(kept(dir).last, {job_id: "job_2", project: "sketchbook", asset_id: "img_job_1"})
+        status(t, Shapes.finishJob(Shapes.imageJobDone("job_2", ref, 1, 1, {run_id: "r_20261230_0902"})))
+        s.openButton.click()
+        compare(t.shell.asked, [{id: "review", method: "showView", arg: {ref: ref, view: "grid", run: "r_20261230_0902"}, focus: true}])
+        // The seed is still the last picture's.
+        compare(t.panel.lastSeeds, [11])
+    }
+
+    function test_a_finish_that_is_refused_data() {
+        const folder = "The manifest can't be written.\nIt is kept in this folder: `.lilith/staging/st_0123456789abcdef`"
+        return [
+            {tag: "a file missing", answer: Shapes.refusal("model.missing", "A model file is missing."), reads: 1,
+             says: "It wasn't finished: A model file is missing."},
+            {tag: "signed off meanwhile", answer: Shapes.refusal("status.invalid_transition", "This take has left its round."),
+             says: "It wasn't finished: This take has left its round."},
+            {tag: "a folder", answer: Shapes.refusal("store.io", folder), says: "It wasn't finished: " + folder},
+            {tag: "not sent", answer: {status: "error", error: Shapes.unreachable("notConnected")},
+             says: "It wasn't finished: the core isn't connected, so nothing was sent."},
+            {tag: "no answer", answer: {status: "error", error: Shapes.unreachable("closed")},
+             says: "The connection was lost before an answer came, so the picture may be on its way. "
+                   + "Look in the Jobs panel before you press again."}
+        ]
+    }
+
+    function test_a_finish_that_is_refused(row) { // spec: IMG-142
+        const t = make()
+        one(t)
+        // The read that follows the job's end is out of the way.
+        tryVerify(() => { answerReads(t.core, [Shapes.imageProfile()]); return !t.panel.profilesRead._gate.running }, 5000)
+        t.panel.status.finishButton.button.click()
+        t.core.respond(open_(t.core, "image.finish")[0].id, row.answer)
+        compare(lineOf(t.panel, "runProblem"), row.says)
+        compare(lineOf(t.panel, "runTitle"), "Done: 1 picture.")
+        verify(t.panel.status.finishButton.button.enabled, "it can be pressed again")
+        compare(open_(t.core, "image.profiles").length, row.reads || 0)
+    }
+
+    // Generate is pressed while the finish's answer is out: the new request is the one shown, and the
+    // finish counts as an earlier one.
+    function test_a_request_before_the_finish_is_answered() { // spec: IMG-142
+        const t = make()
+        one(t)
+        t.panel.status.finishButton.button.click()
+        const c = open_(t.core, "image.finish")[0]
+        run(t, "job_3")
+        t.core.respond(c.id, Shapes.imageFinishing("job_2", "img_job_1"))
+        compare([t.panel.status.jobId, t.panel.last.job_id], ["job_3", "job_3"])
+        compare(lineOf(t.panel, "earlierRuns"), "An earlier request isn't finished yet. The Jobs panel shows it.")
+        status(t, Shapes.finishJob(Shapes.imageJobDone("job_2", ref, 1, 1)))
+        compare(lineOf(t.panel, "earlierRuns"), "")
     }
 
     function test_the_seeds_can_be_used_again() { // spec: IMG-142
