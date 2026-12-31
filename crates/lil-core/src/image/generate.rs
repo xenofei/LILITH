@@ -7,7 +7,7 @@
 //!
 //! [`job`] is the job, `args` what it is given, and `round` the run it records.
 
-mod args;
+pub(super) mod args;
 pub mod job;
 mod round;
 

@@ -48,9 +48,9 @@ use super::{
     JobCaller, JobCompletion, JobCtx, JobDone, JobEndHook, JobFailure, JobFilter, JobFuture,
     JobHandler, JobId, JobOrigin, JobResult, JobSpec, JobStatus, JobSummary, Lane, ListOrder,
     MAX_ATTEMPTS, MAX_CANCEL_IDS, MAX_WAIT, MoveTo, NOTHING_CHANGED, NoReservations, Priority,
-    Progress, RefusedJob, Reservations, RestartHoldSink, RetriedJob, RetryBatch, RetryPlan,
-    STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw, WithdrawOutcome,
-    backoff,
+    Progress, RecoveredSink, RefusedJob, Reservations, RestartHoldSink, RetriedJob, RetryBatch,
+    RetryPlan, STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw,
+    WithdrawOutcome, backoff,
 };
 use crate::events::{
     CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, SnapshotProvider, span as event_span,
@@ -416,6 +416,8 @@ pub(crate) struct Shared {
     completions: RwLock<Vec<Arc<dyn JobCompletion>>>,
     /// Told the jobs each recovery held, when it held any (P4a-R41: the restart hold's toast).
     restart_sink: RwLock<Option<RestartHoldSink>>,
+    /// Told each workspace once its jobs were recovered.
+    recovered_sink: RwLock<Option<RecoveredSink>>,
     /// Told of each job's end before its final row is written (the notifier's foreground
     /// check, P4a-R7).
     end_hook: RwLock<Option<JobEndHook>>,
@@ -1182,11 +1184,19 @@ impl Shared {
             .or_default()
             .clone();
         let mut marked = Vec::new();
+        let mut now = false;
         cell.get_or_try_init(|| async {
             marked = self.recover_rows(scope).await?;
+            now = true;
             Ok::<(), StateError>(())
         })
         .await?;
+        if now && let Scope::Workspace(open) = scope {
+            let sink = read(&self.recovered_sink);
+            if let Some(sink) = sink {
+                sink(open);
+            }
+        }
         Ok(marked)
     }
 
@@ -3274,6 +3284,7 @@ impl Jobs {
             admission: RwLock::new(Arc::new(AlwaysAdmit)),
             completions: RwLock::new(Vec::new()),
             restart_sink: RwLock::new(None),
+            recovered_sink: RwLock::new(None),
             end_hook: RwLock::new(None),
             unknown_windows: Mutex::new(HashMap::new()),
             reservations: RwLock::new(Arc::new(NoReservations)),
@@ -3318,6 +3329,16 @@ impl Jobs {
         *self
             .shared
             .restart_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Tells `sink` each workspace right after its jobs were recovered, once per core run: the
+    /// default one at start, another when it is first used. A read-only one isn't recovered.
+    pub fn set_recovered_sink(&self, sink: RecoveredSink) {
+        *self
+            .shared
+            .recovered_sink
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }

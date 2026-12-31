@@ -20,7 +20,7 @@ use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::Engines;
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
 use crate::events::{CORE_PROCESS, PlaceComponent};
-use crate::image::{GenerateHandler, register_image_tools};
+use crate::image::{GenerateHandler, register_image_tools, rescue};
 use crate::inbox::{Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
 use crate::interchange::{Interchange, register_interchange_tools};
@@ -340,11 +340,16 @@ pub(super) fn job_handlers(
 }
 
 /// The handler of the picture jobs, and the completion that tidies up after them, once the engines
-/// that draw them are there.
-pub(super) fn picture_jobs(jobs: &Arc<Jobs>, engines: &Arc<Engines>) {
+/// that draw them are there; and what brings in the pictures of an earlier core's, which has to be
+/// set before the first workspace is recovered.
+pub(super) fn picture_jobs(core: Core<'_>, jobs: &Arc<Jobs>, engines: &Arc<Engines>) {
     let handler = Arc::new(GenerateHandler::new(Arc::downgrade(engines)));
     jobs.register(handler.clone());
     jobs.add_completion(handler);
+    let (engines, stop) = (Arc::downgrade(engines), core.lifecycle.drain_token());
+    jobs.set_recovered_sink(Arc::new(move |open| {
+        rescue::start(&engines, open, stop.clone());
+    }));
 }
 
 /// The folder of the core executable, where installed apps' `apps\` folder is (APP-061).

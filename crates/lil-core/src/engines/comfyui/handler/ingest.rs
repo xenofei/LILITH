@@ -170,8 +170,8 @@ impl Attempt<'_> {
                 Ok(())
             })
             .await;
-            if self.keep == Keep::WhatWasMade {
-                staging.let_go(self.job).await;
+            if let (Keep::WhatWasMade, Some(open)) = (self.keep, &self.job.workspace) {
+                staging.let_go(&open.store).await;
             }
             self.report_failed_windows(&windows);
             let (code, message) = if full {

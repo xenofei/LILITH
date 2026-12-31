@@ -709,6 +709,10 @@ impl JsonSchema for Surface {
 /// Told the jobs a recovery held (P4a-R41), in queue order ([`Jobs::set_restart_hold_sink`]).
 pub type RestartHoldSink = Arc<dyn Fn(Vec<JobId>) + Send + Sync>;
 
+/// Told a workspace whose jobs were just recovered ([`Jobs::set_recovered_sink`]). The call that
+/// used the workspace first waits for it: it starts what it has to do and returns.
+pub type RecoveredSink = Arc<dyn Fn(&Arc<OpenWorkspace>) + Send + Sync>;
+
 /// Told of a job's end before its final row is written ([`Jobs::set_end_hook`]).
 pub type JobEndHook = Arc<dyn Fn(&JobId) + Send + Sync>;
 

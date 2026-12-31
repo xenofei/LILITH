@@ -199,7 +199,8 @@ fn the_end_of_the_windows_session_interrupts_the_job() {
     assert_eq!(job["substatus"], "interrupted", "{job}");
     assert_eq!(job["error"]["code"], "core.draining", "{job}");
     assert_eq!(at.runs(&called).len(), 0);
-    assert_eq!(at.left_of(&called).len() + at.staged().len(), 1);
+    until("it comes in", || at.left_of(&called).is_empty());
+    assert_eq!(at.staged().len(), 1);
     assert_eq!(jobs(&mut pipe).len(), 1);
     assert_eq!(at.prompts().len(), 1);
 }

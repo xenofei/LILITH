@@ -208,7 +208,7 @@ pub fn judged_nodes(graph: &Value, object_info: Option<&Value>) -> HashSet<Strin
 }
 
 /// `lil_<first 16 hex of the job id>_`.
-pub(super) fn job_prefix(job: &JobId) -> String {
+pub(crate) fn job_prefix(job: &JobId) -> String {
     let hex = job.as_str().strip_prefix("j_").unwrap_or(job.as_str());
     format!("lil_{}_", &hex[..hex.len().min(16)])
 }

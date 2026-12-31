@@ -120,6 +120,7 @@ use errors::{error, untrusted};
 use live::Live;
 use run::enter;
 
+pub(crate) use args::job_prefix;
 pub use args::{
     DEFAULT_EXPECTED_OUTPUT_BYTES, DEFAULT_EXPECTED_SECS, DEFAULT_PREVIEW_METHOD, PromptArgs,
     PromptInput, comfy_estimate_key, judged_nodes, prefix_outputs, prompt_spec,

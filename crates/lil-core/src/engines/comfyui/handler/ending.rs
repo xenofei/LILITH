@@ -228,9 +228,9 @@ impl Attempt<'_> {
         if let Some(root) = &self.endpoint.root {
             match Staging::for_job(self.job, self.comfy.local_dir()).await {
                 Ok(staging) => {
-                    salvaged = salvage::salvage(root, &self.prefix, &staging).await;
-                    if self.keep == Keep::WhatWasMade {
-                        staging.let_go(self.job).await;
+                    salvaged = salvage::salvage(root, &self.prefix, &staging).await.files;
+                    if let (Keep::WhatWasMade, Some(open)) = (self.keep, &self.job.workspace) {
+                        staging.let_go(&open.store).await;
                     }
                 }
                 Err(e) => {

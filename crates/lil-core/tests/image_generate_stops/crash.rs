@@ -1,7 +1,9 @@
 //! The core dies while a picture job runs, at every step that matters, and another one starts
 //! (QA-055): there is at most one run, the job is over, nothing is drawn again by itself, what was
-//! drawn is still there, and Retry works.
+//! drawn is still there, and Retry works. How the pictures come into staging is in
+//! `image_rescue.rs`.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use lil_core::store::failpoints::ABORT_EXIT_CODE;
@@ -58,33 +60,41 @@ fn run_folders(at: &Setup, called: &Value) -> Vec<String> {
     names(&at.asset_dir(called).join("candidates"))
 }
 
+/// The names of the job's pictures, in ComfyUI's folder and in staging.
+fn kept(at: &Setup, called: &Value) -> BTreeSet<String> {
+    let name = |file: String| file.split_once('/').map(|(_, name)| name.to_string());
+    let staged = at.staged().into_iter().filter_map(name);
+    at.left_of(called).into_iter().chain(staged).collect()
+}
+
 /// Dead before the run is recorded: around the POST, and with the first picture in staging.
 #[test] // spec: ARCH-022, CORE-038, CORE-120, IMG-142, QA-055
 fn a_core_that_dies_before_the_record_leaves_no_run() {
-    for (point, sent, staged) in [
-        ("jobs.after_submitting", 0, 0),
-        ("jobs.after_post", 1, 0),
-        ("jobs.after_outputs", 1, 1),
+    for (point, sent) in [
+        ("jobs.after_submitting", 0),
+        ("jobs.after_post", 1),
+        ("jobs.after_outputs", 1),
     ] {
         let at = Setup::new();
         let (_core, mut pipe, called) = died_at(&at, point, &request(3));
         interrupted(&mut pipe, &called);
         assert_eq!(at.prompts().len(), sent, "{point}: nothing is sent again");
         assert!(!at.asset_dir(&called).exists(), "{point}");
-        let kept = at.staged();
-        assert_eq!(kept.len(), staged, "{point}: {kept:?}");
-        if sent > 0 {
-            // ComfyUI draws on. Nobody takes its pictures away.
-            until("it draws them all", || at.left_of(&called).len() == 3);
+        // ComfyUI draws on, and each picture is kept.
+        until("it draws them all", || kept(&at, &called).len() == sent * 3);
+        if point == "jobs.after_outputs" {
+            until("they come in", || at.left_of(&called).is_empty());
+            assert_eq!(at.staged().len(), 3, "{:?}", at.staged());
         }
-        for file in &kept {
-            let bytes = std::fs::read(at.ws.join(".lilith/staging").join(file)).unwrap();
-            assert!(bytes == at.picture(&at.graph_of(&called), 7), "{file}");
+        let staged = at.staged();
+        for file in &staged {
             let (handle, _) = file.split_once('/').unwrap();
-            assert!(orphans(&mut pipe).contains(handle), "{file}");
+            until("it is an orphan", || orphans(&mut pipe).contains(handle));
         }
         retried(&at, &mut pipe, &called);
-        assert_eq!(at.staged(), kept, "{point}: Retry leaves them alone");
+        let after = at.staged();
+        assert!(staged.iter().all(|file| after.contains(file)), "{point}");
+        assert_eq!(kept(&at, &called).len(), sent * 3, "{point}");
         assert_eq!(jobs(&mut pipe).len(), 2, "{point}");
     }
 }
@@ -193,6 +203,7 @@ fn a_core_that_is_killed_sends_nothing_again() {
         assert_eq!(job["status"], "succeeded", "{job}");
         assert_eq!(at.prompts().len(), 2);
         let made = if cancelling { 1 } else { 3 };
-        assert_eq!(at.left_of(&called).len(), made, "nobody deletes them");
+        until("they come in", || at.left_of(&called).is_empty());
+        assert_eq!(at.staged().len(), made, "nobody deletes them");
     }
 }

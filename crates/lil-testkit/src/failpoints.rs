@@ -27,6 +27,9 @@ pub const NAMES: &[&str] = &[
     "jobs.after_submitting",
     "jobs.after_post",
     "jobs.after_outputs",
+    // Plan FP: after a picture that a dead core left in ComfyUI's folder was copied into staging,
+    // before ComfyUI's copy is removed.
+    "jobs.after_rescue_copy",
     "meter.after_pending",
     "meter.after_usage_line",
     "caps.after_reserve",
@@ -175,7 +178,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (74, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (75, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

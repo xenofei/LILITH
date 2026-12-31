@@ -231,7 +231,7 @@ fn say_where(plan: &mut RecordPlan, asset_id: String, folder: String) {
 
 /// `error`, saying that the pictures stay in the staging folder `dir`. The handle is given back,
 /// so the folder is listed among the orphans from now on.
-async fn kept_in(store: &Store, dir: PathBuf, mut error: ErrorBody) -> ErrorBody {
+async fn kept_in(store: &Arc<Store>, dir: PathBuf, mut error: ErrorBody) -> ErrorBody {
     let id = dir.file_name().map(|n| n.to_string_lossy().into_owned());
     let id = id.unwrap_or_default();
     // A line of its own, its path last (Appendix M "App reports").
@@ -239,8 +239,7 @@ async fn kept_in(store: &Store, dir: PathBuf, mut error: ErrorBody) -> ErrorBody
         "{}\nThe pictures were made, and are kept in this folder: `{STAGING_DIR}/{id}`",
         error.message
     );
-    // An error here is that the folder still holds files, as it should.
-    let _ = store.release_handle(StagingHandle { id, dir }).await;
+    store.let_go(StagingHandle { id, dir }).await;
     error
 }
 
