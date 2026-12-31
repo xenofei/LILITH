@@ -182,7 +182,7 @@ async fn a_core_that_stops_ends_the_wait() {
 /// A prompt that ComfyUI doesn't stop is still running once the job has waited its minute: the job
 /// ends as cancelled and removes nothing, for what the prompt makes isn't known.
 #[tokio::test(flavor = "current_thread")]
-async fn a_prompt_that_never_stops_removes_no_files() {
+async fn a_prompt_that_never_left_removes_no_files() {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     fake.hold_prompts(true);
