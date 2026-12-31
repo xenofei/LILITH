@@ -257,7 +257,8 @@ Column {
                        ? ["This request isn't known any more.",
                           "If it made pictures, they are in the Asset browser. You can send a new request at any time."]
                        : ["Your last request can't be read: " + shown(lost.message, 300), "You can send a new request at any time."]
-            if (root.over)
+            // `over` still tells of the last request for a moment when a new one takes its place.
+            if (job && root.over)
                 return ended(job)
             if (!root.connected)
                 return ["LILITH's core is away.",

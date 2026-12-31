@@ -71,10 +71,12 @@ TestCase {
         TestFiles.captureMessages()
     }
 
-    // The prompt is in no message the app writes.
+    // The prompt is in no message the app writes, and no binding failed.
     function cleanup() {
         const said = TestFiles.capturedMessages()
         TestFiles.stopCapture()
+        for (const line of said)
+            verify(!/TypeError|ReferenceError/.test(line), line)
         for (const line of said)
             verify(line.indexOf("red cube") < 0, "a message holds the prompt")
     }
@@ -518,6 +520,12 @@ TestCase {
         compare(lineOf(t.panel, "earlierRuns"), "")
         compare([t.core.subscriberCount("job:job_1"), t.core.subscriberCount("job:job_2")], [0, 0])
         compare(t.panel.status.jobId, "job_3")
+        // And one after a request that is done (`cleanup` finds a binding that failed on the way).
+        status(t, Shapes.imageJob("job_3", "running"))
+        status(t, Shapes.imageJobDone("job_3", ref, 4, 4))
+        run(t, "job_4")
+        status(t, Shapes.imageJob("job_4", "queued"))
+        compare(lineOf(t.panel, "runTitle"), "Waiting behind other work.")
     }
 
     function test_retry_follows_the_new_job() { // spec: IMG-142, CORE-146
