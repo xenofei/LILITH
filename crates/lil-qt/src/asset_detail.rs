@@ -72,8 +72,9 @@ pub const VERSION_ROLES: [&str; 8] = [
     "display_path",
 ];
 /// `takes`' roles, by round, then take. `display_path` is the workspace-relative path of the
-/// picture the take shows ([`TakeRow::thumb_path`]); reading it asks for no thumbnail.
-pub const TAKE_ROLES: [&str; 11] = [
+/// picture the take shows ([`TakeRow::thumb_path`]); reading it asks for no thumbnail. `source`,
+/// `pass` and `profile` say how the take was made ([`MadeBy`]).
+pub const TAKE_ROLES: [&str; 14] = [
     "run_id",
     "round",
     "open",
@@ -85,6 +86,9 @@ pub const TAKE_ROLES: [&str; 11] = [
     "thumb",
     "qa",
     "display_path",
+    "source",
+    "pass",
+    "profile",
 ];
 /// The index of `thumb` in [`TAKE_ROLES`]: its value comes from the thumbnail client.
 pub const TAKE_THUMB_ROLE: usize = 8;
@@ -449,6 +453,33 @@ pub fn thumb_value(state: &str, media_kind: &str) -> Value {
     crate::thumbs::thumb_map(state, "", 0, media_kind, None, false)
 }
 
+/// How a run was made, as its recipe says: the tool, the pass (`draft`, `finish`) and the model
+/// profile's id, each `""` when the recipe doesn't say it as text. Nothing else of a recipe leaves
+/// this module: it holds the prompt.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MadeBy {
+    pub source: String,
+    pub pass: String,
+    pub profile: String,
+}
+
+impl MadeBy {
+    fn new(recipe: Option<&Value>) -> MadeBy {
+        let text = |at: &str| {
+            recipe
+                .and_then(|r| r.pointer(at))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        MadeBy {
+            source: text("/source"),
+            pass: text("/pass"),
+            profile: text("/profile/id"),
+        }
+    }
+}
+
 /// One take, as the `takes` model shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TakeRow {
@@ -470,6 +501,8 @@ pub struct TakeRow {
     pub thumb_path: String,
     /// That file's recorded hash.
     pub thumb_sha256: Option<String>,
+    /// How its run was made.
+    pub made_by: MadeBy,
 }
 
 impl TakeRow {
@@ -489,6 +522,9 @@ impl TakeRow {
             Value::from(self.thumb_path.as_str()),
             self.qa.clone(),
             Value::from(self.thumb_path.as_str()),
+            Value::from(self.made_by.source.as_str()),
+            Value::from(self.made_by.pass.as_str()),
+            Value::from(self.made_by.profile.as_str()),
         ]
     }
 
@@ -696,6 +732,8 @@ pub struct Detail {
     runs: Vec<CandidateRun>,
     /// Each run's `qa`, by run id.
     qa: HashMap<String, QaIndex>,
+    /// How each run was made, by run id.
+    made_by: HashMap<String, MadeBy>,
     /// Each run's `signed_off.auto_pick` as written, with the version it signed and the run's
     /// id, in the manifest's order (a run without a string `run_id` gives none).
     auto_picks: Vec<(String, String, Value)>,
@@ -779,11 +817,15 @@ impl Detail {
         };
         let (project, asset_id) = (field("project"), field("asset_id"));
         let mut qa = HashMap::new();
+        let mut made_by = HashMap::new();
         let mut auto_picks = Vec::new();
         for raw in &raw_runs {
             if let Some(id) = raw.get("run_id").and_then(Value::as_str) {
                 qa.entry(id.to_string())
                     .or_insert_with(|| QaIndex::new(raw.get("qa")));
+                made_by
+                    .entry(id.to_string())
+                    .or_insert_with(|| MadeBy::new(raw.get("recipe")));
             }
             let signed = raw.get("signed_off");
             let version = signed
@@ -809,6 +851,7 @@ impl Detail {
             files,
             runs,
             qa,
+            made_by,
             auto_picks,
             summary: Map::new(),
             gone: None,
@@ -939,6 +982,7 @@ impl Detail {
             }
             let open = run.is_open();
             let qa = self.qa.get(&run.run_id).unwrap_or(&no_qa);
+            let made_by = self.made_by.get(&run.run_id).cloned().unwrap_or_default();
             // Each take's files by name, for its preview (two subfolders may hold one name: the
             // first wins). The primary is the one the grouping chose, by its index.
             let mut files: HashMap<(u32, &str), &CandidateFile> = HashMap::new();
@@ -970,6 +1014,7 @@ impl Detail {
                     qa: qa.get(&take.primary),
                     thumb_path: shown.map_or_else(String::new, |f| self.workspace_path(&f.path)),
                     thumb_sha256: shown.and_then(|f| f.sha256.clone()),
+                    made_by: made_by.clone(),
                 });
             }
         }
@@ -1462,7 +1507,7 @@ mod tests {
             .iter()
             .position(|r| *r == "display_path")
             .expect("a display_path role");
-        assert_eq!(at, 10, "the role is added at the end");
+        assert_eq!(at, 10, "the role keeps its number");
         // Take 1's primary (x.exr) has no renderer: its preview is the picture.
         assert_eq!(
             open[0].values()[at],
@@ -1491,6 +1536,58 @@ mod tests {
             ]
         );
         assert_eq!(TAKE_ROLES[TAKE_THUMB_ROLE], "thumb");
+    }
+
+    #[test] // spec: APP-161
+    fn a_take_says_how_it_was_made_and_never_the_prompt() {
+        let mut result = get(json!({}));
+        let at = result["candidate_runs"]
+            .as_array()
+            .expect("the runs")
+            .iter()
+            .position(|r| r["run_id"] == "r_20261201_0900")
+            .expect("the open run");
+        let mut made = |recipe: Value| {
+            result["candidate_runs"][at]["recipe"] = recipe;
+            let takes = Detail::from_get(&result).take_rows();
+            let rows: Vec<Vec<Value>> = takes
+                .iter()
+                .filter(|t| t.run_id == "r_20261201_0900")
+                .map(TakeRow::values)
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0][11..], rows[1][11..], "one recipe for the run");
+            assert!(
+                !Value::from(rows.concat())
+                    .to_string()
+                    .contains("a red cube"),
+                "the prompt stays out of the rows"
+            );
+            rows[0][11..].to_vec()
+        };
+        assert_eq!(TAKE_ROLES[11..], ["source", "pass", "profile"]);
+        assert_eq!(
+            made(json!({
+                "source": "image.generate", "pass": "draft", "prompt": "a red cube on a table",
+                "profile": {"id": "anima", "hash": "00"}
+            })),
+            [json!("image.generate"), json!("draft"), json!("anima")]
+        );
+        assert_eq!(
+            made(json!({
+                "source": "image.finish", "pass": "finish", "prompt": "a red cube on a table",
+                "profile": {"id": "anima", "hash": "00"}
+            })),
+            [json!("image.finish"), json!("finish"), json!("anima")]
+        );
+        // An imported run, and recipes that aren't as they should be: nothing is said.
+        for recipe in [
+            Value::Null,
+            json!("a red cube"),
+            json!({"source": ["a red cube"], "pass": 1, "profile": "a red cube"}),
+        ] {
+            assert_eq!(made(recipe), [json!(""), json!(""), json!("")]);
+        }
     }
 
     #[test] // spec: APP-161, APP-163

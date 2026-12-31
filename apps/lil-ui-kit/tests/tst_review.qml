@@ -1198,7 +1198,7 @@ TestCase {
         const row = 1 // round 2's take 1 (round 1's file is row 0)
         const g = m.get(row)
         compare(Object.keys(g).sort(), TakeRoles.names.slice().sort())
-        compare(TakeRoles.names.length, 11)
+        compare(TakeRoles.names.length, 14)
         for (const name of TakeRoles.names) {
             if (name === "thumb")
                 continue
