@@ -16,8 +16,8 @@
 //                keyboard (the picture window, which has nothing around it); false (the
 //                default): never more than one picture pixel per screen pixel (below)
 //   lingerMs     how long the picture of the path before stays on screen, where it was, while the new
-//                path's first one is pending; 0 (the default): not at all. After it the placeholder
-//                shows.
+//                path's first one is pending, fading to a quarter at once; 0 (the default): not at
+//                all. After it the placeholder shows.
 //   follows      another ZoomView, or null (below)
 // The view, readable and writable, clamped whoever sets it:
 //   centreX, centreY   the picture point at the middle of the view, as fractions 0 to 1 of the
@@ -682,6 +682,7 @@ Item {
         before.y = r.y
         before.width = r.width
         before.height = r.height
+        fading.restart()
         lingering.restart()
     }
 
@@ -859,12 +860,22 @@ Item {
         color: Theme.surfaceRaised
     }
 
-    // The picture before, for a moment (`lingerMs`).
+    // The picture before, for a moment (`lingerMs`): fading from the start, so that nobody takes it for the
+    // one that is on its way.
     Image {
         id: before
+        objectName: "zoomBefore"
         visible: root._state === "pending" && status === Image.Ready
         fillMode: Image.Stretch
         smooth: true
+
+        NumberAnimation on opacity {
+            id: fading
+            running: false
+            from: 1
+            to: 0.25
+            duration: 150
+        }
     }
 
     Image {

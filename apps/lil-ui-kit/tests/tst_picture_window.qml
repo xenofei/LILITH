@@ -251,7 +251,8 @@ ReviewCase {
         compare(argsOf(t.core, "asset.mark").length, 0, "nothing marks a sealed version")
     }
 
-    // The next picture not made yet: the one before stays a moment, never an empty window.
+    // The next picture not made yet: the one before stays a moment, never an empty window, and fades at
+    // once, so that nobody takes it for the one the keys act on by now.
     function test_no_empty_window_between_two_pictures() { // spec: APP-112, P4c-R14
         const t = review()
         openWindow(t)
@@ -261,15 +262,17 @@ ReviewCase {
         const was = middle()
         keyClick(Qt.Key_Right)
         compare(zoom.pictureState, "pending", "its answer is out")
-        for (let i = 0; i < 4; ++i) {
-            compare(middle(), was, "the picture before still shows")
-            wait(15)
-        }
+        const before = part(t, "zoomBefore")
+        verify(before.visible, "the picture before still shows")
+        tryVerify(() => before.opacity < 1, 100, "fading at once")
+        tryCompare(before, "opacity", 0.25, 1000)
+        verify(before.visible && middle() !== was, "clearly not the current one")
         ready(t)
-        compare(middle(), was, "both pictures are the same PNG")
+        compare(middle(), was, "the next one at full strength at once (both are the same PNG)")
         // One that takes longer says so: the take named in the line isn't the one before.
         keyClick(Qt.Key_Right)
-        tryVerify(() => middle() !== was, 3000, "the placeholder after a while")
+        compare(before.opacity, 1, "from full strength again")
+        tryVerify(() => !before.visible, 3000, "the placeholder after a while")
     }
 
     // ---- the culling keys -----------------------------------------------------------------------
