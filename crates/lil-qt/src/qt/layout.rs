@@ -42,8 +42,8 @@
 //! - `browserState(dir)`: the Asset browser's `browser.json` as `{"sources", "last_source",
 //!   "loupe"}` ([`crate::browser_state::load`]); nothing kept with no `dir`.
 //!   `setBrowserState(dir, json)`: writes `{"sources", "last_source"}` to it, keeping `loupe`,
-//!   `review_tile_px` and every key this build doesn't know ([`crate::browser_state::save_sources`]); empty, or why it
-//!   couldn't.
+//!   `review_tile_px`, `picture_window` and every key this build doesn't know
+//!   ([`crate::browser_state::save_sources`]); empty, or why it couldn't.
 //! - `loupeQuality(dir)`: the Loupe's Speed / Quality setting in `browser.json` (P4c-R27),
 //!   `"quality"` or `"speed"`; `"quality"` for any other text kept, no file, or no `dir`.
 //!   `setLoupeQuality(dir, value)`: writes that key alone ([`crate::browser_state::save_loupe`]);
@@ -51,6 +51,13 @@
 //! - `reviewTilePx(dir)`: the size of the pictures in Review's grid in `browser.json`, in pixels;
 //!   256 with none kept, no file, or no `dir`. `setReviewTilePx(dir, px)`: writes that key alone
 //!   ([`crate::browser_state::save_review_tile_px`]); empty, or why it couldn't.
+//! - `pictureWindow(dir)`: where the picture window was last, from `browser.json`, as `{"x", "y",
+//!   "width", "height", "screen", "maximized"}`; `null` with none kept, no file, or no `dir`.
+//!   `setPictureWindow(dir, json)`: writes that key alone
+//!   ([`crate::browser_state::save_picture_window`]); empty, or why it couldn't.
+//! - `picturePlace(keptJson, here, screensJson, marginsJson)`: the client area `{"x", "y", "w", "h"}`
+//!   it opens at ([`crate::picture_window::place`]), `keptJson` as `pictureWindow` gives it and
+//!   `here` the name of the screen that the panel is on.
 //! - `generateState(dir)`: the fields kept in the Generate panel's `generate.json`, as a JSON object
 //!   ([`crate::generate_state::load`]); an empty one with no `dir`. `setGenerateState(dir, json)`:
 //!   writes them ([`crate::generate_state::save`]); empty, or why it couldn't, which never says what
@@ -68,6 +75,7 @@ use crate::away::away_items_json;
 use crate::diagnostics::{self, At};
 use crate::format::parse_utc_ms;
 use crate::layout_file::{LayoutError, LayoutFile, Margins, Rect, Screen, clamp_client, set_aside};
+use crate::picture_window::PictureWindow;
 use crate::shortcuts::ShortcutMap;
 
 #[cxx_qt::bridge]
@@ -171,6 +179,21 @@ pub mod qobject {
 
         #[qinvokable]
         fn set_review_tile_px(self: &ShellState, dir: &QString, px: i32) -> QString;
+
+        #[qinvokable]
+        fn picture_window(self: &ShellState, dir: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_picture_window(self: &ShellState, dir: &QString, window_json: &QString) -> QString;
+
+        #[qinvokable]
+        fn picture_place(
+            self: &ShellState,
+            kept_json: &QString,
+            here: &QString,
+            screens_json: &QString,
+            margins_json: &QString,
+        ) -> QString;
 
         #[qinvokable]
         fn generate_state(self: &ShellState, dir: &QString) -> QString;
@@ -497,6 +520,44 @@ impl qobject::ShellState {
         set_browser_key(dir, "review_tile_px", |dir| {
             crate::browser_state::save_review_tile_px(dir, px)
         })
+    }
+
+    fn picture_window(&self, dir: &QString) -> QString {
+        let dir = dir.to_string();
+        let kept = if dir.is_empty() {
+            None
+        } else {
+            crate::browser_state::load(Path::new(&dir)).picture_window
+        };
+        qs(json!(kept))
+    }
+
+    fn set_picture_window(&self, dir: &QString, window_json: &QString) -> QString {
+        // What doesn't parse is as little a place as null is.
+        let window = serde_json::from_str(&window_json.to_string()).unwrap_or_default();
+        set_browser_key(dir, "picture_window", |dir| {
+            crate::browser_state::save_picture_window(dir, &window)
+        })
+    }
+
+    fn picture_place(
+        &self,
+        kept_json: &QString,
+        here: &QString,
+        screens_json: &QString,
+        margins_json: &QString,
+    ) -> QString {
+        let kept: serde_json::Value =
+            serde_json::from_str(&kept_json.to_string()).unwrap_or_default();
+        let screens: Vec<Screen> =
+            serde_json::from_str(&screens_json.to_string()).unwrap_or_default();
+        let margins: Margins = serde_json::from_str(&margins_json.to_string()).unwrap_or_default();
+        qs(json!(crate::picture_window::place(
+            PictureWindow::read(&kept).as_ref(),
+            &here.to_string(),
+            &screens,
+            margins
+        )))
     }
 
     fn generate_state(&self, dir: &QString) -> QString {

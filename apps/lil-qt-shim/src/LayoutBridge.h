@@ -29,6 +29,10 @@
 //                                 clamp_client). A main window takes its
 //                                 geometry, screen and maximized state from `saved` (the layout
 //                                 file's windows) when it is listed there.
+// The picture window (Appendix J "Large pictures") is placed through here too, so that every window
+// of the app is moved into view in the same way: placeWindow(window, fn) makes the hidden
+// window's frame and puts its client area at fn(screens, frameMargins); windowPlace(window) says where
+// it is.
 // The layout file itself (reading, writing, setting aside) is lil_qt's (ShellState).
 
 #include <functional>
@@ -73,6 +77,12 @@ public:
     // The main windows as the layout file lists them: [{name, geometry: {x, y, w, h} (the
     // normal geometry), maximized, screen: {name, scale}}].
     Q_INVOKABLE QVariantList mainWindows() const;
+    // Puts `window`, not shown yet, at the client area {x, y, w, h} that placeFn(screens, margins)
+    // gives (above).
+    Q_INVOKABLE void placeWindow(QWindow *window, const QJSValue &placeFn);
+    // Its client area while it is neither maximized nor minimized, and its screen:
+    // {x, y, width, height, screen}.
+    Q_INVOKABLE QVariantMap windowPlace(QWindow *window) const;
     // The screens, the primary first: [{name, available: {x, y, w, h}, scale}].
     Q_INVOKABLE QVariantList screens() const;
 
@@ -107,6 +117,7 @@ private:
     QStringList m_steps;
     QVariantList m_details;
     QHash<QObject *, QString> m_watched;
-    // Each main window's last geometry while it was neither maximized nor minimized.
+    // The last geometry while it was neither maximized nor minimized, of each main window and of a
+    // window placed by placeWindow.
     QHash<QObject *, QRect> m_normal;
 };

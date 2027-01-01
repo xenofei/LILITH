@@ -111,10 +111,12 @@ bool LayoutBridge::eventFilter(QObject *watched, QEvent *event)
     if (type != QEvent::Close && type != QEvent::Move && type != QEvent::Resize)
         return false;
     const auto it = m_watched.constFind(watched);
-    if (it == m_watched.constEnd())
+    if (it == m_watched.constEnd() && !m_normal.contains(watched))
         return false;
     auto *w = static_cast<QWindow *>(watched);
     if (type == QEvent::Close) {
+        if (it == m_watched.constEnd())
+            return false;
         // A window that holds its close keeps it, before anything closes a dock or saves. A window
         // with no holdsClose() function holds nothing.
         if (holdsClose(w)) {
@@ -269,6 +271,33 @@ int LayoutBridge::clamp(const QVariantList &saved, const QJSValue &clampFn)
     }
     step(QStringLiteral("clamp"), {{"windows", n}});
     return n;
+}
+
+void LayoutBridge::placeWindow(QWindow *window, const QJSValue &placeFn)
+{
+    QJSEngine *engine = qjsEngine(this);
+    if (!window || !engine)
+        return;
+    // The platform window first, which gives the frame's margins (as in clamp).
+    window->create();
+    const QJSValue r = placeFn.call({engine->toScriptValue(screens()),
+                                     engine->toScriptValue(marginsMap(window->frameMargins()))});
+    const QRect client = mapRect(r.toVariant().toMap());
+    if (!client.isValid())
+        return;
+    if (!m_normal.contains(window))
+        connect(window, &QObject::destroyed, this, [this, window] { m_normal.remove(window); });
+    m_normal.insert(window, client);
+    window->setGeometry(client);
+}
+
+QVariantMap LayoutBridge::windowPlace(QWindow *window) const
+{
+    if (!window)
+        return {};
+    const QRect r = normalGeometry(window);
+    return {{"x", r.x()}, {"y", r.y()}, {"width", r.width()}, {"height", r.height()},
+            {"screen", window->screen() ? window->screen()->name() : QString()}};
 }
 
 QString LayoutBridge::serialize() const

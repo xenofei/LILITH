@@ -1,19 +1,21 @@
 //! The Asset browser's own state (APP-157, APP-038; P4c-R27, Appendix J "App state"):
 //! `<local dir>\shell\browser.json`, one for every app that shows the panel
 //! ([`crate::shared_state`]),
-//! `{"version": 1, "sources": {"<source key>": {"filters", "sort", "tile_px"}}, "last_source", "loupe", "review_tile_px"}`.
+//! `{"version": 1, "sources": {"<source key>": {"filters", "sort", "tile_px"}}, "last_source", "loupe", "review_tile_px", "picture_window"}`.
 //!
 //! Each browser source keeps its own filters, sort and thumbnail size; `last_source` is the one
 //! shown last; `loupe` is the Loupe's Speed / Quality setting, owned by the Settings entry, which
 //! writes it alone through [`save_loupe`] (the browser's own write keeps it); `review_tile_px` is
 //! the size of the pictures in Review's grid, which Review writes alone the same way
-//! ([`save_review_tile_px`]). A source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`
+//! ([`save_review_tile_px`]); `picture_window` is where the picture window was last
+//! ([`crate::picture_window`]), written alone too ([`save_picture_window`]). A source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`
 //! ([`is_source_key`]).
 //!
 //! The file is read key by key: a `sources` entry under a key that isn't a source key, or that isn't
 //! the shape (`tile_px` not a size, `filters` not a map), is left out with one logged line, and so
-//! are a `last_source` that isn't a source key, a `loupe` that isn't text and a `review_tile_px`
-//! that isn't a whole number between the smallest and the largest tier; the rest is read.
+//! are a `last_source` that isn't a source key, a `loupe` that isn't text, a `review_tile_px` that
+//! isn't a whole number between the smallest and the largest tier and a `picture_window` that isn't
+//! a place; the rest is read.
 //! Keys this build doesn't know, at the top and inside a source's entry, are kept as they are when
 //! the file is written.
 //!
@@ -30,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::asset_list::Source;
+use crate::picture_window::PictureWindow;
 use crate::state_file::StateFile;
 use crate::thumbs::TIERS;
 
@@ -93,6 +96,8 @@ pub struct BrowserState {
     /// The size of the pictures in Review's grid; `None` when the file has none
     /// ([`BrowserState::review_tile_px`]).
     pub review_tile_px: Option<u32>,
+    /// Where the picture window was last; `None` when the file has none.
+    pub picture_window: Option<PictureWindow>,
     /// Top-level keys this build doesn't know, kept as they are.
     pub other: Map<String, Value>,
 }
@@ -107,6 +112,8 @@ struct BrowserFile {
     loupe: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     review_tile_px: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture_window: Option<PictureWindow>,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -213,11 +220,22 @@ fn from_file(mut file: Map<String, Value>) -> BrowserState {
             px
         }
     };
+    let picture_window = match file.remove("picture_window") {
+        None | Some(Value::Null) => None,
+        Some(kept) => {
+            let window = PictureWindow::read(&kept);
+            if window.is_none() {
+                tracing::info!(picture_window = %kept, "where the picture window was isn't a place, so it is left out");
+            }
+            window
+        }
+    };
     BrowserState {
         sources,
         last_source,
         loupe,
         review_tile_px,
+        picture_window,
         other: file,
     }
 }
@@ -239,14 +257,15 @@ pub fn save(dir: &Path, s: &BrowserState) -> io::Result<()> {
         last_source: s.last_source.clone(),
         loupe: s.loupe.clone(),
         review_tile_px: s.review_tile_px,
+        picture_window: s.picture_window.clone(),
         other: s.other.clone(),
     };
     FILE.write(dir, &file)
 }
 
 /// Writes the browser's `sources` and `last_source` (the panel's whole set: an entry it leaves out
-/// is dropped) to `browser.json` in `dir`, keeping `loupe`, `review_tile_px` and every key this
-/// build doesn't know.
+/// is dropped) to `browser.json` in `dir`, keeping `loupe`, `review_tile_px`, `picture_window`
+/// and every key this build doesn't know.
 /// `update` is `{"sources": {<key>: {filters, sort, tile_px}}, "last_source": <key> | null}`.
 ///
 /// # Errors
@@ -311,6 +330,21 @@ pub fn save_review_tile_px(dir: &Path, px: u32) -> io::Result<()> {
         ));
     }
     save_key(dir, "review_tile_px", Value::from(px))
+}
+
+/// Writes where the picture window is, alone ([`save_key`]).
+///
+/// # Errors
+/// Why it wasn't written: `window` isn't a place, the file is there and couldn't be read, or the
+/// write failed.
+pub fn save_picture_window(dir: &Path, window: &Value) -> io::Result<()> {
+    if PictureWindow::read(window).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "where the picture window is isn't a place",
+        ));
+    }
+    save_key(dir, "picture_window", window.clone())
 }
 
 /// Writes one setting to `browser.json` in `dir`, changing that key alone in the file's JSON: the
@@ -673,6 +707,40 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(dir.join(BROWSER_FILE)).unwrap(), before);
+    }
+
+    #[test] // spec: APP-112, APP-157
+    fn where_the_picture_window_was_is_kept_and_written_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let was = json!({"x": 40, "y": 60, "width": 900, "height": 700, "screen": "desk", "maximized": true});
+        let kept = json!({"version": 1, "last_source": "folder:x", "zoom_hint": 3, "sources": {}});
+        std::fs::write(dir.join(BROWSER_FILE), kept.to_string()).unwrap();
+        save_picture_window(dir, &was).unwrap();
+        let mut want = kept;
+        want["picture_window"] = was.clone();
+        assert_eq!(file(dir), want);
+
+        // The browser's own write and the other settings' keep it.
+        save_sources(dir, &json!({"sources": {}, "last_source": "all"})).unwrap();
+        save_review_tile_px(dir, 96).unwrap();
+        assert_eq!(load(dir).picture_window, PictureWindow::read(&was));
+
+        // One that isn't a place is never written, and counts as none when it is there.
+        let e = save_picture_window(dir, &json!({"x": 1})).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(file(dir)["picture_window"], was);
+        std::fs::write(
+            dir.join(BROWSER_FILE),
+            json!({"version": 1, "last_source": "all", "picture_window": "here"}).to_string(),
+        )
+        .unwrap();
+        let state = load(dir);
+        assert_eq!(
+            (state.picture_window, state.last_source.as_deref()),
+            (None, Some("all")),
+            "the rest is read"
+        );
     }
 
     #[test] // spec: APP-157

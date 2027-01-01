@@ -110,6 +110,7 @@ pub mod notes_text;
 pub mod notes_try;
 pub mod notes_worker;
 pub mod paging;
+pub mod picture_window;
 pub mod pointer_gate;
 pub mod preview;
 pub mod requests;
