@@ -35,8 +35,10 @@ Rectangle {
     property real cellHeight: tilePx + 60
     // The widest it may be: the grid's width.
     property real maxWidth: Infinity
-    // Nothing is scrolled while it is set (the grid's first click); then the current take is.
+    // Nothing is scrolled while it is set (the grid's first click); then the current take is, unless the
+    // user scrolled the takes meanwhile.
     property bool still: false
+    property bool _scrolled: false
 
     signal takeTapped(int index, point at, int modifiers)
 
@@ -154,7 +156,12 @@ Rectangle {
     onTilePxChanged: refresh()
     onCurrentIndexChanged: showCurrent()
     onWidthChanged: showCurrent()
-    onStillChanged: showCurrent()
+    onStillChanged: {
+        if (still)
+            _scrolled = false
+        else if (!_scrolled)
+            showCurrent()
+    }
 
     Connections {
         target: root.detail
@@ -205,6 +212,7 @@ Rectangle {
         flickableDirection: Flickable.HorizontalFlick
         boundsBehavior: Flickable.StopAtBounds
         interactive: contentWidth > width
+        onContentXChanged: if (root.still) root._scrolled = true
 
         // The wheel, either way, scrolls the takes (and not the grid under them).
         WheelHandler {

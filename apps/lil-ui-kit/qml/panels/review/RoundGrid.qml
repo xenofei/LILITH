@@ -23,7 +23,8 @@
 // re-read by its run and number; when it has gone, the take at the place it had in the order (kept
 // as `currentPlace`, never worked out again from old offsets against new rows; the last when there
 // are fewer) is current; with no open round there is none. The current cell is scrolled into view; after a
-// click only once a second one can no longer follow, so that it lands on the same cell.
+// click only once a second one can no longer follow, so that it lands on the same cell, and not at all
+// when the user scrolls before that.
 //
 // `openAsked()`: the current take should open large: a double click on its cell, Enter, or the button on
 // its picture (LargeButton).
@@ -105,7 +106,12 @@ ListView {
 
     onWidthChanged: Qt.callLater(showCurrent)
     onPicturePxChanged: Qt.callLater(_resized)
-    onContentYChanged: Qt.callLater(updateRange)
+    onContentYChanged: {
+        Qt.callLater(updateRange)
+        // The user scrolls (the wheel, a drag): what the click waits to show isn't scrolled back to.
+        if (moving)
+            showLater.stop()
+    }
     onHeightChanged: Qt.callLater(updateRange)
     onColumnsChanged: Qt.callLater(updateRange)
     onCountChanged: Qt.callLater(updateRange)

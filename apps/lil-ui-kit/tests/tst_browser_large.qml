@@ -214,6 +214,39 @@ LargePictureCase {
         verify(g.contentY > 0, "the next tile is in view at once")
     }
 
+    // Scrolled away from in the time a second click has: it isn't scrolled back.
+    function test_the_wheel_after_a_click_has_the_last_word() { // spec: APP-112, APP-147
+        const t = browse()
+        const g = t.panel.grid
+        click(tile(t, 1))
+        for (let i = 0; i < 6; ++i)
+            mouseWheel(g, g.width / 2, g.height / 2, 0, -120)
+        slowly()
+        tryVerify(() => !g.moving, 3000, "the wheel's scrolling is over")
+        const y = g.contentY
+        verify(tile(t, 1).mapToItem(g, 0, 0).y < 0, "the tile is cut off at the top: " + y)
+        slowly()
+        compare(g.contentY, y, "and stays there")
+        compare([g.currentIndex, g.selectedRefs()], [1, [ref("plain01")]], "it is still the one chosen")
+    }
+
+    // The same for the takes of an open stack, which scroll sideways.
+    function test_the_wheel_on_the_takes_has_the_last_word() { // spec: APP-112, APP-163
+        const t = browse()
+        t.host.width = 620
+        openStack(t)
+        const stack = t.panel.takeStack
+        const flick = find(stack, "takeFlick")
+        tryVerify(() => flick.interactive, 2000, "the takes don't fit")
+        click(stack.itemForTake(1))
+        for (let i = 0; i < 6; ++i)
+            mouseWheel(flick, flick.width / 2, flick.height / 2, 0, -120)
+        const x = flick.contentX
+        verify(x > 30, "take 1 is cut off: " + x)
+        slowly()
+        compare([flick.contentX, stack.currentTake], [x, 1])
+    }
+
     function test_a_double_click_opens_the_stacks_take() { // spec: APP-112, APP-163
         const t = browse()
         openStack(t)

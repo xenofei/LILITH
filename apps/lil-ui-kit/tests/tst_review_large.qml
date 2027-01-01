@@ -62,6 +62,23 @@ ReviewCase {
         isLarge(t, r2, 3)
     }
 
+    // Scrolled away from in the time a second click has: it isn't scrolled back.
+    function test_the_wheel_after_a_click_has_the_last_word() { // spec: APP-112
+        const t = review("", {width: 700, height: 620})
+        settle(t)
+        const g = t.panel.grid
+        mouseClick(picture(t, r2, 1))
+        for (let i = 0; i < 6; ++i)
+            mouseWheel(g, g.width / 2, g.height / 2, 0, -120)
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+        tryVerify(() => !g.moving, 3000, "the wheel's scrolling is over")
+        const y = g.contentY
+        verify(picture(t, r2, 1).mapToItem(g, 0, 0).y < 0, "the take is cut off at the top: " + y)
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+        compare(g.contentY, y, "and stays there")
+        compare(current(t), [r2, 1], "it is still the one chosen")
+    }
+
     function test_enter_opens_the_chosen_take_data() {
         return [{tag: "Return", key: Qt.Key_Return}, {tag: "Enter", key: Qt.Key_Enter}]
     }

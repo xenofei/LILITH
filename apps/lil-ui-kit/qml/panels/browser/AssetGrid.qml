@@ -375,7 +375,8 @@ GridView {
 
     DoubleClick { id: clicks }
 
-    // Runs while a second click may still come: nothing is scrolled meanwhile.
+    // Runs while a second click may still come: nothing is scrolled meanwhile but by the user, whose
+    // scrolling ends it.
     Timer {
         id: clickWait
         interval: Qt.styleHints.mouseDoubleClickInterval
@@ -586,7 +587,12 @@ GridView {
     }
     function rangeLater() { rangeTimer.restart() }
 
-    onContentYChanged: rangeLater()
+    onContentYChanged: {
+        rangeLater()
+        // The user scrolls (the wheel, a touch): what the click waits to show isn't scrolled back to.
+        if (moving)
+            clickWait.stop()
+    }
     onHeightChanged: rangeLater()
     onWidthChanged: {
         rangeLater()
