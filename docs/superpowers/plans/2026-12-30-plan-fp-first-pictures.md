@@ -73,6 +73,7 @@ Nothing below starts before a yes. The other tasks don't wait for it.
 - **PFP-R26** (after the last review) In the picture window a key acts on the picture shown alone. In the Asset browser's grid the keys act on the selection, which one sees there; whoever looks at the picture window doesn't see it. The selection itself stays as it is until an arrow key moves on.
 - **PFP-R27** (owner decision 2027-01-01, after trying full screen: not the whole screen, but a window of its own on a double click) An ordinary window instead, and a double click opens it, also in the Asset browser. Full screen goes with its key `F` (now `W`), and with the core's rule that a suite window which fills the screen is no game: a maximised window was never one. One window, which follows the panel, so that going through many pictures leaves no pile of windows. (the owner chose one window over one for each picture)
 - **PFP-R28** (owner decision 2027-01-01: Grid and Survey can't be told apart, so Survey gets a clear name) Survey stays and is called "Narrow down" in the window, with a line that says what X does there. Code, spec ids and stored values (`survey`) keep their name.
+- **PFP-R29** (after the second look at the window) The picture window doesn't close by itself when its picture goes. Closing gave the keyboard to the panel in the middle of the user's typing, so a second X in Narrow down rejected a take nobody had looked at, and in the Inbox dismissed the rest of the selection. It stays and says that the picture is no longer here; only a move of the user's shows the next one. For the same reason a click on another asset doesn't close it: it follows.
 
 ## Order of work
 
@@ -429,7 +430,7 @@ pub fn finish_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>, picture:
 
 ### Task 16: Large pictures
 
-(owner decision 2027-01-01, after the first try of the panel) The spec says what is built: APP-112, APP-143, Appendix J "Large pictures" and "App state", the shortcut map (PFP-R23 to PFP-R28).
+(owner decision 2027-01-01, after the first try of the panel) The spec says what is built: APP-112, APP-143, Appendix J "Large pictures" and "App state", the shortcut map (PFP-R23 to PFP-R29).
 
 **Files:** in `apps/lil-ui-kit/qml`: create `panels/review/ReviewBar.qml` and `core/PictureWindow.qml`; change `panels/review/{ReviewPanel,RoundGrid,TakeCell,LoupeView}.qml`, `panels/browser/{BrowserPanel,BrowserToolbar,AssetGrid,AssetTile,TakeStack}.qml`, `panels/settings/LoupeQuality.qml`; `crates/lil-qt/src/{browser_state,shortcuts}.rs` and `qt/layout.rs`; their tests.
 
@@ -438,6 +439,7 @@ pub fn finish_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>, picture:
 - [ ] The Asset browser opens an asset, a take of a stack and an Inbox item with a double click.
 - [ ] Survey is called "Narrow down" and says what it is for.
 - [ ] The window keeps its place and size, follows the panel, and has the keys of the panel that opened it, which act on the picture shown.
+- [ ] When its picture goes, the window stays and says so, and no key meant for it meets another picture.
 
 ### Task 15: The whole way, once for real
 
