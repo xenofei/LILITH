@@ -59,12 +59,14 @@ async fn an_id_that_names_no_profile_is_refused_with_the_file_it_stands_in() {
     let refused = async |args: Value| {
         let error = fx.call("test.choose", args).await.unwrap_err();
         assert_eq!(error.code, codes::RESOURCE_UNKNOWN.code);
-        assert_eq!(error.data.as_ref().unwrap()["ids"], json!(["anima"]));
+        let ids = json!(["anima", "qwen_image_2_1_turbo"]);
+        assert_eq!(error.data.as_ref().unwrap()["ids"], ids);
         error.message
     };
     assert_eq!(
         refused(json!({"wanted": "gone"})).await,
-        "There is no model profile `gone`. The profiles there are: `anima`."
+        "There is no model profile `gone`. The profiles there are: `anima`, \
+         `qwen_image_2_1_turbo`."
     );
     write_file(
         &fx.ws.join("lilith.yaml"),
@@ -73,7 +75,7 @@ async fn an_id_that_names_no_profile_is_refused_with_the_file_it_stands_in() {
     assert_eq!(
         refused(json!({})).await,
         "There is no model profile `gone`. It stands in the workspace's lilith.yaml as \
-         `models.image_generate`. The profiles there are: `anima`."
+         `models.image_generate`. The profiles there are: `anima`, `qwen_image_2_1_turbo`."
     );
     write_file(
         &fx.ws.join(r"projects\album\project.yaml"),
@@ -106,7 +108,8 @@ async fn a_broken_copy_still_hides_the_shipped_profile() {
     assert!(error.message.contains("steps"), "{}", error.message);
 
     let answer = fx.call("image.profiles", json!({})).await.unwrap();
-    assert_eq!(answer["profiles"], json!([]));
+    let rows = answer["profiles"].as_array().unwrap();
+    assert!(rows.iter().all(|p| p["id"] != "anima"), "{answer}");
     let refused = &answer["refused"][0];
     assert_eq!(
         (&refused["id"], &refused["name"], &refused["scope"]),
@@ -217,6 +220,12 @@ async fn the_list_shows_each_profile_with_the_state_of_its_files() {
     );
     let why = finish["why"].as_str().unwrap();
     assert!(why.contains("31 MB, in `models\\upscale_models`"), "{why}");
+    let qwen = row(&answer, "qwen_image_2_1_turbo");
+    assert_eq!(
+        (&qwen["scope"], &qwen["is_default"], &qwen["best_for"]),
+        (&json!("shipped"), &json!(false), &json!(["objects"]))
+    );
+    assert_eq!(qwen["finish"], Value::Null);
     assert_eq!(answer["refused"], json!([]));
     let asked = |r: &FakeRequest| r.path.contains("object_info");
     assert!(!fake.requests().iter().any(asked), "the loaders were asked");

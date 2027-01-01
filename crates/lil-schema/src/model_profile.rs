@@ -9,8 +9,56 @@ use crate::manifest::bare_sha256;
 use crate::paths::{check_component, check_rel_path};
 use crate::time::parse_date;
 
-/// The adapters there are: each builds the graph of one kind of model.
-const ADAPTERS: [&str; 1] = ["anima"];
+/// An adapter, which builds the graph of one kind of model, and what goes with it in a profile.
+struct Adapter {
+    name: &'static str,
+    /// Whether its graph takes a schedule of the model's own: then the quick settings need
+    /// `sigmas`, and otherwise no settings may have them.
+    own_schedule: bool,
+    /// Whether it draws a finish.
+    finishes: bool,
+}
+
+/// The adapters there are.
+const ADAPTERS: [Adapter; 2] = [
+    Adapter {
+        name: "anima",
+        own_schedule: false,
+        finishes: true,
+    },
+    Adapter {
+        name: "qwen_image_2_1",
+        own_schedule: true,
+        finishes: false,
+    },
+];
+
+impl Adapter {
+    /// Refuses `sigmas` or a `finish` in `data` that doesn't go with the adapter.
+    fn check(&self, data: &Field) -> Result<(), ProfileError> {
+        let (finish, sigmas) = (data.key("finish"), data.key("draft").key("sigmas"));
+        if self.own_schedule && sigmas.value.is_none() {
+            return Err(sigmas.refuse(&format!(
+                "is missing, and the adapter `{}` needs it",
+                self.name
+            )));
+        }
+        let finish_sigmas = finish.key("pass").key("sigmas");
+        for (field, goes) in [
+            (sigmas, self.own_schedule),
+            (finish_sigmas, self.own_schedule),
+            (finish, self.finishes),
+        ] {
+            if field.value.is_some() && !goes {
+                return Err(field.refuse(&format!(
+                    "doesn't go with the adapter `{}`, which takes none",
+                    self.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Why a profile was refused: one sentence that names the field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +136,8 @@ pub struct PassSettings {
     pub cfg: f64,
     pub sampler: String,
     pub scheduler: String,
+    /// The model's own schedule in place of one of ComfyUI's; `scheduler` is then `manual`.
+    pub sigmas: Option<Vec<f64>>,
     /// Text put before the prompt; empty when the profile has none.
     pub prefix: String,
     /// The profile's own negative text; empty when it has none.
@@ -155,12 +205,13 @@ impl ModelProfile {
         let data = Field::new(data, "");
         let adapter = data.key("adapter");
         let name = adapter.text()?;
-        if !ADAPTERS.contains(&name.as_str()) {
+        let Some(known) = ADAPTERS.iter().find(|a| a.name == name) else {
             return Err(adapter.refuse(&format!(
-                "names the adapter `{name}`, and there is only `{}`",
-                ADAPTERS.join("`, `")
+                "names the adapter `{name}`, and it is one of `{}`",
+                ADAPTERS.map(|a| a.name).join("`, `")
             )));
-        }
+        };
+        known.check(&data)?;
         let files = profile_files(&data.key("files"), &FILE_ROLES)?;
         let loras = data.key("loras").yes_or_no()?;
         let add_ons = data.key("add_ons").list_or_none(add_on)?;
@@ -215,15 +266,50 @@ fn profile_file(file: &Field, roles: &[FileRole]) -> Result<ProfileFile, Profile
     })
 }
 
+/// The `scheduler` of a pass whose schedule is its `sigmas`.
+const MANUAL: &str = "manual";
+
 fn pass_settings(pass: &Field) -> Result<PassSettings, ProfileError> {
+    let steps = pass.key("steps").whole()?;
+    let sigmas = sigmas(&pass.key("sigmas"), steps)?;
+    let scheduler = pass.key("scheduler");
+    let named = scheduler.text()?;
+    if (named == MANUAL) != sigmas.is_some() {
+        return Err(scheduler.refuse(&format!(
+            "is `{named}`, and it has to be `{MANUAL}` with `sigmas` and never without"
+        )));
+    }
     Ok(PassSettings {
-        steps: pass.key("steps").whole()?,
+        steps,
         cfg: pass.key("cfg").number()?,
         sampler: pass.key("sampler").text()?,
-        scheduler: pass.key("scheduler").text()?,
+        scheduler: named,
+        sigmas,
         prefix: pass.key("prefix").text_if_given()?.unwrap_or_default(),
         negative: pass.key("negative").text_if_given()?.unwrap_or_default(),
     })
+}
+
+/// The schedule of a pass of `steps`, when it has one of its own.
+fn sigmas(sigmas: &Field, steps: u32) -> Result<Option<Vec<f64>>, ProfileError> {
+    if sigmas.value.is_none() {
+        return Ok(None);
+    }
+    let numbers = sigmas.list(|n| n.number())?;
+    let needed = u64::from(steps) + 1;
+    if numbers.len() as u64 != needed {
+        return Err(sigmas.refuse(&format!(
+            "has {} numbers, and {steps} steps need {needed}",
+            numbers.len()
+        )));
+    }
+    if !numbers.is_sorted_by(|a, b| a > b) {
+        return Err(sigmas.refuse("has a number that isn't smaller than the one before it"));
+    }
+    if numbers.last() != Some(&0.0) {
+        return Err(sigmas.refuse("doesn't end with 0"));
+    }
+    Ok(Some(numbers))
 }
 
 fn finish_settings(finish: &Field) -> Result<Option<FinishSettings>, ProfileError> {
@@ -460,6 +546,15 @@ mod tests {
         data
     }
 
+    /// [`sample`] for the adapter with a schedule of its own.
+    fn scheduled() -> Value {
+        let mut data = sample();
+        data["adapter"] = json!("qwen_image_2_1");
+        data["draft"] = json!({"steps": 3, "cfg": 1, "sampler": "euler", "scheduler": "manual",
+                               "sigmas": [1, 0.75, 0.25, 0]});
+        data
+    }
+
     /// The sentence `parse` refuses the sample with once `change` is made to it.
     fn refusal(change: impl FnOnce(&mut Value)) -> String {
         let mut data = sample();
@@ -498,6 +593,60 @@ mod tests {
             said.contains("`adapter`") && said.contains("other"),
             "{said}"
         );
+        assert!(said.contains("`anima`, `qwen_image_2_1`"), "{said}");
+    }
+
+    #[test] // spec: IMG-099, IMG-112
+    fn a_schedule_of_the_models_own_is_read() {
+        let p = ModelProfile::parse(&scheduled()).unwrap();
+        assert_eq!(p.draft.sigmas.unwrap(), [1.0, 0.75, 0.25, 0.0]);
+        assert_eq!(p.draft.scheduler, "manual");
+        assert_eq!(ModelProfile::parse(&sample()).unwrap().draft.sigmas, None);
+    }
+
+    #[test] // spec: IMG-099, IMG-112
+    fn a_schedule_that_breaks_the_shape_is_refused_by_its_field() {
+        for (key, bad, field) in [
+            ("sigmas", json!([1, 0.75, 0]), "`draft.sigmas` has 3"),
+            ("sigmas", json!([1, 0.9, 0.75, 0.25, 0]), "`draft.sigmas`"),
+            ("sigmas", json!([]), "`draft.sigmas`"),
+            ("sigmas", json!([1, 0.25, 0.75, 0]), "`draft.sigmas`"),
+            ("sigmas", json!([1, 0.75, 0.75, 0]), "`draft.sigmas`"),
+            ("sigmas", json!([1, 0.75, 0.25, 0.1]), "`draft.sigmas`"),
+            ("sigmas", json!([1, 0.75, 0, -1]), "`draft.sigmas`"),
+            ("sigmas", json!([1, "0.75", 0.25, 0]), "`draft.sigmas[1]`"),
+            ("sigmas", json!("1, 0.75, 0.25, 0"), "`draft.sigmas`"),
+            ("scheduler", json!("simple"), "`draft.scheduler`"),
+        ] {
+            let mut data = scheduled();
+            data["draft"][key] = bad.clone();
+            let said = ModelProfile::parse(&data).unwrap_err().to_string();
+            assert!(said.contains(field), "{bad}: {said}");
+        }
+        let said = refusal(|d| d["draft"]["scheduler"] = json!("manual"));
+        assert!(said.contains("`draft.scheduler`"), "{said}");
+    }
+
+    /// The adapter would leave it out of its graph, and nobody would know.
+    #[test] // spec: IMG-099, IMG-112, PFP-R22
+    fn a_schedule_or_a_finish_that_does_not_go_with_the_adapter_is_refused() {
+        let refused = |data: &Value, field: &str, adapter: &str| {
+            let said = ModelProfile::parse(data).unwrap_err().to_string();
+            assert!(said.contains(field) && said.contains(adapter), "{said}");
+        };
+        let (own, finish) = (scheduled()["draft"].clone(), finishing()["finish"].clone());
+        let mut data = sample();
+        data["draft"] = own.clone();
+        refused(&data, "`draft.sigmas`", "`anima`");
+        let mut data = finishing();
+        data["finish"]["pass"] = own;
+        refused(&data, "`finish.pass.sigmas`", "`anima`");
+        let mut data = scheduled();
+        data["draft"] = sample()["draft"].clone();
+        refused(&data, "`draft.sigmas`", "`qwen_image_2_1`");
+        let mut data = scheduled();
+        data["finish"] = finish;
+        refused(&data, "`finish`", "`qwen_image_2_1`");
     }
 
     #[test] // spec: IMG-099

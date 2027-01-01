@@ -124,9 +124,12 @@ fn recipe(
         "licence": licence(&profile.licence),
         "environment": environment,
     });
-    let Value::Object(keys) = keys else {
+    let Value::Object(mut keys) = keys else {
         unreachable!("an object was written")
     };
+    if let Some(sigmas) = &pass.sigmas {
+        keys.insert("sigmas".into(), json!(sigmas));
+    }
     Ok(keys)
 }
 

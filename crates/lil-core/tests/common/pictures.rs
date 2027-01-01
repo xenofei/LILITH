@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 pub const DEADLINE: Duration = Duration::from_secs(60);
 pub const POLL: Duration = Duration::from_millis(10);
 
-/// The one profile's id.
+/// The id of the tests' own profile, which stands beside the shipped ones.
 pub const PROFILE: &str = "small";
 /// Its model files, a few bytes each: (role, folder, name, content).
 pub const FILES: [(&str, &str, &str, &[u8]); 3] = [
@@ -452,7 +452,11 @@ pub fn save_of(graph: &Value, seed: u64) -> String {
     let branch = |id: &String| id.parse::<u32>().expect("an id") / 100;
     let sampler = nodes
         .iter()
-        .find(|(_, n)| n["inputs"]["seed"] == seed)
+        .find(|(_, n)| {
+            ["seed", "noise_seed"]
+                .iter()
+                .any(|key| n["inputs"][key] == seed)
+        })
         .unwrap_or_else(|| panic!("no branch draws {seed}: {graph}"));
     nodes
         .iter()

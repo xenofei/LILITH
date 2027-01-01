@@ -184,6 +184,34 @@ fn a_negative_prompt_that_counts_for_nothing_is_said() {
     );
 }
 
+/// A model with a schedule of its own, and the adapter that takes it: every picture gets its own
+/// seed, and the recipe has the schedule and builds the graph that was sent.
+#[test] // spec: IMG-112, IMG-140, IMG-142, PFP-R4, PFP-R12, PFP-R21
+fn a_models_own_schedule_is_drawn_with_and_recorded() {
+    let mut rig = Rig::new();
+    let mut data = profile();
+    data["adapter"] = json!("qwen_image_2_1");
+    data["draft"] = json!({"steps": 3, "cfg": 1.0, "sampler": "euler", "scheduler": "manual",
+                           "sigmas": [1.0, 0.978453, 0.25, 0.0]});
+    data["finish"] = Value::Null;
+    save_profile(&rig.ws, "scheduled", &data);
+    let (called, job) = rig.ran(with(request(3), json!({"profile": "scheduled"})));
+    assert_eq!(job["status"], "succeeded", "{job}");
+    let run = &rig.runs(&called)[0];
+    let graph = rig.graphs().pop().unwrap();
+    assert_eq!(rig.pictures(&called, run, &graph), [7, 8, 9]);
+
+    let recipe = &run["recipe"];
+    assert_eq!(recipe["sigmas"], data["draft"]["sigmas"]);
+    assert_eq!(recipe["scheduler"], "manual");
+    assert_eq!(
+        recipe["adapter"],
+        json!({"id": "qwen_image_2_1", "version": 1})
+    );
+    assert_eq!(recipe["seeds"], json!([7, 8, 9]));
+    assert_eq!(unnamed(&graph), unnamed(&rebuilt(recipe)));
+}
+
 /// A file ComfyUI gives from a node that draws no picture, or a second one of a picture, is a
 /// fault of the suite. Nothing is recorded, and the pictures stay and are found.
 #[test] // spec: CORE-038, PFP-R4

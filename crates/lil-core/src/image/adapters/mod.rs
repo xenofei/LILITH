@@ -1,6 +1,7 @@
-//! The adapters (Appendix H "Model profiles", "Picture jobs", "Finish"; PFP-R1, PFP-R8, PFP-R13):
+//! The adapters (Appendix H "Model profiles", "Picture jobs", "Finish"; PFP-R1, PFP-R13, PFP-R20):
 //! each turns a profile, its files and a request into the one graph ComfyUI draws. A profile's
-//! `adapter` says which; there is one, [`anima`].
+//! `adapter` says which: [`anima`], the one that draws finishes too, or [`qwen_image_2_1`]. What
+//! their graphs share is in [`graph`].
 //!
 //! **Node ids.** 1 to 99 are the nodes all pictures share: the loaders, the texts, the add-ons, and
 //! for a finish the picture it starts from. The nodes of picture k are k·100 to k·100 + 99, so a
@@ -8,6 +9,8 @@
 //! fixed: what the engine says of a node can be compared between two runs.
 
 mod anima;
+mod graph;
+mod qwen_image_2_1;
 
 use std::path::PathBuf;
 
@@ -19,6 +22,7 @@ use super::Installed;
 use crate::engines::comfyui::handler::PromptInput;
 
 pub use anima::ANIMA_VERSION;
+pub use qwen_image_2_1::QWEN_IMAGE_2_1_VERSION;
 
 /// The most pictures of one request.
 pub(super) const MAX_PICTURES: u32 = 8;
@@ -56,6 +60,7 @@ pub fn draft_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>) -> Result
     }
     match p.adapter.as_str() {
         "anima" => anima::draft_graph(p, files, d),
+        "qwen_image_2_1" => qwen_image_2_1::draft_graph(p, files, d),
         _ => Err(unknown_adapter(p)),
     }
 }
@@ -65,7 +70,8 @@ pub fn draft_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>) -> Result
 /// of the finished picture ([`finished_size`](super::size::finished_size)).
 ///
 /// # Errors
-/// As [`draft_graph`]'s, for exactly one seed; `core.bug` too for a profile without a finish.
+/// As [`draft_graph`]'s, for exactly one seed; `core.bug` too for a profile without a finish and
+/// for an adapter that draws none.
 pub fn finish_graph(
     p: &ModelProfile,
     files: &Installed,
@@ -83,6 +89,8 @@ pub fn finish_graph(
     };
     match p.adapter.as_str() {
         "anima" => anima::finish_graph(finish, files, d, seed, picture),
+        // `ModelProfile::parse` lets no such profile through.
+        "qwen_image_2_1" => Err(bug("The adapter `qwen_image_2_1` draws no finish.")),
         _ => Err(unknown_adapter(p)),
     }
 }
@@ -94,6 +102,7 @@ pub fn finish_graph(
 pub fn version(p: &ModelProfile) -> Result<u32, ErrorBody> {
     match p.adapter.as_str() {
         "anima" => Ok(ANIMA_VERSION),
+        "qwen_image_2_1" => Ok(QWEN_IMAGE_2_1_VERSION),
         _ => Err(unknown_adapter(p)),
     }
 }

@@ -1,5 +1,5 @@
 //! ComfyUI's own node classes for making a picture (from a text or from a picture) and for
-//! enlarging one, as `/object_info` of ComfyUI 0.42.1 describes them, for
+//! enlarging one, as `/object_info` of ComfyUI 0.49.3 describes them, for
 //! [`FakeComfy::set_object_info`](super::FakeComfy::set_object_info).
 
 use serde_json::{Value, json};
@@ -22,9 +22,9 @@ pub struct ModelFiles<'a> {
     pub input: &'a [&'a str],
 }
 
-/// The fake's default classes, and the fifteen of a text-to-image, an image-to-image and an
-/// upscale graph. Each has its inputs, outputs, names, category and flags; tooltips, search words
-/// and the like are left out.
+/// The fake's default classes, the fifteen of a text-to-image, an image-to-image and an upscale
+/// graph, and the six that Qwen-Image 2.1 needs beside them. Each has its inputs, outputs, names,
+/// category and flags; tooltips, search words and the like are left out.
 pub fn for_pictures(files: &ModelFiles) -> Value {
     let mut classes = default_object_info();
     let mut add =
@@ -140,7 +140,8 @@ pub fn for_pictures(files: &ModelFiles) -> Value {
         &["IMAGE", "MASK"],
         json!({"required": {"image": [files.input, {"image_upload": true}]}}),
     );
-    // The two upscale-model classes are of ComfyUI's newer kind, which describes a list so.
+    // The two upscale-model classes and the six of Qwen-Image 2.1 are of ComfyUI's newer kind,
+    // which describes a list so.
     add(
         "UpscaleModelLoader",
         "Load Upscale Model",
@@ -168,6 +169,79 @@ pub fn for_pictures(files: &ModelFiles) -> Value {
             "width": side, "height": side,
             "crop": [["disabled", "center"]]}}),
     );
+    // Its growing list of reference pictures is left out: ComfyUI needs none of them.
+    add(
+        "TextEncodeQwenImage21",
+        "Text Encode Qwen Image 2.1",
+        "model/conditioning/qwen image",
+        &["CONDITIONING", "CONDITIONING", "LATENT"],
+        json!({"required": {
+                   "clip": ["CLIP", {}],
+                   "prompt": ["STRING", {"multiline": true, "dynamicPrompts": true}],
+                   "negative_prompt": ["STRING", {"multiline": true, "dynamicPrompts": true}],
+                   "resolution": ["INT", {"default": 1024, "min": 0, "max": 4096, "step": 32}]},
+               "optional": {"vae": ["VAE", {}]}}),
+    );
+    add(
+        "ManualSigmas",
+        "ManualSigmas",
+        "model/sampling/sigmas",
+        &["SIGMAS"],
+        json!({"required": {"sigmas": ["STRING", {"default": "1, 0.5", "multiline": false}]}}),
+    );
+    add(
+        "KSamplerSelect",
+        "KSamplerSelect",
+        "model/sampling/samplers",
+        &["SAMPLER"],
+        json!({"required": {
+            "sampler_name": ["COMBO", {"multiselect": false, "options": SAMPLERS}]}}),
+    );
+    add(
+        "CFGGuider",
+        "CFG Guider",
+        "model/sampling/guiders",
+        &["GUIDER"],
+        json!({"required": {
+            "model": ["MODEL", {}],
+            "positive": ["CONDITIONING", {}],
+            "negative": ["CONDITIONING", {}],
+            "cfg": ["FLOAT",
+                    {"default": 8.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01}]}}),
+    );
+    add(
+        "RandomNoise",
+        "RandomNoise",
+        "model/sampling/noise",
+        &["NOISE"],
+        json!({"required": {
+            "noise_seed": ["INT", {"default": 0, "min": 0, "max": u64::MAX,
+                                   "control_after_generate": true}]}}),
+    );
+    add(
+        "SamplerCustomAdvanced",
+        "SamplerCustomAdvanced",
+        "model/sampling/custom",
+        &["LATENT", "LATENT"],
+        json!({"required": {
+            "noise": ["NOISE", {}],
+            "guider": ["GUIDER", {}],
+            "sampler": ["SAMPLER", {}],
+            "sigmas": ["SIGMAS", {}],
+            "latent_image": ["LATENT", {}]}}),
+    );
+    for (class, names) in [
+        (
+            "TextEncodeQwenImage21",
+            json!(["positive", "negative", "latent"]),
+        ),
+        (
+            "SamplerCustomAdvanced",
+            json!(["output", "denoised_output"]),
+        ),
+    ] {
+        classes[class]["output_name"] = names;
+    }
     classes["SaveImage"]["output"] = json!(["IMAGE"]);
     classes["SaveImage"]["output_name"] = json!(["images"]);
     classes
@@ -202,13 +276,14 @@ const TEXT_ENCODER_TYPES: &[&str] = &[
     "cosmos", "lumina2", "wan", "hidream", "chroma", "ace", "omnigen2", "qwen_image",
     "hunyuan_image", "flux2", "ovis", "longcat_image", "cogvideox", "lens", "pixeldit",
     "ideogram4", "boogu", "krea2", "joyimage", "mage", "minimax", "yue2", "flux3", "moss_image",
+    "fibo2", "pan2",
 ];
 
-/// `KSampler`'s `sampler_name`.
+/// `sampler_name` of `KSampler` and `KSamplerSelect`.
 #[rustfmt::skip]
 const SAMPLERS: &[&str] = &[
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp", "heun", "heunpp2",
-    "exp_heun_2_x0", "exp_heun_2_x0_sde", "dpm_2", "dpm_2_ancestral", "lms", "dpm_fast",
+    "exp_heun_2_x0", "exp_heun_2_x0_sde", "dpm_2", "dpm_2_ancestral", "lms", "ab3", "dpm_fast",
     "dpm_adaptive", "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp", "dpmpp_sde",
     "dpmpp_sde_gpu", "dpmpp_2m", "dpmpp_2m_cfg_pp", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu",
     "dpmpp_2m_sde_heun", "dpmpp_2m_sde_heun_gpu", "dpmpp_3m_sde", "dpmpp_3m_sde_gpu", "ddpm",

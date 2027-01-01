@@ -3,9 +3,14 @@
 //! which picture a node belongs to; and the graph of a finish ("Finish"; PFP-R13). No engine runs
 //! here: each graph is checked against the node classes as ComfyUI describes them.
 //!
+//! What is special to the adapter `qwen_image_2_1` is in `image_adapters/qwen_image_2_1.rs`.
+//!
 //! The whole graphs are the committed files under `tests/image_adapters/`. Set
 //! `LIL_BLESS_SNAPSHOTS=1` to rewrite them from the present adapter, then review the diff; a
 //! changed graph needs a new adapter version.
+
+#[path = "image_adapters/qwen_image_2_1.rs"]
+mod qwen_image_2_1;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -30,16 +35,22 @@ const UPSCALER: &str = "larger.safetensors";
 const ADD_ONS: [&str; 2] = ["first.safetensors", r"more\second.safetensors"];
 
 /// Every node class the graphs use. The checks on the real engine look for each of them there.
-const NODE_CLASSES: [&str; 14] = [
+const NODE_CLASSES: [&str; 20] = [
+    "CFGGuider",
     "CLIPLoader",
     "CLIPTextEncode",
     "EmptyLatentImage",
     "ImageScale",
     "ImageUpscaleWithModel",
     "KSampler",
+    "KSamplerSelect",
     "LoadImage",
     "LoraLoaderModelOnly",
+    "ManualSigmas",
+    "RandomNoise",
+    "SamplerCustomAdvanced",
     "SaveImage",
+    "TextEncodeQwenImage21",
     "UNETLoader",
     "UpscaleModelLoader",
     "VAEDecode",
@@ -48,7 +59,15 @@ const NODE_CLASSES: [&str; 14] = [
 ];
 
 /// The committed graphs.
-const GOLDENS: [&str; 4] = ["anima_one", "anima_three", "anima_add_ons", "anima_finish"];
+const GOLDENS: [&str; 7] = [
+    "anima_one",
+    "anima_three",
+    "anima_add_ons",
+    "anima_finish",
+    "qwen_image_2_1_one",
+    "qwen_image_2_1_three",
+    "qwen_image_2_1_add_ons",
+];
 
 /// A profile whose quick settings have `cfg` and the given texts.
 fn profile(cfg: f64, prefix: &str, negative: &str) -> ModelProfile {

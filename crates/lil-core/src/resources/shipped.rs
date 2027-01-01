@@ -6,7 +6,10 @@ use std::sync::LazyLock;
 use super::Resource;
 
 /// The files, each a whole resource file.
-const FILES: [&str; 1] = [include_str!("../../profiles/anima.json")];
+const FILES: [&str; 2] = [
+    include_str!("../../profiles/anima.json"),
+    include_str!("../../profiles/qwen_image_2_1_turbo.json"),
+];
 
 static SHIPPED: LazyLock<Vec<Resource>> = LazyLock::new(|| {
     FILES
@@ -33,10 +36,18 @@ mod tests {
         for profile in of_kind("model_profile") {
             let read = ModelProfile::parse(&profile.data).unwrap();
             assert!(read.add_ons.is_empty(), "a shipped profile names none");
-            assert!(read.best_for.is_empty(), "only a comparison fills it");
+            assert_eq!(read.licence.flags, ["non_commercial"]);
         }
-        let anima = of_kind("model_profile").find(|r| r.id == "anima").unwrap();
-        let anima = ModelProfile::parse(&anima.data).unwrap();
-        assert_eq!(anima.licence.flags, ["non_commercial"]);
+    }
+
+    /// Only a comparison's verdict fills `best_for` (AI-259).
+    #[test] // spec: AI-259, IMG-112, IMG-189
+    fn qwen_is_best_for_objects_and_anima_for_nothing_yet() {
+        let best_for = |id: &str| {
+            let profile = of_kind("model_profile").find(|r| r.id == id).unwrap();
+            ModelProfile::parse(&profile.data).unwrap().best_for
+        };
+        assert_eq!(best_for("anima"), [""; 0]);
+        assert_eq!(best_for("qwen_image_2_1_turbo"), ["objects"]);
     }
 }
