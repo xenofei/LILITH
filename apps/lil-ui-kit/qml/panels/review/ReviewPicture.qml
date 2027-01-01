@@ -9,6 +9,10 @@
 // Large view's (Home and End in the round), Survey's cells; in Compare, which shows two pictures, from
 // the one side to the other. The other keys go to the panel as they are; a view's key and A (a note)
 // bring the panel to the front first, and that view or the note has the keyboard.
+//
+// It closes when what it shows goes: the take (RoundGrid's `currentGone`, which Compare's active side
+// shares), Survey's active cell (also by X here), or the signed-off version, when a newer one or an open
+// round takes its place.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -43,6 +47,25 @@ PictureSource {
     message: review.message.text
     bindings: review.bindings
     stateDir: review.stateDir
+
+    // The signed-off version the panel shows, "" with an open round.
+    readonly property string _version: !review.hasOpenRound && review._sealed ? review._sealed.version : ""
+    property string _versionBefore
+    on_VersionChanged: {
+        if (_versionBefore !== "")
+            close()
+        _versionBefore = _version
+    }
+
+    Connections {
+        target: root.review.grid
+        function onCurrentGone() { root.close() }
+    }
+
+    Connections {
+        target: root.review.survey
+        function onActiveGone() { root.close() }
+    }
 
     // Shows the current take, or what else the view has as its one. The bar's button pressed by mouse
     // while the keyboard was in another panel: the view has it first, so that it comes back there.

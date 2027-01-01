@@ -26,6 +26,7 @@
 // click only once a second one can no longer follow, so that it lands on the same cell, and not at all
 // when the user scrolls before that.
 //
+// `currentGone()`: a re-read no longer has the current take (it says so before another is current).
 // `openAsked()`: the current take should open large: a double click on its cell, Enter, or the button on
 // its picture (LargeButton).
 // `currentQaText` is the current take's QA checks ("seams: fail; size: pass", plain; the first 50,
@@ -72,6 +73,7 @@ ListView {
     }
     readonly property int takeCount: rounds.reduce((n, r) => n + r.count, 0)
 
+    signal currentGone()
     signal openAsked()
 
     // AssetDetail's `takes` roles (TakeRoles.js).
@@ -159,6 +161,7 @@ ListView {
         const n = m ? m.rowCount() : 0
         const list = []
         const picked = {}
+        let held = currentTake === 0
         let cur = null
         for (let i = 0; i < n; ++i) {
             const ix = m.index(i, 0)
@@ -173,11 +176,14 @@ ListView {
                 picked[cur.run_id] = []
             }
             cur.count++
+            held = held || (cur.run_id === currentRunId && m.data(ix, _takeRole) === currentTake)
             if (m.data(ix, _flagRole) === "pick")
                 picked[cur.run_id].push(m.data(ix, _takeRole))
         }
         for (const id in picked)
             picked[id].sort((a, b) => a - b)
+        if (!held)
+            currentGone()
         if (JSON.stringify(picked) !== JSON.stringify(picks))
             picks = picked
         if (JSON.stringify(list) !== JSON.stringify(rounds)) {

@@ -439,6 +439,94 @@ ReviewCase {
         verify(!opened)
     }
 
+    // Its take goes, by whatever hand: the window closes and never goes on to a take nobody chose.
+    function test_it_closes_when_its_take_goes_data() {
+        const r2Gone = detailOf("img_dock", [round(r3, "2026-12-01T09:00:00Z", 2)])
+        const take1Gone = twoRounds("img_dock")
+        const runs = take1Gone.structured.candidate_runs
+        const at = runs.findIndex(r => r.run_id === r2)
+        runs[at].files = runs[at].files.filter(f => f.take !== 1)
+        return [
+            {tag: "Grid: its round is signed off", view: "grid", answer: r2Gone},
+            {tag: "Grid: the take is gone", view: "grid", answer: take1Gone},
+            {tag: "Large: its round is rejected", view: "loupe", answer: r2Gone},
+            {tag: "Large: no round is left", view: "loupe", answer: sealedOnly("img_dock")},
+            {tag: "Compare: the take is gone", view: "compare", answer: take1Gone},
+            {tag: "Narrow down: rejected elsewhere", view: "survey", answer: twoRounds("img_dock", {1: "reject"})},
+            {tag: "Narrow down: its round is signed off", view: "survey", answer: r2Gone}
+        ]
+    }
+
+    function test_it_closes_when_its_take_goes(row) { // spec: APP-112
+        const t = review()
+        show(t, row.view)
+        openWindow(t)
+        shows(t, r2, 1)
+        const zoom = part(t, "pictureView")
+        const after = []
+        zoom.pathChanged.connect(() => { if (win(t)) after.push(zoom.path) })
+        t.panel.detail.reload()
+        answerRead(t, row.answer)
+        tryVerify(() => !win(t), 3000, "closed")
+        compare(after, [], "no other picture first")
+        tryVerify(() => t.host.active, 3000, "the keyboard is back in the panel's window")
+    }
+
+    // In Narrow down X takes the picture away: the window doesn't go on to the next by itself. Shift+X
+    // moves on first.
+    function test_x_in_narrow_down_data() {
+        return [{tag: "X", modifiers: Qt.NoModifier, stays: false}, {tag: "Shift+X", modifiers: Qt.ShiftModifier, stays: true}]
+    }
+
+    function test_x_in_narrow_down(row) { // spec: APP-112, APP-142, APP-143
+        const t = review()
+        show(t, "survey")
+        openWindow(t)
+        keyClick(Qt.Key_X, row.modifiers)
+        t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        t.panel.detail.reload()
+        answerRead(t, twoRounds("img_dock", {1: "reject"}))
+        tryVerify(() => t.panel.survey.list.count === 3, 2000)
+        compare(!!win(t), row.stays)
+        compare(current(t), [r2, 2])
+        if (row.stays)
+            shows(t, r2, 2)
+    }
+
+    // What the picture is marked as, and what goes beside it, closes nothing.
+    function test_it_stays_while_its_take_does() { // spec: APP-112
+        const t = review()
+        openWindow(t)
+        for (const answer of [twoRounds("img_dock", {1: "reject"}), twoRounds("img_dock", {1: "pick"}),
+                              detailOf("img_dock", [round(r2, "2026-11-20T09:00:00Z", 4)])]) {
+            t.panel.detail.reload()
+            answerRead(t, answer)
+            wait(30)
+            shows(t, r2, 1)
+        }
+    }
+
+    // The signed-off version shown: a newer one, or a round that opens, isn't the picture the user chose.
+    function test_it_closes_when_another_version_or_a_round_takes_its_place_data() {
+        const newer = sealedOnly("img_dock")
+        newer.structured.approved_version = newer.structured.version = "1.1.0"
+        newer.structured.display.path = "projects/p/assets/img_dock/v1.1.0/a.png"
+        return [{tag: "a version", answer: newer}, {tag: "a round", answer: twoRounds("img_dock")}]
+    }
+
+    function test_it_closes_when_another_version_or_a_round_takes_its_place(row) { // spec: APP-112
+        const t = review("", null, sealedOnly("img_dock"))
+        show(t, "loupe")
+        openWindow(t)
+        t.panel.detail.reload()
+        answerRead(t, sealedOnly("img_dock"))
+        wait(30)
+        verify(!!win(t), "read again, the same: it stays")
+        t.panel.detail.reload()
+        answerRead(t, row.answer)
+        tryVerify(() => !win(t), 3000, "closed")
+    }
+
     // The user has gone back to the panel's window (on another screen): the keyboard stays there.
     function test_it_takes_no_keyboard_it_hasnt() { // spec: APP-112
         const t = review()

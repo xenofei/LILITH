@@ -541,6 +541,46 @@ LargePictureCase {
         tryVerify(() => !win(t), 3000, "closed")
     }
 
+    // The stack's take goes, or a new round takes its place: the take of the same number there is another
+    // picture. A flag, a rating or a take beside it changes nothing.
+    function test_it_closes_when_its_take_goes_data() {
+        const files = (run, takes) => takes.map(n => Shapes.runFile(run, "take" + n + ".png", {take: n, primary: true}))
+        const answer = runs => Shapes.tool(Object.assign(Shapes.assetGetResult("p", "hero"), {candidate_runs: runs}))
+        const first = state => Shapes.candidateRun(run, state, "2026-12-01T09:00:00Z", files(run, [1, 2, 3]))
+        const next = "r_20261202_0900"
+        return [
+            {tag: "a new round", stays: false, answer: answer([first("open"),
+                Shapes.candidateRun(next, "open", "2026-12-02T09:00:00Z", files(next, [1, 2, 3]))])},
+            {tag: "the take is gone", stays: false, answer: answer([
+                Shapes.candidateRun(run, "open", "2026-12-01T09:00:00Z", files(run, [1, 3]))])},
+            {tag: "the round is signed off", stays: false, answer: answer([first("selected")])},
+            {tag: "another flag", stays: true, answer: heroDetail({2: "reject"}, {2: 1})},
+            {tag: "a take beside it is gone", stays: true, answer: answer([
+                Shapes.candidateRun(run, "open", "2026-12-01T09:00:00Z", files(run, [2, 3]))])}
+        ]
+    }
+
+    function test_it_closes_when_its_take_goes(row) { // spec: APP-112, APP-163
+        const t = browse()
+        openStack(t)
+        openWindow(t)
+        keyClick(Qt.Key_Right)
+        const zoom = part(t, "pictureView")
+        const after = []
+        const was = zoom.path
+        zoom.pathChanged.connect(() => { if (win(t)) after.push(zoom.path) })
+        t.panel.detail.reload()
+        tryVerify(() => open(t.core, "asset.get").length === 1, 3000)
+        t.core.respond(open(t.core, "asset.get")[0].id, row.answer)
+        if (row.stays) {
+            wait(60)
+            compare([zoom.path, part(t, "pictureLine").text.indexOf("take 2 of") > 0], [was, true])
+        } else {
+            tryVerify(() => !win(t), 3000, "closed")
+            compare(after, [], "no other picture first")
+        }
+    }
+
     // Another asset gone, and a reload that still lists the one shown: it stays.
     function test_it_stays_while_its_asset_does() { // spec: APP-112
         const t = browse()

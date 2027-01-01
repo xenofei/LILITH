@@ -6,8 +6,9 @@
 // the grid's current tile, selected alone, or the stack's take; the grid follows, and every other key
 // goes to the panel's culling keys, for the asset or item shown alone: nobody sees here what else is
 // selected, and the selection stays as it is. G brings the grid to the front, and so does P in the Inbox,
-// whose dialog opens there; E, C and N bring Review's views. It closes when the asset or item it shows leaves the list (the grid
-// then has another tile current, which nobody chose); at another source or workspace the panel closes it.
+// whose dialog opens there; E, C and N bring Review's views. It closes when what it shows goes
+// (AssetGrid's `currentGone`): another tile or take is current then, which nobody chose. At another source
+// or workspace the panel closes it.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -21,7 +22,14 @@ PictureSource {
 
     readonly property var _grid: browser.grid
     readonly property var _stack: browser.takeStack
-    readonly property var _take: _stack.ready && _stack.current ? browser.detail.takes.get(_stack.current.row) : null
+    // The stack's current take, null without one; and whether the rows are already those of a re-read that
+    // the stack hasn't followed yet, so that its row is another take's.
+    readonly property var _at: _stack.ready ? _stack.current : null
+    readonly property var _take: {
+        const t = _at ? browser.detail.takes.get(_at.row) : null
+        return t && t.run_id === _at.run_id && t.take === _at.take ? t : null
+    }
+    readonly property bool _rereading: !!_at && !_take
     // The asset or item shown, which the keys act on: the open stack's, else the current tile's. (A tile
     // made current while the list is read again leaves the stack open.)
     readonly property string _shown: _grid.expandedRef !== "" ? _grid.expandedRef : _grid.currentRef
@@ -32,13 +40,11 @@ PictureSource {
         const at = browser.assets.rowOf(_shown)
         return at >= 0 ? browser.assets.get(at) : null
     }
-    // The ref the user chose, by now maybe not the current tile's: gone from the list, it closes the window.
-    property string _ref
 
     panel: browser
     panelId: "browser"
     picture: {
-        if (!_row)
+        if (!_row || _rereading)
             return null
         const name = Core.shownText(_row.name !== "" ? _row.name : _row.asset_id, 200)
         if (_take)
@@ -55,17 +61,8 @@ PictureSource {
 
     function open() {
         quality = browser._readLoupe() !== "speed"
-        _ref = _shown
         ++_revision
         show()
-    }
-
-    function _listChanged() {
-        if (!window)
-            return
-        ++_revision
-        if (browser.assets.rowOf(_ref) < 0)
-            close()
     }
 
     onLeaving: from => {
@@ -95,13 +92,13 @@ PictureSource {
 
     Connections {
         target: root._grid
-        function onSelectionEdited() { root._ref = root._shown }
+        function onCurrentGone() { root.close() }
     }
 
     Connections {
-        target: root.browser.assets
-        function onDataChanged() { root._listChanged() }
-        function onRowsRemoved() { root._listChanged() }
-        function onModelReset() { root._listChanged() }
+        target: root.window ? root.browser.assets : null
+        function onDataChanged() { ++root._revision }
+        function onRowsRemoved() { ++root._revision }
+        function onModelReset() { ++root._revision }
     }
 }
