@@ -70,6 +70,7 @@ Nothing below starts before a yes. The other tasks don't wait for it.
 - **PFP-R23** (owner decision 2027-01-01: Review shows its pictures larger, and a click opens one) What Review could do with keys alone gets buttons. A click still chooses a take, since the keys act on the chosen one; the double click, Enter and the button on the picture open it.
 - **PFP-R24** Full screen is a window that borrows everything: the picture from the panel's current take, the zoom from `ZoomView`, the keys from the panel's own handler. So a flag set there is the same call as in the panel, and nothing can differ between the two.
 - **PFP-R25** The size of Review's pictures is one setting, not one for each asset: an asset is open for minutes, a screen stays. 256 is the default, since a draft of 832 × 1216 can't be judged at 160.
+- **PFP-R26** (after the last review) In full screen a key acts on the picture shown alone. In the Asset browser's grid the keys act on the selection, which one sees there; under a full-screen window nobody sees it. The selection itself stays as it is until an arrow key moves on.
 
 ## Order of work
 
