@@ -12,6 +12,11 @@
 //                tier at the screen's scale, scaled, whatever the zoom
 //   interactive  false: no wheel, pinch, drag, double click or key changes the view (a note being
 //                drawn in the overlay)
+//   fills        true: fit fills the view, a small original scaled up too (the full-screen picture);
+//                false (the default): never more than one picture pixel per screen pixel (below)
+//   lingerMs     how long the picture of the path before stays on screen, where it was, while the new
+//                path's first one is pending; 0 (the default): not at all. After it the placeholder
+//                shows.
 //   follows      another ZoomView, or null (below)
 // The view, readable and writable, clamped whoever sets it:
 //   centreX, centreY   the picture point at the middle of the view, as fractions 0 to 1 of the
@@ -93,11 +98,11 @@
 // pans, a double click switches between fit and full about the pointer; the picture point under
 // the pointer stays under it, except where the pan limits forbid: on an axis where the picture is
 // larger than the view its edge never comes inside the view's edge, on one where it is smaller it
-// is centred. A double click is two clicks within Qt.styleHints.mouseDoubleClickInterval and
-// mouseDoubleClickDistance of each other; a drag between them cancels the first. The pointer
+// is centred. A double click is DoubleClick's; a drag between its clicks cancels the first. The pointer
 // handlers sit in one child item, `zoomPointer`, below the picture and the overlay. Keys, only
 // while it has the keyboard and `interactive`: + and = zoom in, - out (about the middle, × 1.25),
-// Shift with an arrow pans by a tenth of the view, Return or Enter switches between fit and full.
+// Shift with an arrow pans by a tenth of the view, Return or Enter switches between fit and full
+// (once, however long it is held).
 // Where fit is full (a Speed render scaled up to fill), Return, the double click and the press
 // action do nothing. Any other key goes on to what holds the view. A click gives it the keyboard
 // when it is a tab stop (activeFocusOnTab, the default; quick look sets it off: it has no keys) and
@@ -135,6 +140,8 @@ Item {
     property string mediaKind: "other"
     property bool quality: true
     property bool interactive: true
+    property bool fills: false
+    property int lingerMs: 0
     property ZoomView follows: null
 
     property real centreX: 0.5
@@ -173,9 +180,9 @@ Item {
     property bool _original: false
     // Logical pixels per full picture pixel at zoom 1; 0 while nothing is shown. Capped at one
     // picture pixel per screen pixel under Quality and for a known original; a 512-tier render
-    // under Speed that isn't the original is scaled up to fit.
+    // under Speed that isn't the original is scaled up to fit, and so is every picture with `fills`.
     readonly property real _fit: _fullW > 0 && _fullH > 0 && width > 0 && height > 0
-                                 ? Math.min(width / _fullW, height / _fullH, quality || _original ? 1 / _dpr : Infinity) : 0
+                                 ? Math.min(width / _fullW, height / _fullH, (quality || _original) && !fills ? 1 / _dpr : Infinity) : 0
     // The shape (width / height) of the last picture this view showed, 0 before the first: a new
     // path's first ask covers the long side that shape has at fit.
     property real _lastShape: 0
@@ -657,12 +664,37 @@ Item {
         const now = Date.now()
         const quick = _pathMs > 0 && now - _pathMs < rest.interval
         _pathMs = path === "" ? 0 : now
+        if (lingerMs > 0 && _front && path !== "")
+            _linger()
         _restart(quick)
     }
     onQualityChanged: {
         _hiddenView = null
         _restart()
     }
+    // The picture shown stays for `lingerMs`, where it is, in an image of its own (its render is in
+    // Qt's cache, so it shows at once), while the next path has nothing to show.
+    function _linger() {
+        const r = pictureRect
+        before.source = _front.source
+        before.x = r.x
+        before.y = r.y
+        before.width = r.width
+        before.height = r.height
+        lingering.restart()
+    }
+
+    Timer {
+        id: lingering
+        interval: root.lingerMs
+        onTriggered: before.source = ""
+    }
+
+    on_StateChanged: {
+        if (_state !== "pending")
+            before.source = ""
+    }
+
     // Hidden (or no size): the view is kept, with the size shown and the full size when it is known
     // (a named original, or a render that is the original), for the same path's next show.
     on_ActiveChanged: {
@@ -708,11 +740,8 @@ Item {
     // The press now began on an overlay child: the view's drag stays off until it is released.
     property bool _pressOnChild: false
 
-    // A second tap within the double-click interval, near the first, switches fit and full. Timed
-    // by the clock rather than TapHandler's tapCount, which reads the events' own timestamps (a test's
-    // events are spaced past the interval).
-    property real _lastTapMs: 0
-    property point _lastTapAt: Qt.point(0, 0)
+    // A double click switches fit and full.
+    DoubleClick { id: clicks }
 
     // The pointer handlers, in one item filling the view, below the picture and the overlay, so an
     // overlay child has a press first. (The accessibility walk knows them by this item's name.)
@@ -751,7 +780,7 @@ Item {
             enabled: root.interactive && root._state === "ready" && !root._pressOnChild
             onActiveChanged: {
                 if (active)
-                    root._lastTapMs = 0
+                    clicks.forget()
             }
             onTranslationChanged: delta => root.panBy(delta.x, delta.y)
         }
@@ -761,21 +790,13 @@ Item {
             onTapped: point => {
                 const at = point.position
                 if (root._onOverlayChild(at.x, at.y)) {
-                    root._lastTapMs = 0
+                    clicks.forget()
                     return
                 }
                 if (root.activeFocusOnTab && !root.activeFocus)
                     root.forceActiveFocus(Qt.MouseFocusReason)
-                const now = Date.now()
-                const near = Math.abs(at.x - root._lastTapAt.x) <= Qt.styleHints.mouseDoubleClickDistance
-                             && Math.abs(at.y - root._lastTapAt.y) <= Qt.styleHints.mouseDoubleClickDistance
-                if (now - root._lastTapMs <= Qt.styleHints.mouseDoubleClickInterval && near) {
-                    root._lastTapMs = 0
+                if (clicks.tapped(at))
                     root._toggle(at.x, at.y)
-                } else {
-                    root._lastTapMs = now
-                    root._lastTapAt = at
-                }
             }
         }
     }
@@ -798,7 +819,8 @@ Item {
             break
         case Qt.Key_Return:
         case Qt.Key_Enter:
-            _toggle(width / 2, height / 2)
+            if (!event.isAutoRepeat)
+                _toggle(width / 2, height / 2)
             break
         case Qt.Key_Left:
             if (!shift)
@@ -831,9 +853,17 @@ Item {
     // While the core makes it, and while its first PNG loads (as ThumbImage).
     Rectangle {
         anchors.fill: parent
-        visible: root._state === "pending"
+        visible: root._state === "pending" && !before.visible
         radius: Theme.radius
         color: Theme.surfaceRaised
+    }
+
+    // The picture before, for a moment (`lingerMs`).
+    Image {
+        id: before
+        visible: root._state === "pending" && status === Image.Ready
+        fillMode: Image.Stretch
+        smooth: true
     }
 
     Image {

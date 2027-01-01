@@ -22,7 +22,11 @@
 // the first and the last take; a click makes a cell current. The current take is kept through a
 // re-read by its run and number; when it has gone, the take at the place it had in the order (kept
 // as `currentPlace`, never worked out again from old offsets against new rows; the last when there
-// are fewer) is current; with no open round there is none. The current cell is scrolled into view.
+// are fewer) is current; with no open round there is none. The current cell is scrolled into view; after a
+// click only once a second one can no longer follow, so that it lands on the same cell.
+//
+// `openAsked()`: the current take should open large: a double click on its cell, Enter, or the button on
+// its picture (LargeButton).
 // `currentQaText` is the current take's QA checks ("seams: fail; size: pass", plain; the first 50,
 // then "and N more"), for the panel's QA line.
 //
@@ -67,6 +71,8 @@ ListView {
     }
     readonly property int takeCount: rounds.reduce((n, r) => n + r.count, 0)
 
+    signal openAsked()
+
     // AssetDetail's `takes` roles (TakeRoles.js).
     readonly property int _runIdRole: TakeRoles.role("run_id")
     readonly property int _roundRole: TakeRoles.role("round")
@@ -98,6 +104,7 @@ ListView {
     }
 
     onWidthChanged: Qt.callLater(showCurrent)
+    onPicturePxChanged: Qt.callLater(_resized)
     onContentYChanged: Qt.callLater(updateRange)
     onHeightChanged: Qt.callLater(updateRange)
     onColumnsChanged: Qt.callLater(updateRange)
@@ -115,6 +122,11 @@ ListView {
         case Qt.Key_Down: moveLine(1); break
         case Qt.Key_Home: toFlat(0); break
         case Qt.Key_End: toFlat(takeCount - 1); break
+        case Qt.Key_Return:
+        case Qt.Key_Enter:
+            if (currentTake > 0 && !event.isAutoRepeat)
+                openAsked()
+            break
         default: return
         }
         event.accepted = true
@@ -254,7 +266,8 @@ ListView {
     }
 
     // Makes run `runId`'s take `take` current; with `focus` the grid takes the keyboard (a click).
-    function choose(runId, take, focus) {
+    // `quiet`: not scrolled to.
+    function choose(runId, take, focus, quiet) {
         if (flatOf(runId, take) < 0)
             return
         currentRunId = runId
@@ -263,7 +276,33 @@ ListView {
         readCurrentQa()
         if (focus)
             forceActiveFocus(Qt.MouseFocusReason)
-        showCurrent()
+        if (!quiet)
+            showCurrent()
+    }
+
+    DoubleClick { id: clicks }
+
+    Timer {
+        id: showLater
+        interval: Qt.styleHints.mouseDoubleClickInterval
+        onTriggered: root.showCurrent()
+    }
+
+    // A click on a take's cell, at `at` in the window (above).
+    function cellTapped(runId, take, at) {
+        choose(runId, take, true, true)
+        if (clicks.tapped(at, runId + "#" + take)) {
+            showLater.stop()
+            openAsked()
+        } else {
+            showLater.restart()
+        }
+    }
+
+    // The button on a take's picture.
+    function openTake(runId, take) {
+        choose(runId, take, true, true)
+        openAsked()
     }
 
     // Round `runId` from its heading on, with its first take current; false when it isn't open here.
@@ -327,7 +366,18 @@ ListView {
         return item ? item.cellOf(take) : null
     }
 
-    // The current cell scrolled into view.
+    // Other pictures' size: the rounds laid out anew, and the current take still in view.
+    function _resized() {
+        for (let i = 0; i < rounds.length; ++i) {
+            const item = itemAtIndex(i)
+            if (item)
+                item.layOut()
+        }
+        forceLayout()
+        showCurrent()
+    }
+
+    // The current cell scrolled into view; its top, when it is taller than the view.
     function showCurrent() {
         const f = flatOf(currentRunId, currentTake)
         const at = f >= 0 ? placeOf(f) : null
@@ -346,7 +396,7 @@ ListView {
         if (top < contentY)
             contentY = top
         else if (bottom > contentY + height)
-            contentY = bottom - height
+            contentY = Math.min(top, bottom - height)
         Qt.callLater(updateRange)
     }
 
@@ -402,6 +452,11 @@ ListView {
                     return c
             }
             return null
+        }
+
+        // The cells placed now, not at the next polish.
+        function layOut() {
+            cellsGrid.forceLayout()
         }
 
         objectName: "round_" + round

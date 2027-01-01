@@ -983,7 +983,7 @@ TestCase {
         // Grid with Space held: the quick look's picture is no tab stop (the grid keeps the
         // keyboard) and has no actions; its wheel, drag and double click have no keys by design
         // (Loupe has them), so its pointer handlers (zoomPointer) are what the walk exempts, and
-        // nothing else.
+        // nothing else but the button on a take's picture (no tab stop: Enter does the same).
         showAsset(core, panel, "img_dock", twoRounds("img_dock"), "grid")
         panel.grid.forceActiveFocus()
         keyPress(Qt.Key_Space)
@@ -993,7 +993,8 @@ TestCase {
             answerThumbs(core)
             return pic.pictureState === "ready"
         }, 5000, "its picture shows")
-        compare(walk.report(panel, item => item.objectName === "zoomPointer" && !item.parent.activeFocusOnTab), [])
+        compare(walk.report(panel, item => item.objectName === "showLarge"
+                                            || (item.objectName === "zoomPointer" && !item.parent.activeFocusOnTab)), [])
         compare(LilShim.accessibleOf(pic).name, "t1.png, fit")
         keyRelease(Qt.Key_Space)
     }

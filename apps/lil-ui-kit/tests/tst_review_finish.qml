@@ -193,7 +193,7 @@ TestCase {
         answerModels(t, Shapes.imageProfiles([Shapes.imageProfile({finish: row.finish})]))
         compare(state(t), [true, label, row.on])
         compare(t.button.why, row.why)
-        compare(walk.report(t.panel), [])
+        compare(walk.report(t.panel, item => item.objectName === "showLarge"), [])
         if (row.on)
             return
         // The pointer and the keyboard both find the reason.
@@ -406,7 +406,7 @@ TestCase {
         keyClick(Qt.Key_Return)
         compare(open_(t.core, "image.finish").length, 1)
         tryVerify(() => t.panel.grid.activeFocus, 2000, "the takes have the keyboard again")
-        compare(walk.report(t.panel), [])
+        compare(walk.report(t.panel, item => item.objectName === "showLarge"), [])
         // The core goes away: it is off.
         choose(t, 1, 2)
         t.core.applyState({connection: "reconnecting"})

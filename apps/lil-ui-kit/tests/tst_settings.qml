@@ -1294,7 +1294,7 @@ TestCase {
         let c = card(stateWith("speed"))
         compare(c.title, "Large previews")
         compare(c.choice.currentText, "Speed")
-        compare(c.choice.Accessible.name, "Loupe and quick look")
+        compare(c.choice.Accessible.name, "Large view and quick look")
         compare(findNamed(c, "loupeQualityLine").text, "Scales the preview: faster, and softer when zoomed.")
         c = card(stateWith())
         compare(c.choice.currentText, "Quality", "no key: Quality")

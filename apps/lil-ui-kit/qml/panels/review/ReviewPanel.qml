@@ -14,15 +14,17 @@
 // "loupe", "compare", "survey"]; each view but the grid is a Loader in the middle Item, made only
 // while `shownView` names it and there is something to show, and `_takeKeyboard()` gives it the
 // keyboard (also after Sign off or Override, pressed from the keyboard, turns off).
-//   showView({ref, view, run?}, focus) sets the asset (when `ref` names one) and stores `view`; any other
-//                                  `view` changes nothing (a warning says so). With `focus` the
+//   showView({ref, view, run?, take?}, focus) sets the asset (when `ref` names one) and stores `view`;
+//                                  any other `view` changes nothing (a warning says so). With `focus` the
 //                                  panel takes the keyboard (the view's own item, once it shows).
 //                                  As the Asset browser's setFilter. It ends versions mode. With
 //                                  `ref` and a round's id as `run`, the grid shows that round from
 //                                  its heading, its first take current, once the asset's read holds
 //                                  it. A round recorded a moment ago may come with a later read, so
 //                                  the panel reads twice more; then it says that the round isn't
-//                                  open. The request is dropped as a compareVersions one is.
+//                                  open. With `take` (a number) too, that take of the round is the
+//                                  current one, in whichever view, waited for alike. The request is
+//                                  dropped as a compareVersions one is.
 //   compareVersions(arg, focus)    the Inspector's Compare of two sealed versions: `arg` is {ref:
 //                                  the asset's ref, versions: [first, second]}. It shows that asset
 //                                  when another is shown (compared without `@version` and `#…`),
@@ -49,6 +51,14 @@
 // no open round and an approved version, it shows the version's display file ("Version 1.1.0").
 // The Speed / Quality setting (P4c-R27, ShellState.loupeQuality) is read each time Loupe or Grid's
 // quick look opens.
+//
+// Large pictures (Appendix J "Large pictures"): the bar over the takes (ReviewBar) has the views, the
+// size of the Grid's pictures (`tilePx`, one setting for every asset, kept in browser.json as
+// `review_tile_px`; a picture is never wider than the panel) and "Full screen". A double click on a
+// take, Enter, or the button on its picture shows it large; Esc there goes back to the Grid. F shows
+// the picture over the whole screen (ReviewFullScreen). That window is another one, so while it is open
+// the panel has no active focus: the Selection's `scope` stays as it was, the line of QA checks stays,
+// and the keyboard is given back when it closes.
 //
 // Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
 // through the focus chain and never while text is typed. On the current take (RoundGrid): P, X, U
@@ -148,7 +158,7 @@
 // A (`note.add`) acts on the picture the keyboard is on (`_noteSpot()`, not `_take()`): the Loupe's
 // take `{run_id, file}` or sealed version `{version}`, or Compare's active side, a take or a
 // version (versions mode too), named from what that side shows. In the Grid or Survey it sends
-// nothing and says "Open the Loupe or Compare to add a note."; with no picture shown (a sentence,
+// nothing and says "Open a take large or in Compare to add a note."; with no picture shown (a sentence,
 // one loading or not ready) "There is no picture to add a note to."; with the core not connected,
 // the panel's offline line. A sign-off out doesn't stop a note. Otherwise the pins turn on and a
 // NoteEditor is placed in that ZoomView's overlay, the view's `interactive` off until it goes, and
@@ -217,6 +227,8 @@ ScopeKeys {
     // Compare's layout (stacked: A above B) and its link, for the session (above).
     property bool compareStacked: false
     property bool compareLinked: true
+    // The size asked for the Grid's pictures (above).
+    property int tilePx: ShellState.reviewTilePx(stateDir)
     // The note pins (above): shown in Loupe and Compare, and the note selected here.
     property bool notePinsShown: true
     property string selectedNoteId
@@ -231,6 +243,8 @@ ScopeKeys {
     readonly property alias bar: bar
     readonly property alias message: message
     readonly property alias finishButton: finishButton
+    readonly property alias viewBar: viewBar
+    readonly property alias fullScreen: fullScreen
     // The Loupe (LoupeView) while it is shown, else null; Grid's quick look (a ZoomView) while Space
     // is held, else null.
     readonly property var loupe: loupeLoader.item
@@ -311,8 +325,8 @@ ScopeKeys {
     property bool _noteSaving: false
     // A showNote waiting for its asset's read: {key, id, focus, workspace}, or null.
     property var _noteAsk: null
-    // A showView's round waiting for its asset's read: {key, run, workspace, asked}, `asked` how many
-    // reads the panel asked for it, or null.
+    // A showView's round (and take, else 0) waiting for its asset's read: {key, run, take, workspace,
+    // asked}, `asked` how many reads the panel asked for it, or null.
     property var _runAsk: null
 
     scope: "browser_review"
@@ -370,7 +384,8 @@ ScopeKeys {
         root.view = view
         // After the asset changed, so its change doesn't drop the ask.
         if (Rules.isAssetRef(ref) && typeof arg.run === "string" && arg.run !== "") {
-            _runAsk = {key: Rules.assetKey(ref), run: arg.run, workspace: _workspaceId(), asked: 0}
+            _runAsk = {key: Rules.assetKey(ref), run: arg.run, take: Number.isInteger(arg.take) ? arg.take : 0,
+                       workspace: _workspaceId(), asked: 0}
             runAskLater.restart()
         }
         if (focus)
@@ -382,14 +397,17 @@ ScopeKeys {
         const ask = _runAsk
         if (!ask || ask.key !== _shownAsset || !detail.loaded || detail.gone || detail.error)
             return
-        if (grid.showRun(ask.run)) {
+        if (ask.take > 0 ? grid.flatOf(ask.run, ask.take) >= 0 : grid.rounds.some(r => r.run_id === ask.run)) {
             _runAsk = null
+            grid.showRun(ask.run)
+            if (ask.take > 0)
+                grid.choose(ask.run, ask.take, false)
         } else if (ask.asked < 2) {
             ask.asked++
             detail.reload()
         } else {
             _runAsk = null
-            _say("That round isn't open any more.")
+            _say(ask.take > 0 ? "That take isn't open any more." : "That round isn't open any more.")
         }
     }
 
@@ -517,6 +535,7 @@ ScopeKeys {
             return
         }
         switch (name) {
+        case "view.full_screen": return fullScreen.open()
         case "flag.pick": return _flag("pick", false)
         case "flag.reject": return _flag("reject", false)
         case "flag.clear": return _flag(null, false)
@@ -536,6 +555,22 @@ ScopeKeys {
         const label = /^label\.(red|yellow|green|blue)$/.exec(name)
         if (label)
             return _label(label[1])
+    }
+
+    // `view`, as its key shows it, with the keyboard. Compare of two versions with no open round stays:
+    // there is no other.
+    function _openView(view) {
+        if (view !== "compare" || !versionsMode || hasOpenRound)
+            _key("view." + view)
+        _takeKeyboard()
+    }
+
+    // The size of the Grid's pictures, kept at once.
+    function _setTilePx(px) {
+        tilePx = px
+        const why = stateDir === "" ? "" : ShellState.setReviewTilePx(stateDir, px)
+        if (why !== "")
+            _say("The size wasn't kept: " + Core.shownText(why, 200))
     }
 
     // {project, asset_id} of the shown asset when something may be written to it, else null.
@@ -715,7 +750,7 @@ ScopeKeys {
             const t = readTake(side.run_id, side.take)
             return t && t.file !== "" ? {target: {run_id: String(t.run_id), file: String(t.file)}, zoom: z} : none
         }
-        return {why: "Open the Loupe or Compare to add a note."}
+        return {why: "Open a take large or in Compare to add a note."}
     }
 
     // What the picture under a note is now, followed while one is placed or typed.
@@ -1404,6 +1439,22 @@ ScopeKeys {
             onKeyboardLost: root._keyboardBack()
         }
 
+        ReviewBar {
+            id: viewBar
+            Layout.fillWidth: true
+            visible: root.readable
+            shownView: root.shownView
+            tilePx: root.tilePx
+            canShow: ({grid: root.hasOpenRound, loupe: root.hasOpenRound || !!root._sealed,
+                       compare: root.hasOpenRound || root.versionsMode, survey: root.hasOpenRound})
+            canFillScreen: !!fullScreen.picture
+            bindings: root.bindings
+            onViewChosen: view => root._openView(view)
+            onSizeChosen: px => root._setTilePx(px)
+            onFullScreenChosen: fullScreen.open()
+            onKeyboardLost: root._keyboardBack()
+        }
+
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -1412,6 +1463,9 @@ ScopeKeys {
                 id: grid
                 anchors.fill: parent
                 detail: root.detail
+                // Never wider than the panel (with no width yet, as asked).
+                picturePx: width > 2 * Theme.spacing ? Math.min(root.tilePx, width - 2 * Theme.spacing) : root.tilePx
+                onOpenAsked: root._openView("loupe")
                 visible: root.hasOpenRound && root.shownView === "grid"
                 onVisibleChanged: {
                     if (visible && root.activeFocus && !activeFocus)
@@ -1436,6 +1490,7 @@ ScopeKeys {
                     notePinsShown: root.notePinsShown
                     selectedNoteId: root.selectedNoteId
                     onNotePicked: id => root.notePicked(id)
+                    onGridAsked: root._openView("grid")
                 }
                 onLoaded: {
                     if (root.activeFocus)
@@ -1531,12 +1586,12 @@ ScopeKeys {
         }
 
         // The current take's QA checks, while the grid, the Loupe, Compare (of takes) or Survey has
-        // the keyboard.
+        // the keyboard; while full screen is open too, so that the picture over it doesn't move.
         Text {
             objectName: "currentQaLine"
             Layout.fillWidth: true
             visible: text !== ""
-            text: ((root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
+            text: ((!!fullScreen.window && !root.versionsMode) || (root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
                    || (!!root.compare && root.compare.activeFocus && root._isCurrent(root.compare.activeTake))
                    || (!!root.survey && root.survey.activeFocus && root._isCurrent(root.survey.activeTake)))
                   && root.grid.currentQaText !== ""
@@ -1586,5 +1641,10 @@ ScopeKeys {
             onSignOff: (runId, takes, bump, keepRuns) => root._signOff(runId, takes, bump, keepRuns)
             onKeyboardLost: root._keyboardBack()
         }
+    }
+
+    ReviewFullScreen {
+        id: fullScreen
+        review: root
     }
 }

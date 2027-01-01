@@ -275,8 +275,8 @@ FocusScope {
         _syncGrid()
     }
 
-    // The side whose picture took the keyboard is the active side.
-    function _activate(side) {
+    // `side` is the active side: its picture took the keyboard, or full screen moved to it.
+    function activate(side) {
         activeSide = side
         _syncGrid()
     }
@@ -523,7 +523,7 @@ FocusScope {
                 path: root.infoA.path
                 name: root.infoA.name
                 mediaKind: root.infoA.kind
-                onActiveFocusChanged: if (activeFocus) root._activate("a")
+                onActiveFocusChanged: if (activeFocus) root.activate("a")
 
                 NotePins {
                     notes: root.notesA
@@ -554,7 +554,7 @@ FocusScope {
                 path: root.infoB.path
                 name: root.infoB.name
                 mediaKind: root.infoB.kind
-                onActiveFocusChanged: if (activeFocus) root._activate("b")
+                onActiveFocusChanged: if (activeFocus) root.activate("b")
 
                 NotePins {
                     notes: root.notesB

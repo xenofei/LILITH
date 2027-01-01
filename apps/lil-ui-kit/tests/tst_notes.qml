@@ -950,7 +950,7 @@ TestCase {
         compare(panel.message.text, "Note pins hidden.")
         keyClick(Qt.Key_A)
         verify(!panel.noteEditor)
-        compare(panel.message.text, "Open the Loupe or Compare to add a note.")
+        compare(panel.message.text, "Open a take large or in Compare to add a note.")
         // In Survey alike.
         panel.showView({ref: ref("img_dock"), view: "survey"}, true)
         tryVerify(() => !!panel.survey)
@@ -960,7 +960,7 @@ TestCase {
         compare(panel.message.text, "Note pins shown.")
         keyClick(Qt.Key_A)
         verify(!panel.noteEditor)
-        compare(panel.message.text, "Open the Loupe or Compare to add a note.")
+        compare(panel.message.text, "Open a take large or in Compare to add a note.")
         compare(findAll(panel.survey, "notePin").length, 0, "Survey shows no pins")
         // Compare: both sides, one flag.
         panel.showView({ref: ref("img_dock"), view: "compare"}, true)

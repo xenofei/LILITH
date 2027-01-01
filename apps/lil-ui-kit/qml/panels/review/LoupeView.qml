@@ -8,10 +8,12 @@
 // the grid is hidden; so Grid and Loupe always agree, and the panel's keys (P, X, U, Shift+P,
 // Shift+X, 0 to 5, 6 to 9, B, G, E, C, N) work here as there. Left and Right move to the previous
 // and next take (across a round's end; the first and last stay), Home and End to the first and last
-// take of the shown round, with the keyboard on the picture, the buttons or the filmstrip.
+// take of the shown round, with the keyboard on the picture, the buttons or the filmstrip. Esc asks
+// for the Grid again (`gridAsked()`), but not while a note is placed or typed, or its save is out (the
+// picture isn't `interactive` then).
 //
 // Moving to another take of the same asset keeps the view (centre and zoom, in fractions), to
-// compare one spot across takes, also over moves made before a take's picture came; another asset,
+// compare one spot across takes, also over moves made before a take's picture came (KeptView); another asset,
 // or opening Loupe again, starts at fit. The line:
 // "Round 2, take 3 of 4 · picked · rated 4 of 5", then "Fit" and "100%" and the zoom ("Fit", or
 // "150%"; under Speed, 100% is one pixel of the 512-tier render and never below fit, and the
@@ -48,6 +50,7 @@ FocusScope {
     property string selectedNoteId
 
     signal notePicked(string id)
+    signal gridAsked()
 
     // The picture's notes (above), and what they are read for: a take's {run_id, file}, the
     // sealed version's {version, file: ""}, or null.
@@ -67,14 +70,6 @@ FocusScope {
           + (current.rating > 0 ? "rated " + current.rating + " of 5" : "not rated")
         : sealed ? "Version " + Core.shownText(sealed.version, 40) : ""
 
-    // The view kept from the take before, {cx, cy, z, asset}, until the next take's picture shows:
-    // it is restored only when that picture's asset is the one the kept view showed.
-    property var _keep: null
-    property string _shownPath
-    // The asset of the picture shown, read when it showed (both the path and the asset are settled
-    // by then, whichever of the two changed first).
-    property string _readyAsset
-
     objectName: "loupeView"
 
     // The picture takes the keyboard (ReviewPanel._takeKeyboard).
@@ -82,7 +77,8 @@ FocusScope {
         zoom.forceActiveFocus(Qt.OtherFocusReason)
     }
 
-    function _move(key) {
+    // Another take, by an arrow key, Home or End (above); the filmstrip and full screen ask it too.
+    function move(key) {
         if (!grid || !current)
             return
         switch (key) {
@@ -103,30 +99,18 @@ FocusScope {
     Keys.onPressed: event => {
         if ((event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
             return
+        if (event.key === Qt.Key_Escape && !event.isAutoRepeat && zoom.interactive) {
+            event.accepted = true
+            gridAsked()
+            return
+        }
         if ([Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End].indexOf(event.key) < 0)
             return
         event.accepted = true
-        _move(event.key)
+        move(event.key)
     }
 
-    // The picture follows the path; a take of the same asset keeps the view.
-    function _follow() {
-        if (path === _shownPath)
-            return
-        // While the picture isn't ready (a move before it came), the view kept before stays.
-        if (_shownPath === "")
-            _keep = null
-        else if (zoom.pictureState === "ready")
-            _keep = {cx: zoom.centreX, cy: zoom.centreY, z: zoom.zoom, asset: _readyAsset}
-        _shownPath = path
-        zoom.path = path
-    }
-
-    onPathChanged: _follow()
-    Component.onCompleted: {
-        _follow()
-        _readNotes()
-    }
+    Component.onCompleted: _readNotes()
 
     function _readNotes() {
         notes = detail && noteTarget ? Array.from(detail.notesFor(JSON.stringify(noteTarget))) : []
@@ -139,18 +123,11 @@ FocusScope {
         function onUpdated() { root._readNotes() }
     }
 
-    Connections {
-        target: zoom
-        function onPictureStateChanged() {
-            if (zoom.pictureState === "ready") {
-                if (root._keep && root._keep.asset === root.assetKey)
-                    zoom.setView(root._keep.cx, root._keep.cy, root._keep.z)
-                root._keep = null
-                root._readyAsset = root.assetKey
-            } else if (zoom.pictureState !== "pending") {
-                root._keep = null
-            }
-        }
+    // The picture follows the path; a take of the same asset keeps the view.
+    KeptView {
+        view: zoom
+        path: root.path
+        key: root.assetKey
     }
 
     ColumnLayout {
@@ -231,7 +208,7 @@ FocusScope {
             visible: !!root.current
             detail: root.detail
             grid: root.grid
-            onMoved: key => root._move(key)
+            onMoved: key => root.move(key)
         }
     }
 }

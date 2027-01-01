@@ -1,5 +1,5 @@
 // The Asset browser's toolbar (APP-157): the search field, the sort, the thumbnail size (a slider
-// over Theme.tileSizes, APP-038), the view keys as a hint (G grid, E loupe, C compare, N survey;
+// over Theme.tileSizes, APP-038), the view keys as a hint (G grid, E large, C compare, N survey;
 // APP-143; on the Inbox, `inboxKeys`, its own: P keep, X dismiss) and "Open from LILITH…" (APP-010,
 // Appendix J). The active filters' chips are FilterChips, under it.
 //
@@ -151,13 +151,13 @@ Rectangle {
                 id: viewKeyHint
                 objectName: "viewKeyHint"
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.inboxKeys ? "P keep · X dismiss" : "G grid · E loupe · C compare · N survey"
+                text: root.inboxKeys ? "P keep · X dismiss" : "G grid · E large · C compare · N survey"
                 textFormat: Text.PlainText
                 color: Theme.textMuted
                 font.pixelSize: Theme.fontSize - 1
                 Accessible.role: Accessible.StaticText
                 Accessible.name: root.inboxKeys ? "Inbox keys: P keep, X dismiss"
-                                                : "View keys: G grid, E loupe, C compare, N survey"
+                                                : "View keys: G grid, E large, C compare, N survey"
             }
 
             LButton {
