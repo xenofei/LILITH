@@ -31,13 +31,13 @@ apps/lil-ui-kit/qml/core/CoreGate.js
 apps/lil-ui-kit/qml/core/DoubleClick.qml
 apps/lil-ui-kit/qml/core/ErrorWords.js
 apps/lil-ui-kit/qml/core/FinishState.js
-apps/lil-ui-kit/qml/core/FullScreenPicture.qml
 apps/lil-ui-kit/qml/core/KeptView.qml
 apps/lil-ui-kit/qml/core/NotePins.qml
 apps/lil-ui-kit/qml/core/NoteRows.js
 apps/lil-ui-kit/qml/core/NoteWords.js
 apps/lil-ui-kit/qml/core/OwnerWatch.qml
 apps/lil-ui-kit/qml/core/Paths.js
+apps/lil-ui-kit/qml/core/PictureWindow.qml
 apps/lil-ui-kit/qml/core/PopupFocus.js
 apps/lil-ui-kit/qml/core/PreviewImage.qml
 apps/lil-ui-kit/qml/core/Refs.js
@@ -73,8 +73,8 @@ apps/lil-ui-kit/qml/panels/backups/SlowWait.qml
 apps/lil-ui-kit/qml/panels/browser/AssetGrid.qml
 apps/lil-ui-kit/qml/panels/browser/AssetMenu.qml
 apps/lil-ui-kit/qml/panels/browser/AssetTile.qml
-apps/lil-ui-kit/qml/panels/browser/BrowserFullScreen.qml
 apps/lil-ui-kit/qml/panels/browser/BrowserPanel.qml
+apps/lil-ui-kit/qml/panels/browser/BrowserPicture.qml
 apps/lil-ui-kit/qml/panels/browser/BrowserToolbar.qml
 apps/lil-ui-kit/qml/panels/browser/CollectionDialog.qml
 apps/lil-ui-kit/qml/panels/browser/FacetPanel.qml
@@ -172,9 +172,9 @@ apps/lil-ui-kit/qml/panels/review/NoteEditor.qml
 apps/lil-ui-kit/qml/panels/review/PlainToolTip.qml
 apps/lil-ui-kit/qml/panels/review/QaChips.qml
 apps/lil-ui-kit/qml/panels/review/ReviewBar.qml
-apps/lil-ui-kit/qml/panels/review/ReviewFullScreen.qml
 apps/lil-ui-kit/qml/panels/review/ReviewMessage.qml
 apps/lil-ui-kit/qml/panels/review/ReviewPanel.qml
+apps/lil-ui-kit/qml/panels/review/ReviewPicture.qml
 apps/lil-ui-kit/qml/panels/review/ReviewRules.js
 apps/lil-ui-kit/qml/panels/review/RoundGrid.qml
 apps/lil-ui-kit/qml/panels/review/RunRows.js

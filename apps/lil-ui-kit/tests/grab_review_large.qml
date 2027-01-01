@@ -1,8 +1,8 @@
 // grab_review_large: large pictures in Review (APP-112, APP-038; Appendix J "Large pictures") offscreen,
 // for the reviewer, saved in <grab dir> (LIL_GRAB_DIR, else CMake's build/<preset>/grabs): the bar and the
 // Grid at 256, 512 and 96 px (review-large-256.png, -512.png, -96.png) and in a panel 300 px wide
-// (review-large-narrow.png), the Large view (review-large-view.png) and the full-screen window with a line
-// that the panel says (review-full-screen.png). The pictures are the ones ReviewCase makes. Each grab
+// (review-large-narrow.png), the Large view (review-large-view.png) and the picture window with a line
+// that the panel says (review-picture-window.png). The pictures are the ones ReviewCase makes. Each grab
 // must have its window's size and not be one flat colour.
 import QtQuick
 import Lilith.Core
@@ -56,14 +56,14 @@ ReviewCase {
         save(t.host.contentItem, "review-large-view", 1280, 800)
     }
 
-    function test_full_screen() {
+    function test_the_picture_window() {
         const t = review()
         keyClick(Qt.Key_End)
-        openFull(t)
+        openWindow(t)
         ready(t)
         keyClick(Qt.Key_P)
         t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.refusal("store.io", "The round is locked."))
         wait(50)
-        save(full(t).contentItem, "review-full-screen", Screen.width, Screen.height)
+        save(win(t).contentItem, "review-picture-window", Screen.width, Screen.height)
     }
 }

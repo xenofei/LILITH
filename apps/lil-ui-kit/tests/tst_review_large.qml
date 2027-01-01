@@ -1,7 +1,7 @@
 // Large pictures in Review (APP-112, APP-143, APP-038; Appendix J "Large pictures"): the bar over the
-// takes (the four views, the size, full screen), the size of the grid's pictures kept in
+// takes (the four views, the size, the picture window), the size of the grid's pictures kept in
 // browser.json, and the ways into the Large view (double click, Enter, the button on the picture,
-// the bar) and out of it (Esc). Full screen itself is in tst_full_screen.qml.
+// the bar) and out of it (Esc). The picture window itself is in tst_picture_window.qml.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -191,7 +191,7 @@ ReviewCase {
             const shown = view === "grid" ? t.panel.grid : t.panel[view]
             tryVerify(() => shown.activeFocus, 2000, view + " has the keyboard")
         })
-        compare([bar.fullScreenButton.text, bar.fullScreenButton.tip], ["Full screen", "The picture over the whole screen (F)"])
+        compare([bar.windowButton.text, bar.windowButton.tip], ["Own window", "The picture in a window of its own (W)"])
         compare(walk.report(t.panel, item => item.objectName === "showLarge"), [])
         // The size is the grid's.
         verify(!bar.sizeSlider.visible)
@@ -205,10 +205,10 @@ ReviewCase {
         const t = review("", null, sealedOnly("img_dock"))
         const bar = t.panel.viewBar
         compare(views.map(v => bar.viewButton(v).enabled), [false, true, false, false], "a signed-off version shows large")
-        verify(!bar.fullScreenButton.enabled)
+        verify(!bar.windowButton.enabled)
         mouseClick(bar.viewButton("loupe"))
         tryVerify(() => !!t.panel.loupe, 2000)
-        verify(bar.fullScreenButton.enabled)
+        verify(bar.windowButton.enabled)
         // No asset, no bar.
         verify(!makePanel().panel.viewBar.visible)
     }
@@ -216,7 +216,7 @@ ReviewCase {
     function test_the_bar_in_a_narrow_panel() { // spec: APP-112, APP-156
         const t = review("", {width: 300, height: 700})
         const bar = t.panel.viewBar
-        const items = views.map(v => bar.viewButton(v)).concat([bar.sizeSlider, bar.fullScreenButton])
+        const items = views.map(v => bar.viewButton(v)).concat([bar.sizeSlider, bar.windowButton])
         const rects = items.map(i => i.mapToItem(bar, Qt.rect(0, 0, i.width, i.height)))
         rects.forEach((r, i) => {
             verify(r.x >= 0 && r.x + r.width <= bar.width + 0.5 && r.y + r.height <= bar.height + 0.5, "inside the bar: " + i)

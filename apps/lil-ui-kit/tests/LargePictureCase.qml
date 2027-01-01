@@ -1,7 +1,7 @@
-// What the tests of large pictures share (tst_review_large.qml, tst_full_screen.qml through
-// ReviewCase.qml, tst_browser_large.qml and tst_full_screen_shell.qml): a panel's window on FakeCore
+// What the tests of large pictures share (tst_review_large.qml, tst_picture_window.qml through
+// ReviewCase.qml, tst_browser_large.qml and tst_picture_window_shell.qml): a panel's window on FakeCore
 // with a Selection and a recorded shell, the real Thumbs answered with PNGs made here, and the
-// full-screen window the panel opens (`panel.fullScreen`). The tests pass around `t`, {core, host,
+// picture window the panel opens (`panel.pictureWindow`). The tests pass around `t`, {core, host,
 // panel}. No test stands here.
 import QtQuick
 import QtTest
@@ -76,7 +76,7 @@ TestCase {
     }
 
     function init() {
-        compare(Qt.platform.pluginName, "offscreen", "full-screen windows fill a screen")
+        compare(Qt.platform.pluginName, "offscreen", "these windows take the keyboard")
     }
 
     function cleanup() {
@@ -143,41 +143,41 @@ TestCase {
         return null
     }
 
-    // ---- full screen ----------------------------------------------------------------------------
+    // ---- the picture window ----------------------------------------------------------------------------
 
-    function full(t) {
-        return t.panel.fullScreen.window
+    function win(t) {
+        return t.panel.pictureWindow.window
     }
 
     // It is open and has the keyboard. (`active` doesn't say it: a window counts as active while its
     // transient parent is.)
     function isOpen(t) {
-        tryVerify(() => !!full(t) && !!full(t).activeFocusItem, 3000, "full screen is open and has the keyboard")
+        tryVerify(() => !!win(t) && !!win(t).activeFocusItem, 3000, "the picture window is open and has the keyboard")
     }
 
-    // F pressed.
-    function openFull(t) {
-        keyClick(Qt.Key_F)
+    // W pressed.
+    function openWindow(t) {
+        keyClick(Qt.Key_W)
         isOpen(t)
         settle(t)
-        return full(t)
+        return win(t)
     }
 
     function part(t, name) {
-        return find(full(t).contentItem, name)
+        return find(win(t).contentItem, name)
     }
 
     // The picture shown is there, its thumbnail answered (a quick move asks for it after a rest).
     function ready(t) {
         tryVerify(() => {
             answerThumbs(t.core)
-            return part(t, "fullScreenPicture").pictureState === "ready"
+            return part(t, "pictureView").pictureState === "ready"
         }, 3000, "the picture is there")
     }
 
     // It is closed and `item` has the keyboard again.
     function closedOnto(t, item, what) {
-        tryVerify(() => !full(t), 2000, "full screen is closed")
+        tryVerify(() => !win(t), 2000, "the picture window is closed")
         tryVerify(() => t.host.active && item().activeFocus, 3000, what || "the keyboard is back")
     }
 }

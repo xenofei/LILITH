@@ -1,4 +1,4 @@
-// The Asset browser's full screen (Appendix J "Large pictures"): what FullScreenPicture shows of the
+// The Asset browser's picture window (Appendix J "Large pictures"): what PictureWindow shows of the
 // BrowserPanel, and what its keys do there. It holds no picture of its own.
 //
 // It shows the grid's current tile, an asset's picture (the one on its row, as quick look starts with) or
@@ -12,7 +12,7 @@ import Lilith.Core
 import Lilith.UiKit
 import "../review/ReviewRules.js" as Rules
 
-FullScreenPicture {
+PictureWindow {
     id: root
 
     // The BrowserPanel.

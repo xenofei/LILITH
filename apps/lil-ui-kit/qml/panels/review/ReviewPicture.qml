@@ -1,4 +1,4 @@
-// Review's full screen (Appendix J "Large pictures"): what FullScreenPicture shows of the ReviewPanel,
+// Review's picture window (Appendix J "Large pictures"): what PictureWindow shows of the ReviewPanel,
 // and what its keys do there. It holds no picture and no take of its own.
 //
 // It shows the picture the panel's view has as its one: the current take in the Grid and the Large view,
@@ -15,7 +15,7 @@ import Lilith.Core
 import Lilith.UiKit
 import "ReviewRules.js" as Rules
 
-FullScreenPicture {
+PictureWindow {
     id: root
 
     // The ReviewPanel.

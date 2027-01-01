@@ -17,7 +17,7 @@
 //   window          the window, or null while it is closed
 //   moveAsked(key)  Qt.Key_Left, Key_Right, Key_Home or Key_End, or a press of Previous (Left) or Next
 //                   (Right)
-//   actionAsked(name)   a key of the scope "browser_review" but F, and but Space, which does nothing here.
+//   actionAsked(name)   a key of the scope "browser_review" but W, and but Space, which does nothing here.
 //                   A key of a view or of a note closes the window first
 //   leaving(from)   it is about to close and has the keyboard: the owner puts it where it was in the
 //                   panel's window, which then becomes the active one. `from` had it when the window opened
@@ -25,7 +25,7 @@
 // Functions: show() opens it (nothing while it is open, without a picture, or while a confirmation is
 // open), close() closes it as the user does.
 //
-// Esc, F, Close and the system's own closing (Alt+F4) close it. It also closes by itself when the
+// Esc, W, Close and the system's own closing (Alt+F4) close it. It also closes by itself when the
 // picture has gone, when the panel isn't shown any more, and when a confirmation opens (OpenPrompts):
 // then, and with the panel hidden, `leaving` doesn't come: the panel's window is made active, and the
 // keyboard is the dialog's, or stays with what that window shows now. When the user is in another window
@@ -121,8 +121,8 @@ Item {
         sourceComponent: Window {
             id: win
             readonly property var on: root._screen()
-            objectName: "fullScreenWindow"
-            title: "Full screen"
+            objectName: "pictureWindow"
+            title: "Picture"
             transientParent: root.panel.Window.window
             // Its place and size too: without them it opens on the first screen whatever `screen` says.
             screen: on
@@ -137,7 +137,7 @@ Item {
             Component.onCompleted: requestActivate()
 
             FocusScope {
-                objectName: "fullScreenMain"
+                objectName: "pictureMain"
                 anchors.fill: parent
                 focus: true
 
@@ -173,7 +173,7 @@ Item {
                             return
                         if (name.startsWith("view.") || name === "note.add")
                             root.close()
-                        if (name !== "view.full_screen")
+                        if (name !== "view.window")
                             root.actionAsked(name)
                     }
 
@@ -183,7 +183,7 @@ Item {
 
                         ZoomView {
                             id: zoom
-                            objectName: "fullScreenPicture"
+                            objectName: "pictureView"
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             focus: true
@@ -202,7 +202,7 @@ Item {
                             spacing: Theme.spacing * 2
 
                             Text {
-                                objectName: "fullScreenLine"
+                                objectName: "pictureLine"
                                 Layout.maximumWidth: win.width / 2
                                 text: root._last.line
                                 textFormat: Text.PlainText
@@ -221,7 +221,7 @@ Item {
 
                                 Text {
                                     id: said
-                                    objectName: "fullScreenMessage"
+                                    objectName: "pictureMessage"
                                     width: parent.width
                                     visible: text !== ""
                                     text: root.message
@@ -239,7 +239,7 @@ Item {
                                 spacing: Theme.spacing / 2
 
                                 LineButton {
-                                    objectName: "fullScreenPrevious"
+                                    objectName: "picturePrevious"
                                     glyph: "‹"
                                     text: "Previous"
                                     tip: "Previous (left arrow)"
@@ -247,7 +247,7 @@ Item {
                                 }
 
                                 LineButton {
-                                    objectName: "fullScreenNext"
+                                    objectName: "pictureNext"
                                     glyph: "›"
                                     text: "Next"
                                     tip: "Next (right arrow)"
@@ -255,7 +255,7 @@ Item {
                                 }
 
                                 LineButton {
-                                    objectName: "fullScreenClose"
+                                    objectName: "pictureClose"
                                     glyph: "×"
                                     text: "Close"
                                     tip: "Close (Esc)"

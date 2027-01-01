@@ -1,7 +1,7 @@
 // The Asset browser's large pictures (APP-112, APP-143, APP-156; Appendix J "Large pictures"): a double
 // click opens an asset, or a take of an open stack, in Review's Large view, and an Inbox item full
 // screen; what isn't a double click (slow, with Ctrl or Shift, on the stack button); a first click
-// scrolls nothing until the second can't come; and BrowserFullScreen, which follows the grid's current
+// scrolls nothing until the second can't come; and BrowserPicture, which follows the grid's current
 // tile or the stack's take. Offscreen only: these windows fill a screen.
 import QtQuick
 import QtTest
@@ -51,7 +51,7 @@ LargePictureCase {
 
     // `hero` has a round of three takes waiting; 39 plain assets follow it, more than the grid shows.
     function init() {
-        compare(Qt.platform.pluginName, "offscreen", "full-screen windows fill a screen")
+        compare(Qt.platform.pluginName, "offscreen", "these windows take the keyboard")
         listed = [Shapes.assetSummary("p", "hero", {runs_waiting: 1, status: "in_review"})]
         for (let i = 1; i < 40; ++i)
             listed.push(Shapes.assetSummary("p", "plain" + String(i).padStart(2, "0")))
@@ -141,8 +141,8 @@ LargePictureCase {
     }
 
     function shows(t, path, line) {
-        tryCompare(part(t, "fullScreenPicture"), "path", path)
-        compare(part(t, "fullScreenLine").text, line)
+        tryCompare(part(t, "pictureView"), "path", path)
+        compare(part(t, "pictureLine").text, line)
     }
 
     // ---- the double click -------------------------------------------------------------------------
@@ -262,27 +262,27 @@ LargePictureCase {
         compare(t.panel.shell.opened.length, 1, "with Ctrl, and on two takes, it is two clicks")
     }
 
-    function test_a_double_click_opens_an_inbox_item_full_screen() { // spec: APP-112, CORE-179
+    function test_a_double_click_opens_an_inbox_item_in_its_window() { // spec: APP-112, CORE-179
         const t = browseInbox()
         doubleClick(tile(t, 1))
         isOpen(t)
         settle(t)
-        compare(part(t, "fullScreenLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
+        compare(part(t, "pictureLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
         ready(t)
         compare(t.panel.shell.opened, [])
         keyClick(Qt.Key_Escape)
         closedOnto(t, () => t.panel.grid)
     }
 
-    // ---- full screen --------------------------------------------------------------------------------
+    // ---- the picture window --------------------------------------------------------------------------------
 
-    function test_f_shows_the_tile_and_the_arrows_move_the_grid() { // spec: APP-112, APP-143
+    function test_w_shows_the_tile_and_the_arrows_move_the_grid() { // spec: APP-112, APP-143
         const t = browse()
         const g = t.panel.grid
-        keyClick(Qt.Key_F)
-        verify(!full(t), "no tile is current")
+        keyClick(Qt.Key_W)
+        verify(!win(t), "no tile is current")
         g.selectRow(2, "only")
-        openFull(t)
+        openWindow(t)
         shows(t, assetPath("plain02"), "plain02")
         ready(t)
         keyClick(Qt.Key_Right)
@@ -291,14 +291,14 @@ LargePictureCase {
         keyClick(Qt.Key_End)
         compare(g.currentIndex, 39)
         shows(t, assetPath("plain39"), "plain39")
-        mouseClick(part(t, "fullScreenNext"))
+        mouseClick(part(t, "pictureNext"))
         compare(g.currentIndex, 39, "the last one stays")
         keyClick(Qt.Key_Home)
-        mouseClick(part(t, "fullScreenNext"))
+        mouseClick(part(t, "pictureNext"))
         compare(g.currentIndex, 1)
-        mouseClick(part(t, "fullScreenPrevious"))
+        mouseClick(part(t, "picturePrevious"))
         shows(t, assetPath("hero"), "hero")
-        keyClick(Qt.Key_F)
+        keyClick(Qt.Key_W)
         closedOnto(t, () => g)
         compare(g.currentIndex, 0)
         compare(t.panel.shell.opened, [])
@@ -309,11 +309,11 @@ LargePictureCase {
         listed[2] = Shapes.assetSummary("p", "plain02", {display: null, status: "planned"})
         const t = browse()
         t.panel.grid.selectRow(1, "only")
-        openFull(t)
+        openWindow(t)
         ready(t)
         keyClick(Qt.Key_Right)
         shows(t, "", "plain02")
-        verify(!!full(t))
+        verify(!!win(t))
         keyClick(Qt.Key_Right)
         shows(t, assetPath("plain03"), "plain03")
         ready(t)
@@ -323,7 +323,7 @@ LargePictureCase {
         const t = browse()
         openStack(t)
         const stack = t.panel.takeStack
-        openFull(t)
+        openWindow(t)
         const path = n => "projects/p/assets/hero/candidates/" + run + "/take" + n + ".png"
         shows(t, path(1), "hero · Round 1, take 1 of 3 · not flagged · not rated")
         keyClick(Qt.Key_Right)
@@ -337,7 +337,7 @@ LargePictureCase {
         compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "hero", run_id: run, take: 1, flag: "pick", review_view: "grid"}])
         shows(t, path(2), "hero · Round 1, take 2 of 3 · picked · rated 4 of 5")
         t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.refusal("store.io", "The round is locked."))
-        tryCompare(part(t, "fullScreenMessage"), "text", "1 edit wasn't applied: The round is locked.")
+        tryCompare(part(t, "pictureMessage"), "text", "1 edit wasn't applied: The round is locked.")
         keyClick(Qt.Key_Escape)
         closedOnto(t, () => t.panel.grid)
         compare([t.panel.grid.expandedRef, stack.currentTake], [ref("hero"), 2], "the stack is still open")
@@ -346,17 +346,17 @@ LargePictureCase {
     function test_the_culling_keys() { // spec: APP-112, APP-143
         const t = browse()
         t.panel.grid.selectRow(2, "only")
-        openFull(t)
+        openWindow(t)
         keyClick(Qt.Key_4)
         compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "plain02", rating: 4}])
         keyClick(Qt.Key_P)
         compare(argsOf(t.core, "asset.mark").length, 1)
-        verify(part(t, "fullScreenMessage").text.startsWith("A flag goes on a take"), part(t, "fullScreenMessage").text)
+        verify(part(t, "pictureMessage").text.startsWith("A flag goes on a take"), part(t, "pictureMessage").text)
         keyClick(Qt.Key_Space)
-        compare([t.panel.quickLookRef, !!full(t)], ["", true], "Space does nothing here")
+        compare([t.panel.quickLookRef, !!win(t)], ["", true], "Space does nothing here")
     }
 
-    // The selection is under the full-screen window, where nobody sees it.
+    // The selection is behind the picture window, where nobody sees it.
     function test_a_key_acts_on_the_picture_shown_alone_data() {
         return [
             {tag: "the tile shown isn't selected", selected: [1], choose: t => {
@@ -376,7 +376,7 @@ LargePictureCase {
         const selected = row.selected.map(i => t.panel.grid.refAt(i))
         row.choose(t)
         compare([t.panel.grid.currentIndex, t.panel.grid.selectedRefs()], [2, selected])
-        openFull(t)
+        openWindow(t)
         shows(t, assetPath("plain02"), "plain02")
         const marks = [{rating: 0}, {rating: 1}, {rating: 2}, {rating: 3}, {rating: 4}, {rating: 5},
                        {label: "red"}, {label: "yellow"}, {label: "green"}, {label: "blue"}]
@@ -404,7 +404,7 @@ LargePictureCase {
         const selected = ["hero", "plain01", "plain02", "plain03"].map(ref)
         readStack(t)
         compare(t.panel.grid.selectedRefs(), selected)
-        openFull(t)
+        openWindow(t)
         keyClick(Qt.Key_Right)
         keyClick(Qt.Key_3)
         compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "hero", rating: 3}])
@@ -441,8 +441,8 @@ LargePictureCase {
         row.choose(t)
         const selected = t.panel.grid.selectedRefs()
         compare(selected.length, row.selected.length)
-        openFull(t)
-        compare(part(t, "fullScreenLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
+        openWindow(t)
+        compare(part(t, "pictureLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
         keyClick(Qt.Key_X)
         compare(argsOf(t.core, "inbox.dismiss"), [{import_ids: [iid(2)]}])
         compare(t.panel.grid.selectedRefs(), selected, "the selection is as it was")
@@ -475,22 +475,22 @@ LargePictureCase {
     function test_a_views_key_closes_it_first(row) { // spec: APP-112, APP-143
         const t = browse()
         t.panel.grid.selectRow(2, "only")
-        openFull(t)
+        openWindow(t)
         keyClick(row.key)
         closedOnto(t, () => t.panel.grid)
         compare(t.panel.shell.opened.map(o => o.arg), row.view === "" ? [] : [{ref: ref("plain02"), view: row.view}])
     }
 
-    // Keep opens its dialog, which full screen never covers.
+    // Keep opens its dialog, which the window never covers.
     function test_keep_in_the_inbox_closes_it() { // spec: APP-112, CORE-179
         const t = browseInbox()
         t.panel.grid.selectRow(0, "only")
-        openFull(t)
+        openWindow(t)
         keyClick(Qt.Key_Right)
-        compare(part(t, "fullScreenLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
+        compare(part(t, "pictureLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
         keyClick(Qt.Key_P)
         tryVerify(() => t.panel.keepDialog && t.panel.keepDialog.opened, 2000, "the dialog is open")
-        verify(!full(t))
+        verify(!win(t))
         keyClick(Qt.Key_Escape)
         tryVerify(() => !t.panel.keepDialog.visible, 2000)
         compare(OpenPrompts.count, 0)
@@ -509,10 +509,10 @@ LargePictureCase {
     function test_it_closes_by_itself(row) { // spec: APP-112
         const t = browse()
         t.panel.grid.selectRow(1, "only")
-        openFull(t)
+        openWindow(t)
         keyClick(Qt.Key_Right)
         row.end(t)
-        tryVerify(() => !full(t), 3000, "closed")
+        tryVerify(() => !win(t), 3000, "closed")
         if (row.after)
             row.after()
     }
@@ -521,22 +521,22 @@ LargePictureCase {
     function test_it_stays_while_its_asset_does() { // spec: APP-112
         const t = browse()
         t.panel.grid.selectRow(2, "only")
-        openFull(t)
+        openWindow(t)
         t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "plain01", change: "trashed"})
         tryVerify(() => t.panel.grid.count === 39, 3000)
         listed.splice(1, 1)
         listed.push(Shapes.assetSummary("p", "zebra"))
         t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "zebra", change: "created"})
         listedAre(t, 40)
-        verify(!!full(t))
+        verify(!!win(t))
         shows(t, assetPath("plain02"), "plain02")
     }
 
     function test_the_walk() { // spec: APP-156
         const t = browse()
         t.panel.grid.selectRow(2, "only")
-        openFull(t)
+        openWindow(t)
         ready(t)
-        compare(walk.report(full(t).contentItem), [])
+        compare(walk.report(win(t).contentItem), [])
     }
 }

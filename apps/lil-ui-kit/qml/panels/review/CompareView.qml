@@ -275,7 +275,7 @@ FocusScope {
         _syncGrid()
     }
 
-    // `side` is the active side: its picture took the keyboard, or full screen moved to it.
+    // `side` is the active side: its picture took the keyboard, or the picture window moved to it.
     function activate(side) {
         activeSide = side
         _syncGrid()

@@ -1,4 +1,4 @@
-// What the tests of Review's large pictures share (tst_review_large.qml, and tst_full_screen.qml): the
+// What the tests of Review's large pictures share (tst_review_large.qml, and tst_picture_window.qml): the
 // panel in a window of its own at the shell's 1280 x 800, on an asset with two open rounds, in the
 // core's own shapes (CoreShapes.js). Each of those files has this as its root and gives it a name; no
 // test stands here.

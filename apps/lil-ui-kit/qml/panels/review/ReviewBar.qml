@@ -1,11 +1,11 @@
 // The line above Review's takes (APP-112, APP-038, APP-156; Appendix J "Large pictures"): the four views
 // as buttons, the one shown marked; in the Grid, the size of its pictures, a slider over
-// Theme.tileSizes; and "Full screen". Each button's tooltip says what it shows and its key, which comes
+// Theme.tileSizes; and "Own window". Each button's tooltip says what it shows and its key, which comes
 // from the shortcut map. A button with nothing to show is off, and its tooltip still comes.
 //
 // It holds no state: the panel gives it `shownView`, `tilePx`, what is there (`canShow`, by view, and
-// `canFillScreen`) and `bindings`, and does what it asks (`viewChosen(view)`, `sizeChosen(px)`,
-// `fullScreenChosen()`). A click leaves the keyboard where it is (the panel gives it to the view
+// `hasPicture`) and `bindings`, and does what it asks (`viewChosen(view)`, `sizeChosen(px)`,
+// `windowChosen()`). A click leaves the keyboard where it is (the panel gives it to the view
 // chosen); Tab reaches each control. `keyboardLost()`: a control turned off or went while it had the
 // keyboard. In a narrow panel the controls go on to a second line.
 import QtQuick
@@ -18,15 +18,15 @@ Flow {
     property int tilePx: 256
     // {grid, loupe, compare, survey}: whether that view has something to show.
     property var canShow: ({})
-    property bool canFillScreen: false
+    property bool hasPicture: false
     property var bindings: []
 
     readonly property alias sizeSlider: slider
-    readonly property alias fullScreenButton: fullScreen.button
+    readonly property alias windowButton: ownWindow.button
 
     signal viewChosen(string view)
     signal sizeChosen(int px)
-    signal fullScreenChosen()
+    signal windowChosen()
     signal keyboardLost()
 
     // The button of `view`.
@@ -73,7 +73,7 @@ Flow {
     Row {
         id: size
         visible: root.shownView === "grid"
-        height: fullScreen.implicitHeight
+        height: ownWindow.implicitHeight
         spacing: Theme.spacing / 2
 
         Text {
@@ -99,12 +99,12 @@ Flow {
     }
 
     BarButton {
-        id: fullScreen
-        objectName: "reviewFullScreen"
-        text: "Full screen"
-        tip: root._tip("The picture over the whole screen", "view.full_screen")
-        on: root.canFillScreen
-        onClicked: root.fullScreenChosen()
+        id: ownWindow
+        objectName: "reviewOwnWindow"
+        text: "Own window"
+        tip: root._tip("The picture in a window of its own", "view.window")
+        on: root.hasPicture
+        onClicked: root.windowChosen()
     }
 
     // A button with its tooltip: on an item that holds it, since a button that is off gets no hover.

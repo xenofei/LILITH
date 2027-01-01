@@ -1,7 +1,7 @@
 // Large pictures in the whole window (APP-112, APP-065; Appendix J "Large pictures"): a double click in
 // the Asset browser brings Review forward with the keyboard in its Large view; and a panel whose full
 // screen has the keyboard counts as the panel that has it (DockedPanel), so nothing opened without the
-// focus covers it, which would close the full screen under the user's hands.
+// focus covers it, which would close the window under the user's hands.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -10,7 +10,7 @@ import "CoreShapes.js" as Shapes
 
 LargePictureCase {
     id: tc
-    name: "FullScreenShell"
+    name: "PictureWindowShell"
 
     QtObject {
         id: fakeShim
@@ -85,17 +85,17 @@ LargePictureCase {
         const docks = t.host.docks
         const other = t.host.openPanels().find(d => d !== docks.browser && d.tabHolder() === docks.browser.tabHolder())
         verify(other, "a panel in the browser's tabs")
-        openFull(t)
+        openWindow(t)
         verify(docks.browser.panelHasFocus, "the browser counts as the panel with the keyboard")
         t.host.openPanelOn(other.uniqueName, "", "", false)
         wait(100)
-        verify(t.panel.visible && !!full(t), other.uniqueName + " stays behind")
+        verify(t.panel.visible && !!win(t), other.uniqueName + " stays behind")
         keyClick(Qt.Key_Escape)
         closedOnto(t, () => t.panel.grid)
-        // A key for another panel does cover it, and full screen goes with its panel.
-        openFull(t)
+        // A key for another panel does cover it, and the window goes with its panel.
+        openWindow(t)
         t.host.showPanel(other.uniqueName)
-        tryVerify(() => !full(t) && !t.panel.visible, 3000, "closed with its panel")
+        tryVerify(() => !win(t) && !t.panel.visible, 3000, "closed with its panel")
         tryVerify(() => other.panelHasFocus, 3000, "the keyboard is in the panel asked for")
     }
 }

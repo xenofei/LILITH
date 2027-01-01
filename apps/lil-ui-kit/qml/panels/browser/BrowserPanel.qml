@@ -52,10 +52,10 @@
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
 // scope's keys reach it only through the focus chain, never while the search field has the focus.
 // `view.quick_look` (Space held: QuickLook shows the active item, follows the selection while
-// held, and closes on `released`), `view.full_screen` (F: BrowserFullScreen), and the culling keys
+// held, and closes on `released`), `view.window` (W: BrowserPicture), and the culling keys
 // (below, "the culling keys and the context menu"). The grid's own keys are AssetGrid's. A double click
 // on an asset opens it in Review's Large view, as E does, and one on a take of an open stack opens that
-// take there; one on an Inbox item, which Review can't show, opens it full screen.
+// take there; one on an Inbox item, which Review can't show, opens it in the picture window.
 //
 // Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
 // `source`, then `selectionChanged()`) whenever the grid's selection changes, and when the source
@@ -177,7 +177,7 @@ ScopeKeys {
     readonly property alias toolbar: toolbar
     readonly property alias grid: grid
     readonly property alias quickLook: quickLook
-    readonly property alias fullScreen: fullScreen
+    readonly property alias pictureWindow: pictureWindow
     readonly property Item takeStack: grid.takeStack
     readonly property alias assets: assets
     readonly property alias detail: detail
@@ -286,9 +286,9 @@ ScopeKeys {
         if (name === "view.quick_look") {
             _endSeek()
             showQuickLook()
-        } else if (name === "view.full_screen") {
+        } else if (name === "view.window") {
             _endSeek()
-            fullScreen.open()
+            pictureWindow.open()
         } else {
             _cullKey(name)
         }
@@ -1343,7 +1343,7 @@ ScopeKeys {
                 root._endSeek()
                 root._unlistedRef = ""
                 root.quickLookRef = ""
-                fullScreen.close()
+                pictureWindow.close()
                 grid.closeStack()
                 grid.setSelection([])
                 root.writeSelection()
@@ -1897,7 +1897,7 @@ ScopeKeys {
         grid.startFresh()
         grid.setSelection([])
         quickLookRef = ""
-        fullScreen.close()
+        pictureWindow.close()
         _closeMenu()
         _closeKeep()
         writeSelection()
@@ -2302,7 +2302,7 @@ ScopeKeys {
         onMenuRequested: (row, x, y) => root.openAssetMenu(row, x, y)
         onTileDragged: (row, tile) => root._dragTile(row, tile)
         onTakeDragged: root._say(Exports.whyNot("take"))
-        onOpenAsked: root.source === "inbox" ? fullScreen.open() : root._openReview(currentRef, "loupe")
+        onOpenAsked: root.source === "inbox" ? pictureWindow.open() : root._openReview(currentRef, "loupe")
         onTakeOpenAsked: root._openReview(expandedRef, "loupe", {run: takeStack.currentRunId, take: takeStack.currentTake})
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
         // the act at once replaces an asset shown the unlisted way (nothing is written otherwise).
@@ -2369,8 +2369,8 @@ ScopeKeys {
         row: root.quickLookRef !== "" && assets.rowOf(root.quickLookRef) >= 0 ? assets.get(assets.rowOf(root.quickLookRef)) : null
     }
 
-    BrowserFullScreen {
-        id: fullScreen
+    BrowserPicture {
+        id: pictureWindow
         browser: root
     }
 }

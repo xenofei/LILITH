@@ -95,7 +95,7 @@ const PLAN_4C: [(&str, &str, Scope); 27] = [
 const PLAN_4E: [(&str, &str, Scope); 1] = [("Ctrl+Shift+N", "notes.pick", Scope::Global)];
 
 /// Plan FP's keys, after plan 4e's: `F` shows the picture over the whole screen (APP-143).
-const PLAN_FP: [(&str, &str, Scope); 1] = [("F", "view.full_screen", Scope::BrowserReview)];
+const PLAN_FP: [(&str, &str, Scope); 1] = [("W", "view.window", Scope::BrowserReview)];
 
 impl ShortcutMap {
     /// Plan 4a's map: the global keys alone.
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(&map.bindings()[..e.bindings().len()], e.bindings());
         assert_eq!(
             map.bindings()[e.bindings().len()..],
-            [Binding::new("F", "view.full_screen", Scope::BrowserReview)]
+            [Binding::new("W", "view.window", Scope::BrowserReview)]
         );
     }
 

@@ -13,7 +13,7 @@
 //   interactive  false: no wheel, pinch, drag, double click or key changes the view (a note being
 //                drawn in the overlay)
 //   fills        true: fit fills the view, a small original scaled up too, and no ring is drawn for the
-//                keyboard (the full-screen picture, which has nothing around it); false (the
+//                keyboard (the picture window, which has nothing around it); false (the
 //                default): never more than one picture pixel per screen pixel (below)
 //   lingerMs     how long the picture of the path before stays on screen, where it was, while the new
 //                path's first one is pending; 0 (the default): not at all. After it the placeholder

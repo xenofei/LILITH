@@ -54,9 +54,9 @@
 //
 // Large pictures (Appendix J "Large pictures"): the bar over the takes (ReviewBar) has the views, the
 // size of the Grid's pictures (`tilePx`, one setting for every asset, kept in browser.json as
-// `review_tile_px`; a picture is never wider than the panel) and "Full screen". A double click on a
-// take, Enter, or the button on its picture shows it large; Esc there goes back to the Grid. F shows
-// the picture over the whole screen (ReviewFullScreen). That window is another one, so while it is open
+// `review_tile_px`; a picture is never wider than the panel) and "Own window". A double click on a
+// take, Enter, or the button on its picture shows it large; Esc there goes back to the Grid. W shows
+// the picture over the whole screen (ReviewPicture). That window is another one, so while it is open
 // the panel has no active focus: the Selection's `scope` stays as it was, the line of QA checks stays,
 // and the keyboard is given back when it closes.
 //
@@ -244,7 +244,7 @@ ScopeKeys {
     readonly property alias message: message
     readonly property alias finishButton: finishButton
     readonly property alias viewBar: viewBar
-    readonly property alias fullScreen: fullScreen
+    readonly property alias pictureWindow: pictureWindow
     // The Loupe (LoupeView) while it is shown, else null; Grid's quick look (a ZoomView) while Space
     // is held, else null.
     readonly property var loupe: loupeLoader.item
@@ -535,7 +535,7 @@ ScopeKeys {
             return
         }
         switch (name) {
-        case "view.full_screen": return fullScreen.open()
+        case "view.window": return pictureWindow.open()
         case "flag.pick": return _flag("pick", false)
         case "flag.reject": return _flag("reject", false)
         case "flag.clear": return _flag(null, false)
@@ -1447,11 +1447,11 @@ ScopeKeys {
             tilePx: root.tilePx
             canShow: ({grid: root.hasOpenRound, loupe: root.hasOpenRound || !!root._sealed,
                        compare: root.hasOpenRound || root.versionsMode, survey: root.hasOpenRound})
-            canFillScreen: !!fullScreen.picture
+            hasPicture: !!pictureWindow.picture
             bindings: root.bindings
             onViewChosen: view => root._openView(view)
             onSizeChosen: px => root._setTilePx(px)
-            onFullScreenChosen: fullScreen.open()
+            onWindowChosen: pictureWindow.open()
             onKeyboardLost: root._keyboardBack()
         }
 
@@ -1586,12 +1586,12 @@ ScopeKeys {
         }
 
         // The current take's QA checks, while the grid, the Loupe, Compare (of takes) or Survey has
-        // the keyboard; while full screen is open too, so that the picture over it doesn't move.
+        // the keyboard; while the picture window is open too, so that the picture over it doesn't move.
         Text {
             objectName: "currentQaLine"
             Layout.fillWidth: true
             visible: text !== ""
-            text: ((!!fullScreen.window && !root.versionsMode) || (root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
+            text: ((!!pictureWindow.window && !root.versionsMode) || (root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
                    || (!!root.compare && root.compare.activeFocus && root._isCurrent(root.compare.activeTake))
                    || (!!root.survey && root.survey.activeFocus && root._isCurrent(root.survey.activeTake)))
                   && root.grid.currentQaText !== ""
@@ -1643,8 +1643,8 @@ ScopeKeys {
         }
     }
 
-    ReviewFullScreen {
-        id: fullScreen
+    ReviewPicture {
+        id: pictureWindow
         review: root
     }
 }

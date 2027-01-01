@@ -1,7 +1,7 @@
 // Gives a ZoomView its path and keeps its view across pictures that belong together: with `key` the
 // same (an asset, say), the next picture shows at the centre and zoom of the one before, to compare one
 // spot across them; with another `key`, or none, it starts at fit. Review's Large view and the
-// full-screen picture have one.
+// picture window have one.
 //
 // The view kept lasts over moves made before a picture came: while none is ready, the one kept before
 // stays. It is set again only when the next picture shows, and only if that picture's key is the one
