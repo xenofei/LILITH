@@ -1,0 +1,393 @@
+// The Asset browser's large pictures (APP-112, APP-143, APP-156; Appendix J "Large pictures"): a double
+// click opens an asset, or a take of an open stack, in Review's Large view, and an Inbox item full
+// screen; what isn't a double click (slow, with Ctrl or Shift, on the stack button); a first click
+// scrolls nothing until the second can't come; and BrowserFullScreen, which follows the grid's current
+// tile or the stack's take. Offscreen only: these windows fill a screen.
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.Shim
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+
+LargePictureCase {
+    id: tc
+    name: "BrowserLarge"
+
+    readonly property string run: "r_20261201_0900"
+    // What the fake core lists: project p's assets, and the Inbox's items.
+    property var listed: []
+    property var inbox: []
+
+    Component {
+        id: hostComponent
+        Window {
+            id: host
+            required property var core
+            property string stateDir: ""
+            readonly property alias panel: panel
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            BrowserPanel {
+                id: panel
+                anchors.fill: parent
+                core: host.core
+                title: "Asset browser"
+                shown: true
+                stateDir: host.stateDir
+                stateWriteMs: 60000
+            }
+        }
+    }
+
+    // ---- the panel ----------------------------------------------------------------------------
+
+    function iid(n) {
+        return "in_" + n.toString(16).padStart(16, "0")
+    }
+
+    // `hero` has a round of three takes waiting; 39 plain assets follow it, more than the grid shows.
+    function init() {
+        compare(Qt.platform.pluginName, "offscreen", "full-screen windows fill a screen")
+        listed = [Shapes.assetSummary("p", "hero", {runs_waiting: 1, status: "in_review"})]
+        for (let i = 1; i < 40; ++i)
+            listed.push(Shapes.assetSummary("p", "plain" + String(i).padStart(2, "0")))
+        inbox = [1, 2, 3].map(n => Shapes.inboxEntry(iid(n), "ComfyUI_0000" + n + "_.png"))
+    }
+
+    function answerLists(t) {
+        for (const c of open(t.core, "assets.query"))
+            t.core.respond(c.id, t.core.assetsQueryAnswer(c.args, listed))
+        for (const c of open(t.core, "projects.list"))
+            t.core.respond(c.id, Shapes.projectsList([{project: "p", name: "P", status: "active", assets: listed.length}]))
+        for (const c of open(t.core, "collections.list"))
+            t.core.respond(c.id, Shapes.collectionsList([Shapes.quickCollection()]))
+        for (const c of open(t.core, "inbox.list"))
+            t.core.respond(c.id, Shapes.inboxListPage(inbox, null, {state: "on", folder: "C:/ComfyUI/output"}))
+    }
+
+    function listedAre(t, n) {
+        tryVerify(() => {
+            answerLists(t)
+            return t.panel.assets.loaded && t.panel.grid.count === n
+        }, 5000, "the list is in")
+        settle(t)
+    }
+
+    function browse(stateDir) {
+        const t = makeHost(hostComponent, {stateDir: stateDir || ""})
+        listedAre(t, listed.length)
+        t.panel.grid.forceActiveFocus(Qt.TabFocusReason)
+        return t
+    }
+
+    function browseInbox() {
+        const t = browse()
+        t.panel.chooseSource("inbox")
+        listedAre(t, inbox.length)
+        t.panel.grid.forceActiveFocus(Qt.TabFocusReason)
+        return t
+    }
+
+    function heroDetail(flags, ratings) {
+        const files = [1, 2, 3].map(n => Shapes.runFile(run, "take" + n + ".png",
+                                                        {take: n, primary: true, flag: (flags || {})[n], rating: (ratings || {})[n]}))
+        return Shapes.tool(Object.assign(Shapes.assetGetResult("p", "hero"),
+                                         {candidate_runs: [Shapes.candidateRun(run, "open", "2026-12-01T09:00:00Z", files)]}))
+    }
+
+    // `hero`'s stack open, its takes read.
+    function openStack(t) {
+        t.panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_Return)
+        tryVerify(() => {
+            for (const c of open(t.core, "asset.get"))
+                t.core.respond(c.id, heroDetail({2: "pick"}, {2: 4}))
+            return t.panel.takeStack.ready && t.panel.takeStack.takeCount === 3
+        }, 3000, "the stack is read")
+        settle(t)
+    }
+
+    function tile(t, row) {
+        const item = t.panel.grid.itemAtIndex(row)
+        verify(item, "row " + row + "'s tile")
+        return item
+    }
+
+    // A click in the middle of a picture, and two of them.
+    function click(item, modifiers) {
+        mouseClick(item, 60, 90, Qt.LeftButton, modifiers || Qt.NoModifier)
+    }
+
+    function doubleClick(item, modifiers) {
+        click(item, modifiers)
+        click(item, modifiers)
+    }
+
+    function slowly() {
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+    }
+
+    function assetPath(id) {
+        return "projects/p/assets/" + id + "/" + id + ".png"
+    }
+
+    function shows(t, path, line) {
+        tryCompare(part(t, "fullScreenPicture"), "path", path)
+        compare(part(t, "fullScreenLine").text, line)
+    }
+
+    // ---- the double click -------------------------------------------------------------------------
+
+    function test_a_double_click_opens_the_asset_large() { // spec: APP-112, APP-147
+        const t = browse()
+        const calls = t.core.calls.length
+        doubleClick(tile(t, 2))
+        compare(t.panel.shell.opened, [{id: "review", method: "showView", arg: {ref: ref("plain02"), view: "loupe"}, focus: true}])
+        compare(t.panel.grid.selectedRefs(), [ref("plain02")], "the first click chose it")
+        compare(t.core.calls.slice(calls).filter(c => c.name !== "app/thumbs.request"), [], "nothing is sent")
+        // A third click is a first one again.
+        click(tile(t, 2))
+        compare(t.panel.shell.opened.length, 1)
+    }
+
+    function test_what_is_no_double_click_data() {
+        return [
+            {tag: "slow", by: t => { click(tile(t, 2)); slowly(); click(tile(t, 2)) }, selected: ["plain02"]},
+            {tag: "two tiles", by: t => { click(tile(t, 1)); click(tile(t, 2)) }, selected: ["plain02"]},
+            {tag: "Ctrl", by: t => { click(tile(t, 1)); doubleClick(tile(t, 2), Qt.ControlModifier) }, selected: ["plain01"]},
+            {tag: "Shift", by: t => { click(tile(t, 1)); doubleClick(tile(t, 3), Qt.ShiftModifier) },
+             selected: ["plain01", "plain02", "plain03"]},
+            {tag: "a click, then Ctrl", by: t => { click(tile(t, 2)); click(tile(t, 2), Qt.ControlModifier) }, selected: []}
+        ]
+    }
+
+    function test_what_is_no_double_click(row) { // spec: APP-147
+        const t = browse()
+        row.by(t)
+        compare(t.panel.shell.opened, [])
+        compare(t.panel.grid.selectedRefs(), row.selected.map(ref))
+    }
+
+    function test_the_stack_button_doesnt_count() { // spec: APP-147
+        const t = browse()
+        const hero = tile(t, 0)
+        const b = hero.stackButtonRect()
+        verify(b, "hero has a stack button")
+        click(hero)
+        mouseClick(hero, b.x + b.width / 2, b.y + b.height / 2)
+        compare(t.panel.grid.expandedRef, ref("hero"), "the stack opened")
+        compare(t.panel.shell.opened, [])
+    }
+
+    // The tile under the pointer stays there for the second click; then it is scrolled into view.
+    function test_a_cut_off_tile_waits_with_scrolling() { // spec: APP-112, APP-147
+        const t = browse()
+        const g = t.panel.grid
+        const row = Math.floor(g.height / g.cellHeight) * g.columns
+        const cut = tile(t, row)
+        const y = cut.mapToItem(g, 0, 0).y
+        verify(y < g.height - 40 && y + cut.height > g.height, "row " + row + " is cut off")
+        mouseClick(cut, 60, 20)
+        wait(50)
+        compare(g.contentY, 0, "it hasn't moved")
+        mouseClick(cut, 60, 20)
+        compare(t.panel.shell.opened.map(o => o.arg.ref), [g.refAt(row)])
+        // One click alone: in view once no second one can come.
+        slowly()
+        g.contentY = 0
+        mouseClick(tile(t, row), 60, 20)
+        compare(g.contentY, 0)
+        tryVerify(() => g.contentY > 0 && cut.mapToItem(g, 0, 0).y + cut.height <= g.height + 0.5, 2000, "then it is in view")
+        // A key doesn't wait.
+        g.contentY = 0
+        mouseClick(tile(t, row), 60, 20)
+        keyClick(Qt.Key_Right)
+        verify(g.contentY > 0, "the next tile is in view at once")
+    }
+
+    function test_a_double_click_opens_the_stacks_take() { // spec: APP-112, APP-163
+        const t = browse()
+        openStack(t)
+        const calls = t.core.calls.length
+        doubleClick(t.panel.takeStack.itemForTake(3))
+        compare(t.panel.shell.opened, [{id: "review", method: "showView", focus: true,
+                                        arg: {ref: ref("hero"), view: "loupe", run: run, take: 3}}])
+        compare(t.panel.takeStack.currentTake, 3)
+        compare(t.core.calls.slice(calls).filter(c => c.name !== "app/thumbs.request"), [], "nothing is sent")
+        doubleClick(t.panel.takeStack.itemForTake(1), Qt.ControlModifier)
+        click(t.panel.takeStack.itemForTake(1))
+        click(t.panel.takeStack.itemForTake(2))
+        compare(t.panel.shell.opened.length, 1, "with Ctrl, and on two takes, it is two clicks")
+    }
+
+    function test_a_double_click_opens_an_inbox_item_full_screen() { // spec: APP-112, CORE-179
+        const t = browseInbox()
+        doubleClick(tile(t, 1))
+        isOpen(t)
+        settle(t)
+        compare(part(t, "fullScreenLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
+        ready(t)
+        compare(t.panel.shell.opened, [])
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.grid)
+    }
+
+    // ---- full screen --------------------------------------------------------------------------------
+
+    function test_f_shows_the_tile_and_the_arrows_move_the_grid() { // spec: APP-112, APP-143
+        const t = browse()
+        const g = t.panel.grid
+        keyClick(Qt.Key_F)
+        verify(!full(t), "no tile is current")
+        g.selectRow(2, "only")
+        openFull(t)
+        shows(t, assetPath("plain02"), "plain02")
+        ready(t)
+        keyClick(Qt.Key_Right)
+        compare([g.currentIndex, g.selectedRefs()], [3, [ref("plain03")]])
+        shows(t, assetPath("plain03"), "plain03")
+        keyClick(Qt.Key_End)
+        compare(g.currentIndex, 39)
+        shows(t, assetPath("plain39"), "plain39")
+        mouseClick(part(t, "fullScreenNext"))
+        compare(g.currentIndex, 39, "the last one stays")
+        keyClick(Qt.Key_Home)
+        mouseClick(part(t, "fullScreenNext"))
+        compare(g.currentIndex, 1)
+        mouseClick(part(t, "fullScreenPrevious"))
+        shows(t, assetPath("hero"), "hero")
+        keyClick(Qt.Key_F)
+        closedOnto(t, () => g)
+        compare(g.currentIndex, 0)
+        compare(t.panel.shell.opened, [])
+    }
+
+    // One with no picture shows none, not the one before.
+    function test_an_asset_without_a_picture() { // spec: APP-112
+        listed[2] = Shapes.assetSummary("p", "plain02", {display: null, status: "planned"})
+        const t = browse()
+        t.panel.grid.selectRow(1, "only")
+        openFull(t)
+        ready(t)
+        keyClick(Qt.Key_Right)
+        shows(t, "", "plain02")
+        verify(!!full(t))
+        keyClick(Qt.Key_Right)
+        shows(t, assetPath("plain03"), "plain03")
+        ready(t)
+    }
+
+    function test_with_a_stack_it_shows_the_take() { // spec: APP-112, APP-163
+        const t = browse()
+        openStack(t)
+        const stack = t.panel.takeStack
+        openFull(t)
+        const path = n => "projects/p/assets/hero/candidates/" + run + "/take" + n + ".png"
+        shows(t, path(1), "hero · Round 1, take 1 of 3 · not flagged · not rated")
+        keyClick(Qt.Key_Right)
+        shows(t, path(2), "hero · Round 1, take 2 of 3 · picked · rated 4 of 5")
+        keyClick(Qt.Key_End)
+        compare(stack.currentTake, 3)
+        keyClick(Qt.Key_Home)
+        compare([stack.currentTake, t.panel.grid.currentIndex], [1, 0])
+        // A flag goes to the take as in the panel, once; Shift+P moves on.
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "hero", run_id: run, take: 1, flag: "pick", review_view: "grid"}])
+        shows(t, path(2), "hero · Round 1, take 2 of 3 · picked · rated 4 of 5")
+        t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.refusal("store.io", "The round is locked."))
+        tryCompare(part(t, "fullScreenMessage"), "text", "1 edit wasn't applied: The round is locked.")
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.grid)
+        compare([t.panel.grid.expandedRef, stack.currentTake], [ref("hero"), 2], "the stack is still open")
+    }
+
+    function test_the_culling_keys() { // spec: APP-112, APP-143
+        const t = browse()
+        t.panel.grid.selectRow(2, "only")
+        openFull(t)
+        keyClick(Qt.Key_4)
+        compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "plain02", rating: 4}])
+        keyClick(Qt.Key_P)
+        compare(argsOf(t.core, "asset.mark").length, 1)
+        verify(part(t, "fullScreenMessage").text.startsWith("A flag goes on a take"), part(t, "fullScreenMessage").text)
+        keyClick(Qt.Key_Space)
+        compare([t.panel.quickLookRef, !!full(t)], ["", true], "Space does nothing here")
+    }
+
+    function test_a_views_key_closes_it_first_data() {
+        return [{tag: "E", key: Qt.Key_E, view: "loupe"}, {tag: "C", key: Qt.Key_C, view: "compare"},
+                {tag: "N", key: Qt.Key_N, view: "survey"}, {tag: "G", key: Qt.Key_G, view: ""}]
+    }
+
+    function test_a_views_key_closes_it_first(row) { // spec: APP-112, APP-143
+        const t = browse()
+        t.panel.grid.selectRow(2, "only")
+        openFull(t)
+        keyClick(row.key)
+        closedOnto(t, () => t.panel.grid)
+        compare(t.panel.shell.opened.map(o => o.arg), row.view === "" ? [] : [{ref: ref("plain02"), view: row.view}])
+    }
+
+    // Keep opens its dialog, which full screen never covers.
+    function test_keep_in_the_inbox_closes_it() { // spec: APP-112, CORE-179
+        const t = browseInbox()
+        t.panel.grid.selectRow(0, "only")
+        openFull(t)
+        keyClick(Qt.Key_Right)
+        compare(part(t, "fullScreenLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
+        keyClick(Qt.Key_P)
+        tryVerify(() => t.panel.keepDialog && t.panel.keepDialog.opened, 2000, "the dialog is open")
+        verify(!full(t))
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !t.panel.keepDialog.visible, 2000)
+        compare(OpenPrompts.count, 0)
+    }
+
+    function test_it_closes_by_itself_data() {
+        return [
+            {tag: "the asset goes", end: t => t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "plain02", change: "trashed"})},
+            {tag: "another source", end: t => t.panel.chooseSource("all")},
+            {tag: "another workspace", end: t => t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}},
+            {tag: "the panel is hidden", end: t => t.panel.visible = false},
+            {tag: "a confirmation opens", end: t => OpenPrompts.count += 1, after: () => OpenPrompts.count -= 1}
+        ]
+    }
+
+    function test_it_closes_by_itself(row) { // spec: APP-112
+        const t = browse()
+        t.panel.grid.selectRow(1, "only")
+        openFull(t)
+        keyClick(Qt.Key_Right)
+        row.end(t)
+        tryVerify(() => !full(t), 3000, "closed")
+        if (row.after)
+            row.after()
+    }
+
+    // Another asset gone, and a reload that still lists the one shown: it stays.
+    function test_it_stays_while_its_asset_does() { // spec: APP-112
+        const t = browse()
+        t.panel.grid.selectRow(2, "only")
+        openFull(t)
+        t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "plain01", change: "trashed"})
+        tryVerify(() => t.panel.grid.count === 39, 3000)
+        listed.splice(1, 1)
+        listed.push(Shapes.assetSummary("p", "zebra"))
+        t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "zebra", change: "created"})
+        listedAre(t, 40)
+        verify(!!full(t))
+        shows(t, assetPath("plain02"), "plain02")
+    }
+
+    function test_the_walk() { // spec: APP-156
+        const t = browse()
+        t.panel.grid.selectRow(2, "only")
+        openFull(t)
+        ready(t)
+        compare(walk.report(full(t).contentItem), [])
+    }
+}

@@ -1,7 +1,8 @@
 // What the tests of large pictures share (tst_review_large.qml, tst_full_screen.qml through
-// ReviewCase.qml, and tst_browser_large.qml): a panel's window on FakeCore with a Selection and a
-// recorded shell, the real Thumbs answered with PNGs made here, and the full-screen window the panel
-// opens (`panel.fullScreen`). The tests pass around `t`, {core, host, panel}. No test stands here.
+// ReviewCase.qml, tst_browser_large.qml and tst_full_screen_shell.qml): a panel's window on FakeCore
+// with a Selection and a recorded shell, the real Thumbs answered with PNGs made here, and the
+// full-screen window the panel opens (`panel.fullScreen`). The tests pass around `t`, {core, host,
+// panel}. No test stands here.
 import QtQuick
 import QtTest
 import Lilith.Core

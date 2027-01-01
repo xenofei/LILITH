@@ -52,8 +52,10 @@
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
 // scope's keys reach it only through the focus chain, never while the search field has the focus.
 // `view.quick_look` (Space held: QuickLook shows the active item, follows the selection while
-// held, and closes on `released`), and the culling keys (below, "the culling keys and the context
-// menu"). The grid's own keys are AssetGrid's.
+// held, and closes on `released`), `view.full_screen` (F: BrowserFullScreen), and the culling keys
+// (below, "the culling keys and the context menu"). The grid's own keys are AssetGrid's. A double click
+// on an asset opens it in Review's Large view, as E does, and one on a take of an open stack opens that
+// take there; one on an Inbox item, which Review can't show, opens it full screen.
 //
 // Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
 // `source`, then `selectionChanged()`) whenever the grid's selection changes, and when the source
@@ -175,6 +177,7 @@ ScopeKeys {
     readonly property alias toolbar: toolbar
     readonly property alias grid: grid
     readonly property alias quickLook: quickLook
+    readonly property alias fullScreen: fullScreen
     readonly property Item takeStack: grid.takeStack
     readonly property alias assets: assets
     readonly property alias detail: detail
@@ -283,6 +286,9 @@ ScopeKeys {
         if (name === "view.quick_look") {
             _endSeek()
             showQuickLook()
+        } else if (name === "view.full_screen") {
+            _endSeek()
+            fullScreen.open()
         } else {
             _cullKey(name)
         }
@@ -756,9 +762,15 @@ ScopeKeys {
                   : grid.currentRef !== "" ? grid.currentRef : grid.selectedRefs()[0] || ""
         if (ref === "" || assets.rowOf(ref) < 0)
             return
+        _readLoupe()
+        quickLookRef = ref
+    }
+
+    // The Large view's setting, which Settings may have changed.
+    function _readLoupe() {
         if (stateDir !== "")
             loupe = ShellState.loupeQuality(stateDir)
-        quickLookRef = ref
+        return loupe
     }
 
     // ---- the culling keys and the context menu (APP-143) ---------------------------------------
@@ -932,9 +944,10 @@ ScopeKeys {
         _send("asset.mark", items, mark)
     }
 
-    function _openReview(ref, view) {
+    // `take`: {run, take}, or none.
+    function _openReview(ref, view, take) {
         if (ref !== "" && shell && typeof shell.openPanelOn === "function")
-            shell.openPanelOn("review", "showView", {ref: ref, view: view}, true)
+            shell.openPanelOn("review", "showView", Object.assign({ref: ref, view: view}, take || {}), true)
     }
 
     // `<project>/<asset_id>` of each of `rows` (row maps), as collections hold them; a row of
@@ -1317,6 +1330,7 @@ ScopeKeys {
                 root._endSeek()
                 root._unlistedRef = ""
                 root.quickLookRef = ""
+                fullScreen.close()
                 grid.closeStack()
                 grid.setSelection([])
                 root.writeSelection()
@@ -1869,6 +1883,7 @@ ScopeKeys {
         grid.startFresh()
         grid.setSelection([])
         quickLookRef = ""
+        fullScreen.close()
         _closeMenu()
         _closeKeep()
         writeSelection()
@@ -2273,6 +2288,8 @@ ScopeKeys {
         onMenuRequested: (row, x, y) => root.openAssetMenu(row, x, y)
         onTileDragged: (row, tile) => root._dragTile(row, tile)
         onTakeDragged: root._say(Exports.whyNot("take"))
+        onOpenAsked: root.source === "inbox" ? fullScreen.open() : root._openReview(currentRef, "loupe")
+        onTakeOpenAsked: root._openReview(expandedRef, "loupe", {run: takeStack.currentRunId, take: takeStack.currentTake})
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
         // the act at once replaces an asset shown the unlisted way (nothing is written otherwise).
         onUserActed: {
@@ -2336,5 +2353,10 @@ ScopeKeys {
         detail: root.source !== "inbox" ? detail : null
         loupe: root.loupe
         row: root.quickLookRef !== "" && assets.rowOf(root.quickLookRef) >= 0 ? assets.get(assets.rowOf(root.quickLookRef)) : null
+    }
+
+    BrowserFullScreen {
+        id: fullScreen
+        browser: root
     }
 }

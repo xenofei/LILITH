@@ -19,7 +19,10 @@
 // Mouse: a click selects the tile alone, Ctrl+click adds or removes it, Shift+click selects the
 // range from the anchor; a click on a tile's stack button opens or closes its stack; a click on a
 // take makes it current, and a click elsewhere on the open stack (its round label) or on another
-// tile closes it. A left-button mouse drag on a tile, past the platform's drag distance, drags that
+// tile closes it. A double click (two plain clicks; DoubleClick) on a tile says `openAsked()` and one on
+// a take `takeOpenAsked()`: the first click has made it current, and what it cut off is scrolled into
+// view only when no second click can come (or at the next key), so that it stays under the pointer. A
+// left-button mouse drag on a tile, past the platform's drag distance, drags that
 // tile's asset out (`tileDragged`; the panel's CopyOut does the rest): a tile not selected is
 // selected alone first, and only the pressed tile's asset is dragged. One on a take of the open
 // stack drags nothing (`takeDragged`; a take can't be copied). A mouse drag doesn't flick the grid
@@ -112,6 +115,9 @@ GridView {
     // A mouse drag began on the tile `tile` at `row` (now selected), or on a take of the open stack.
     signal tileDragged(int row, var tile)
     signal takeDragged()
+    // A double click on the current tile, or on the open stack's current take.
+    signal openAsked()
+    signal takeOpenAsked()
 
     cellWidth: tilePx + 2 * Theme.spacing
     cellHeight: tilePx + 2 * Theme.spacing + 2 * Theme.fontSize + 10
@@ -123,6 +129,7 @@ GridView {
     acceptedButtons: Qt.NoButton
     activeFocusOnTab: true
     keyNavigationEnabled: true
+    highlightFollowsCurrentItem: !clickWait.running
     currentIndex: -1
 
     Accessible.role: Accessible.List
@@ -285,13 +292,14 @@ GridView {
         selectionEdited()
     }
 
-    // Makes `row` current and scrolls it into view.
+    // Makes `row` current and scrolls it into view, unless a first click just chose it (clickWait).
     function setCurrent(row) {
         if (row < 0 || row >= count)
             return
         currentIndex = row
         currentRef = refAt(row)
-        positionViewAtIndex(row, GridView.Contain)
+        if (!clickWait.running)
+            positionViewAtIndex(row, GridView.Contain)
         if (_resetting)
             _currentDuringReset = true
     }
@@ -365,6 +373,28 @@ GridView {
 
     // ---- input --------------------------------------------------------------------------------
 
+    DoubleClick { id: clicks }
+
+    // Runs while a second click may still come: nothing is scrolled meanwhile.
+    Timer {
+        id: clickWait
+        interval: Qt.styleHints.mouseDoubleClickInterval
+        onTriggered: if (grid.currentIndex >= 0) grid.positionViewAtIndex(grid.currentIndex, GridView.Contain)
+    }
+
+    // A click with `modifiers` at `at` (in the window) on `what`: true when it ends a double click.
+    function _isDouble(at, what, modifiers) {
+        clickWait.stop()
+        if (modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) {
+            clicks.forget()
+            return false
+        }
+        const second = clicks.tapped(at, what)
+        if (!second)
+            clickWait.restart()
+        return second
+    }
+
     // A tile's TapHandler: `pos` in the tile's coordinates.
     function tileTapped(row, pos, modifiers) {
         userActed()
@@ -373,9 +403,12 @@ GridView {
         const button = item ? item.stackButtonRect() : null
         if (button && pos.x >= button.x && pos.x < button.x + button.width
                 && pos.y >= button.y && pos.y < button.y + button.height) {
+            clicks.forget()
+            clickWait.stop()
             toggleStack(row)
             return
         }
+        const second = _isDouble(item ? item.mapToItem(null, pos.x, pos.y) : pos, refAt(row), modifiers)
         if (expandedRef !== "" && refAt(row) !== expandedRef)
             closeStack()
         if (modifiers & Qt.ControlModifier)
@@ -384,6 +417,20 @@ GridView {
             selectRow(row, "range")
         else
             selectRow(row, "only")
+        if (second)
+            openAsked()
+    }
+
+    // A click on the take at `index` of the open stack (-1: none), as tileTapped.
+    function takeTapped(index, at, modifiers) {
+        userActed()
+        forceActiveFocus(Qt.MouseFocusReason)
+        if (index < 0)
+            return
+        const second = _isDouble(at, expandedRef + "#" + index, modifiers)
+        stack.currentIndex = index
+        if (second)
+            takeOpenAsked()
     }
 
     // A tile's right click: `pos` in the tile's coordinates.
@@ -437,6 +484,7 @@ GridView {
     }
 
     Keys.onPressed: event => {
+        clickWait.stop()
         // Alt with any key isn't the grid's; GridView's own arrow keys are off for that press.
         const alt = (event.modifiers & Qt.AltModifier) !== 0
         keyNavigationEnabled = !alt
@@ -701,13 +749,9 @@ GridView {
         cellWidth: grid.cellWidth
         cellHeight: grid.cellHeight
         maxWidth: grid.width
+        still: clickWait.running
         onWidthChanged: if (open) grid.placeStack()
-        onTakeTapped: index => {
-            grid.userActed()
-            grid.forceActiveFocus(Qt.MouseFocusReason)
-            if (index >= 0)
-                stack.currentIndex = index
-        }
+        onTakeTapped: (index, at, modifiers) => grid.takeTapped(index, at, modifiers)
 
         // A tap on the stack but not on a take (its round label) closes it; the tiles under it
         // don't get it (WithinBounds takes the press for itself). A right click anywhere on the

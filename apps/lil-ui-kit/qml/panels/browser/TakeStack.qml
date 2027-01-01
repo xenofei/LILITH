@@ -17,7 +17,7 @@
 // It is a row of the grid for the accessibility walk (role Row, named "Takes of <name>, round N"),
 // so the grid stays one tab stop; each take is a static item named "Take N" with its flag. A read
 // that failed says so with "Try again" (AssetDetail.reload()). A click on a take says
-// `takeTapped(index)`, its place in `takes`.
+// `takeTapped(index, at, modifiers)`: its place in `takes`, and where in the window.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -35,8 +35,10 @@ Rectangle {
     property real cellHeight: tilePx + 60
     // The widest it may be: the grid's width.
     property real maxWidth: Infinity
+    // Nothing is scrolled while it is set (the grid's first click); then the current take is.
+    property bool still: false
 
-    signal takeTapped(int index)
+    signal takeTapped(int index, point at, int modifiers)
 
     readonly property bool open: assetRef !== ""
     // The detail follows this stack's asset (whatever version its ref names).
@@ -96,6 +98,8 @@ Rectangle {
 
     // Scrolls the takes so the current one is in view.
     function showCurrent() {
+        if (still)
+            return
         const t = currentIndex >= 0 && currentIndex < takes.length ? takes[currentIndex] : null
         const item = t ? itemForTake(t.take) : null
         if (!item)
@@ -150,6 +154,7 @@ Rectangle {
     onTilePxChanged: refresh()
     onCurrentIndexChanged: showCurrent()
     onWidthChanged: showCurrent()
+    onStillChanged: showCurrent()
 
     Connections {
         target: root.detail
@@ -244,7 +249,8 @@ Rectangle {
                     // A click makes it current; it takes the press, so nothing under the stack gets it.
                     TapHandler {
                         gesturePolicy: TapHandler.WithinBounds
-                        onTapped: root.takeTapped(root.takes.findIndex(t => t.take === takeItem.take))
+                        onTapped: eventPoint => root.takeTapped(root.takes.findIndex(t => t.take === takeItem.take),
+                                                                eventPoint.scenePosition, point.modifiers)
                     }
 
                     Accessible.role: Accessible.StaticText
