@@ -448,6 +448,25 @@ LargePictureCase {
         compare(t.panel.grid.selectedRefs(), selected, "the selection is as it was")
     }
 
+    // The picture shown has just gone, and the window closes in the next turn: a key meant for it is
+    // for nothing else.
+    function test_a_key_for_a_picture_that_is_gone_does_nothing_data() {
+        return [{tag: "no tile is current", ref: ""}, {tag: "not listed any more", ref: ref("gone")}]
+    }
+
+    function test_a_key_for_a_picture_that_is_gone_does_nothing(row) { // spec: APP-112, APP-143
+        const t = browse()
+        t.panel.grid.selectRow(1, "only")
+        keyClick(Qt.Key_Right, Qt.ShiftModifier)
+        for (const key of ["rate.3", "label.red", "quick.toggle"])
+            t.panel._cullKey(key, row.ref)
+        compare([argsOf(t.core, "asset.mark"), argsOf(t.core, "collection.save")], [[], []])
+        const i = browseInbox()
+        i.panel.grid.selectRow(0, "only")
+        i.panel._cullKey("flag.reject", row.ref)
+        compare(argsOf(i.core, "inbox.dismiss"), [])
+    }
+
     function test_a_views_key_closes_it_first_data() {
         return [{tag: "E", key: Qt.Key_E, view: "loupe"}, {tag: "C", key: Qt.Key_C, view: "compare"},
                 {tag: "N", key: Qt.Key_N, view: "survey"}, {tag: "G", key: Qt.Key_G, view: ""}]

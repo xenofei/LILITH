@@ -920,6 +920,12 @@ ScopeKeys {
         return row >= 0 ? assets.get(row) : null
     }
 
+    // What a mark, B or the Inbox's X acts on: what is selected, or with `only` (the picture a window
+    // shows) that alone, and nothing when it is "" or not listed any more.
+    function _refsFor(only) {
+        return only === undefined ? grid.selectedRefs() : assets.rowOf(only) >= 0 ? [only] : []
+    }
+
     // `ref`'s {project, asset_id}, from its row; null when it isn't listed.
     function _target(ref) {
         const m = _rowOf(ref)
@@ -942,8 +948,8 @@ ScopeKeys {
     // `mark` ({rating} or {label}) on the asset `only`, else on each selected one.
     function _mark(mark, only) {
         const items = []
-        for (const ref of only ? [only] : grid.selectedRefs()) {
-            const m = only ? _rowOf(only) : grid.rowMap(ref)
+        for (const ref of _refsFor(only)) {
+            const m = only === undefined ? grid.rowMap(ref) : _rowOf(ref)
             if (m && m.asset_id)
                 items.push({ref: ref, args: Object.assign({project: String(m.project), asset_id: String(m.asset_id)}, mark)})
         }
@@ -988,7 +994,7 @@ ScopeKeys {
 
     // The asset `only`, else the selected ones, into the quick collection, or out of it when all are in.
     function _quickToggle(only) {
-        const names = _names(only ? [_rowOf(only)] : grid.selectedRows())
+        const names = _names(only === undefined ? grid.selectedRows() : _refsFor(only).map(_rowOf))
         if (names.length === 0)
             return
         const quick = sourceList.collectionsRead ? sourceList.collections.find(c => c.builtin === "quick") : undefined
@@ -1633,7 +1639,7 @@ ScopeKeys {
             _say("Still dismissing.")
             return
         }
-        const refs = only ? [only] : grid.selectedRefs()
+        const refs = _refsFor(only)
         if (refs.length === 0)
             return
         if (!connected) {
