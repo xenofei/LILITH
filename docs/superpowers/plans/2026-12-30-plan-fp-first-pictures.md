@@ -233,7 +233,7 @@ Needs the owner's yes to the downloads and the time. No product code. Prompts, p
 - [ ] Characters, places and objects are counted apart. The question for each picture is "keep or throw away" (AI-259), without a model name beside it.
 - [ ] Measured for each model: seconds for the first and for a later picture, the highest use of graphics memory, and what spilled into main memory.
 - [ ] **The report** goes to the owner: what was kept, per kind and model, times, memory, licences with the date read, and what each possible change would cost. Then nothing happens until they decide.
-- [ ] After the decision: `docs/research/2026-12-local-image-models.md` with the result, without hardware names or personal remarks; the profile's `best_for`; a further adapter as a task of its own, if the owner wants one.
+- [ ] After the decision: `docs/research/2026-12-local-image-models.md` with the result, without hardware names or personal remarks; the profile's `best_for`; a further adapter as a task of its own, if the owner wants one (Task 8b).
 
 ### Task 8b: Qwen as a second model
 
