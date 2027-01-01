@@ -877,7 +877,10 @@ ScopeKeys {
         onTriggered: sourceList.message = text
     }
 
-    function _cullKey(name) {
+    // `ref`: the one asset or Inbox item the key acts on, for a picture shown outside the grid; without
+    // it, 0 to 9, B and the Inbox's X act on the selection. P and the other keys act on the current tile
+    // or take either way.
+    function _cullKey(name, ref) {
         if (source === "")
             return
         // The Inbox takes X and P (and their "and next" forms, as X and P), nothing else.
@@ -885,7 +888,7 @@ ScopeKeys {
             switch (name) {
             case "flag.reject":
             case "flag.reject_next":
-                return dismissSelected()
+                return dismissSelected(ref)
             case "flag.pick":
             case "flag.pick_next":
                 return keepCurrent()
@@ -898,25 +901,28 @@ ScopeKeys {
         case "flag.clear": return _flag(null, false)
         case "flag.pick_next": return _flag("pick", true)
         case "flag.reject_next": return _flag("reject", true)
-        case "quick.toggle": return _quickToggle()
+        case "quick.toggle": return _quickToggle(ref)
         case "view.loupe": return _openReview(grid.currentRef, "loupe")
         case "view.compare": return _openReview(grid.currentRef, "compare")
         case "view.survey": return _openReview(grid.currentRef, "survey")
         }
         const rate = /^rate\.([0-5])$/.exec(name)
         if (rate)
-            return _markSelection({rating: Number(rate[1])})
+            return _mark({rating: Number(rate[1])}, ref)
         const label = /^label\.(red|yellow|green|blue)$/.exec(name)
         if (label)
-            return _markSelection({label: label[1]})
+            return _mark({label: label[1]}, ref)
+    }
+
+    // `ref`'s row map, read now; null when it isn't listed.
+    function _rowOf(ref) {
+        const row = assets.rowOf(ref)
+        return row >= 0 ? assets.get(row) : null
     }
 
     // `ref`'s {project, asset_id}, from its row; null when it isn't listed.
     function _target(ref) {
-        const row = assets.rowOf(ref)
-        if (row < 0)
-            return null
-        const m = assets.get(row)
+        const m = _rowOf(ref)
         return m && m.asset_id ? {project: String(m.project), asset_id: String(m.asset_id)} : null
     }
 
@@ -933,11 +939,11 @@ ScopeKeys {
             s.move(1)
     }
 
-    // `mark` ({rating} or {label}) on each selected asset.
-    function _markSelection(mark) {
+    // `mark` ({rating} or {label}) on the asset `only`, else on each selected one.
+    function _mark(mark, only) {
         const items = []
-        for (const ref of grid.selectedRefs()) {
-            const m = grid.rowMap(ref)
+        for (const ref of only ? [only] : grid.selectedRefs()) {
+            const m = only ? _rowOf(only) : grid.rowMap(ref)
             if (m && m.asset_id)
                 items.push({ref: ref, args: Object.assign({project: String(m.project), asset_id: String(m.asset_id)}, mark)})
         }
@@ -980,8 +986,9 @@ ScopeKeys {
         return stored
     }
 
-    function _quickToggle() {
-        const names = _names(grid.selectedRows())
+    // The asset `only`, else the selected ones, into the quick collection, or out of it when all are in.
+    function _quickToggle(only) {
+        const names = _names(only ? [_rowOf(only)] : grid.selectedRows())
         if (names.length === 0)
             return
         const quick = sourceList.collectionsRead ? sourceList.collections.find(c => c.builtin === "quick") : undefined
@@ -1618,14 +1625,15 @@ ScopeKeys {
     property int _dismissSerial: 0
     readonly property int dismissAtOnce: 500
 
-    function dismissSelected() {
+    // Dismisses the selected items, or `only` the one named.
+    function dismissSelected(only) {
         if (source !== "inbox")
             return
         if (_dismissOut) {
             _say("Still dismissing.")
             return
         }
-        const refs = grid.selectedRefs()
+        const refs = only ? [only] : grid.selectedRefs()
         if (refs.length === 0)
             return
         if (!connected) {

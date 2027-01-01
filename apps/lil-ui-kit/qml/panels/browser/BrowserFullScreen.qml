@@ -4,7 +4,8 @@
 // It shows the grid's current tile, an asset's picture (the one on its row, as quick look starts with) or
 // an Inbox item; with a stack open and read, the stack's current take. The arrow keys, Home and End move
 // the grid's current tile, selected alone, or the stack's take; the grid follows, and every other key
-// goes to the panel's culling keys. It closes when the asset or item it shows leaves the list (the grid
+// goes to the panel's culling keys, for the asset or item shown alone: nobody sees here what else is
+// selected, and the selection stays as it is. It closes when the asset or item it shows leaves the list (the grid
 // then has another tile current, which nobody chose); at another source or workspace the panel closes it.
 import QtQuick
 import Lilith.Core
@@ -80,7 +81,7 @@ FullScreenPicture {
         _grid.selectRow(_grid.target(key, _grid.currentIndex), "only")
     }
 
-    onActionAsked: name => browser._cullKey(name)
+    onActionAsked: name => browser._cullKey(name, _grid.currentRef)
 
     Connections {
         target: root._grid

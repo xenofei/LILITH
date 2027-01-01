@@ -102,6 +102,11 @@ LargePictureCase {
     // `hero`'s stack open, its takes read.
     function openStack(t) {
         t.panel.grid.selectRow(0, "only")
+        readStack(t)
+    }
+
+    // The same with `hero` the current tile, whatever is selected.
+    function readStack(t) {
         keyClick(Qt.Key_Return)
         tryVerify(() => {
             for (const c of open(t.core, "asset.get"))
@@ -316,6 +321,98 @@ LargePictureCase {
         verify(part(t, "fullScreenMessage").text.startsWith("A flag goes on a take"), part(t, "fullScreenMessage").text)
         keyClick(Qt.Key_Space)
         compare([t.panel.quickLookRef, !!full(t)], ["", true], "Space does nothing here")
+    }
+
+    // The selection is under the full-screen window, where nobody sees it.
+    function test_a_key_acts_on_the_picture_shown_alone_data() {
+        return [
+            {tag: "the tile shown isn't selected", selected: [1], choose: t => {
+                t.panel.grid.selectRow(1, "only")
+                keyClick(Qt.Key_Right, Qt.ControlModifier)
+            }},
+            {tag: "five are selected", selected: [2, 3, 4, 5, 6], choose: t => {
+                t.panel.grid.selectRow(6, "only")
+                for (let i = 0; i < 4; ++i)
+                    keyClick(Qt.Key_Left, Qt.ShiftModifier)
+            }}
+        ]
+    }
+
+    function test_a_key_acts_on_the_picture_shown_alone(row) { // spec: APP-112, APP-143
+        const t = browse()
+        const selected = row.selected.map(i => t.panel.grid.refAt(i))
+        row.choose(t)
+        compare([t.panel.grid.currentIndex, t.panel.grid.selectedRefs()], [2, selected])
+        openFull(t)
+        shows(t, assetPath("plain02"), "plain02")
+        const marks = [{rating: 0}, {rating: 1}, {rating: 2}, {rating: 3}, {rating: 4}, {rating: 5},
+                       {label: "red"}, {label: "yellow"}, {label: "green"}, {label: "blue"}]
+        marks.forEach((mark, i) => {
+            const before = argsOf(t.core, "asset.mark").length
+            keyClick(Qt.Key_0 + i)
+            compare(argsOf(t.core, "asset.mark").slice(before), [Object.assign({project: "p", asset_id: "plain02"}, mark)], "key " + i)
+            t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        })
+        keyClick(Qt.Key_B)
+        compare(argsOf(t.core, "collection.save").map(a => a.add), [["p/plain02"]])
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.grid)
+        compare(t.panel.grid.selectedRefs(), selected, "the selection is as it was")
+        // In the panel the same key acts on the selection.
+        const before = argsOf(t.core, "asset.mark").length
+        keyClick(Qt.Key_5)
+        compare(argsOf(t.core, "asset.mark").slice(before).map(a => t.panel.grid.refAt(0).replace("hero", a.asset_id)), selected)
+    }
+
+    function test_with_a_stack_a_key_acts_on_its_asset_alone() { // spec: APP-112, APP-143, APP-163
+        const t = browse()
+        t.panel.grid.selectRow(3, "only")
+        keyClick(Qt.Key_Home, Qt.ShiftModifier)
+        const selected = ["hero", "plain01", "plain02", "plain03"].map(ref)
+        readStack(t)
+        compare(t.panel.grid.selectedRefs(), selected)
+        openFull(t)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_3)
+        compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "hero", rating: 3}])
+        t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        keyClick(Qt.Key_7)
+        keyClick(Qt.Key_B)
+        compare(argsOf(t.core, "asset.mark").slice(1), [{project: "p", asset_id: "hero", label: "yellow"}])
+        compare(argsOf(t.core, "collection.save").map(a => a.add), [["p/hero"]])
+        t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        keyClick(Qt.Key_X)
+        compare(argsOf(t.core, "asset.mark").slice(2), [{project: "p", asset_id: "hero", run_id: run, take: 2, flag: "reject",
+                                                         review_view: "grid"}], "a flag goes to the take shown")
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.grid)
+        compare(t.panel.grid.selectedRefs(), selected)
+    }
+
+    function test_x_in_the_inbox_dismisses_the_item_shown_alone_data() {
+        return [
+            {tag: "the item shown isn't selected", selected: [1], choose: t => {
+                t.panel.grid.selectRow(0, "only")
+                keyClick(Qt.Key_Right, Qt.ControlModifier)
+            }},
+            {tag: "all are selected", selected: [1, 2, 3], choose: t => {
+                keyClick(Qt.Key_Home)
+                keyClick(Qt.Key_End, Qt.ShiftModifier)
+                keyClick(Qt.Key_Left, Qt.ControlModifier)
+            }}
+        ]
+    }
+
+    function test_x_in_the_inbox_dismisses_the_item_shown_alone(row) { // spec: APP-112, CORE-179
+        const t = browseInbox()
+        row.choose(t)
+        const selected = t.panel.grid.selectedRefs()
+        compare(selected.length, row.selected.length)
+        openFull(t)
+        compare(part(t, "fullScreenLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
+        keyClick(Qt.Key_X)
+        compare(argsOf(t.core, "inbox.dismiss"), [{import_ids: [iid(2)]}])
+        compare(t.panel.grid.selectedRefs(), selected, "the selection is as it was")
     }
 
     function test_a_views_key_closes_it_first_data() {
