@@ -71,7 +71,8 @@ Nothing below starts before a yes. The other tasks don't wait for it.
 - **PFP-R24** The picture window borrows everything: the picture from the panel's current one, the zoom from `ZoomView`, the keys from the panel's own handler. So a flag set there is the same call as in the panel, and nothing can differ between the two.
 - **PFP-R25** The size of Review's pictures is one setting, not one for each asset: an asset is open for minutes, a screen stays. 256 is the default, since a draft of 832 × 1216 can't be judged at 160.
 - **PFP-R26** (after the last review) In the picture window a key acts on the picture shown alone. In the Asset browser's grid the keys act on the selection, which one sees there; whoever looks at the picture window doesn't see it. The selection itself stays as it is until an arrow key moves on.
-- **PFP-R27** (owner decision 2027-01-01, after trying full screen: not the whole screen, but a window of its own on a double click) An ordinary window instead, and a double click opens it, also in the Asset browser. Full screen goes with its key `F` (now `W`), and with the core's rule that a suite window which fills the screen is no game: a maximised window was never one. One window, which follows the panel, so that going through many pictures leaves no pile of windows.
+- **PFP-R27** (owner decision 2027-01-01, after trying full screen: not the whole screen, but a window of its own on a double click) An ordinary window instead, and a double click opens it, also in the Asset browser. Full screen goes with its key `F` (now `W`), and with the core's rule that a suite window which fills the screen is no game: a maximised window was never one. One window, which follows the panel, so that going through many pictures leaves no pile of windows. (the owner chose one window over one for each picture)
+- **PFP-R28** (owner decision 2027-01-01: Grid and Survey can't be told apart, so Survey gets a clear name) Survey stays and is called "Narrow down" in the window, with a line that says what X does there. Code, spec ids and stored values (`survey`) keep their name.
 
 ## Order of work
 
@@ -428,13 +429,14 @@ pub fn finish_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>, picture:
 
 ### Task 16: Large pictures
 
-(owner decision 2027-01-01, after the first try of the panel) The spec says what is built: APP-112, APP-143, Appendix J "Large pictures" and "App state", the shortcut map (PFP-R23 to PFP-R27).
+(owner decision 2027-01-01, after the first try of the panel) The spec says what is built: APP-112, APP-143, Appendix J "Large pictures" and "App state", the shortcut map (PFP-R23 to PFP-R28).
 
 **Files:** in `apps/lil-ui-kit/qml`: create `panels/review/ReviewBar.qml` and `core/PictureWindow.qml`; change `panels/review/{ReviewPanel,RoundGrid,TakeCell,LoupeView}.qml`, `panels/browser/{BrowserPanel,BrowserToolbar,AssetGrid,AssetTile,TakeStack}.qml`, `panels/settings/LoupeQuality.qml`; `crates/lil-qt/src/{browser_state,shortcuts}.rs` and `qt/layout.rs`; their tests.
 
 - [ ] Review's bar with the four views, the size of the pictures (kept) and "Own window".
 - [ ] A picture opens in a window of its own with a double click, Enter, `W` and the button on it; Large and `E` show it large in the panel.
 - [ ] The Asset browser opens an asset, a take of a stack and an Inbox item with a double click.
+- [ ] Survey is called "Narrow down" and says what it is for.
 - [ ] The window keeps its place and size, follows the panel, and has the keys of the panel that opened it, which act on the picture shown.
 
 ### Task 15: The whole way, once for real
