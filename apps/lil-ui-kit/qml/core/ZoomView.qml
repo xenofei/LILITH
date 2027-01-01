@@ -12,8 +12,9 @@
 //                tier at the screen's scale, scaled, whatever the zoom
 //   interactive  false: no wheel, pinch, drag, double click or key changes the view (a note being
 //                drawn in the overlay)
-//   fills        true: fit fills the view, a small original scaled up too (the full-screen picture);
-//                false (the default): never more than one picture pixel per screen pixel (below)
+//   fills        true: fit fills the view, a small original scaled up too, and no ring is drawn for the
+//                keyboard (the full-screen picture, which has nothing around it); false (the
+//                default): never more than one picture pixel per screen pixel (below)
 //   lingerMs     how long the picture of the path before stays on screen, where it was, while the new
 //                path's first one is pending; 0 (the default): not at all. After it the placeholder
 //                shows.
@@ -953,7 +954,7 @@ Item {
         objectName: "zoomFocusRing"
         anchors.fill: parent
         color: "transparent"
-        visible: root.activeFocus
+        visible: root.activeFocus && !root.fills
         border.color: Theme.focus
         border.width: Theme.focusWidth
     }
