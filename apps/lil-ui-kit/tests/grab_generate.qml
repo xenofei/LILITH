@@ -100,6 +100,11 @@ TestCase {
                                            best_for: ["places", "objects"],
                                            add_ons: [Shapes.imageAddOn()]})
         const broken = Shapes.refusedProfile("anima", "My Anima")
+        // The second model that comes with LILITH, with its larger sizes and no finish.
+        const second = over => Shapes.imageProfile(Object.assign({
+            id: "qwen_image_2_1_turbo", name: "Qwen-Image 2.1 Turbo", is_default: false, best_for: ["objects"], multiple: 32,
+            presets: [[1536, 1536], [1248, 1824], [1824, 1248], [2016, 1152]], finish: null}, over))
+        const chooseSecond = (core, panel) => panel.modelField.box.activated(1)
         return {
             model: [
                 {},
@@ -109,6 +114,14 @@ TestCase {
                 {profile: {state: "unknown", why: Shapes.elsewhere}},
                 {profile: {state: "unknown", why: "ComfyUI is not configured."},
                  engines: [ShellScene.comfy({class: "none", state: "stopped", launch_profile: null})]}],
+            // Two models: the default one, the other, and the other without its files.
+            models: [
+                {profile: [Shapes.imageProfile(), second()]},
+                {profile: [Shapes.imageProfile(), second()], act: chooseSecond},
+                {profile: [Shapes.imageProfile(), second(Shapes.filesMissing([
+                    Shapes.missingFile("qwen_image_2.1_turbo_int8_convrot.safetensors", 7256787829, "diffusion_models"),
+                    Shapes.missingFile("qwen3vl_8b_int8_convrot.safetensors", 9350798360, "text_encoders")]))],
+                 act: chooseSecond}],
             // The chosen one refused, the only one refused, several, a run that couldn't be recorded, and
             // files that are missing beside some that can't be used.
             refused: [
@@ -192,7 +205,7 @@ TestCase {
 
     function test_every_state_data() {
         const rows = []
-        for (const group of ["model", "refused", "waiting", "drawing", "ended", "finish", "other"]) {
+        for (const group of ["model", "models", "refused", "waiting", "drawing", "ended", "finish", "other"]) {
             rows.push({tag: group + "-usual", group: group, panelWidth: 380, longer: false, height: 860})
             rows.push({tag: group + "-longer", group: group, panelWidth: 380, longer: true, height: 960})
             rows.push({tag: group + "-narrow", group: group, panelWidth: 220, longer: true, height: 1300})

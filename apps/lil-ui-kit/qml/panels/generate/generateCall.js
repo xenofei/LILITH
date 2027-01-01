@@ -14,6 +14,14 @@ function nearestSide(n, profile) {
     return Math.max(least, Math.min(most, Math.round(n / m) * m))
 }
 
+// The one of `sizes` ([width, height] each) whose shape, width to height, is nearest to that of
+// `width` x `height`; the first of several. Undefined when there are none.
+function nearestShape(width, height, sizes) {
+    // As logarithms, so that twice as wide is as far away as twice as high.
+    const off = ([w, h]) => Math.abs(Math.log(w / h) - Math.log(width / height))
+    return sizes.length > 0 ? sizes.reduce((best, size) => off(size) < off(best) ? size : best) : undefined
+}
+
 // "Portrait 832 × 1216".
 function sizeName(width, height) {
     return (width === height ? "Square " : width < height ? "Portrait " : "Landscape ") + width + " × " + height

@@ -1,6 +1,7 @@
 // The Generate panel's size: the model's own sizes by shape and numbers, then the two numbers. A
 // number the model doesn't take is changed to the nearest one it takes on leaving the field, or
-// when the panel sends (`commit()`), and a line says so. Another model corrects the size the same way.
+// when the panel sends (`commit()`), and a line says so. With another model, one of the old model's own
+// sizes becomes the new model's size of the nearest shape; any other size is corrected the same way.
 import QtQuick
 import Lilith.UiKit
 import "generateCall.js" as Call
@@ -63,20 +64,28 @@ Column {
         box.currentIndex = i >= 0 ? i : presets.length
     }
 
-    // The model the size was last made to fit.
-    property string _fits
+    // The model the size was last made to fit, or null before the first one.
+    property var _fits: null
 
-    // A first size, and one that another model doesn't take. The same model read again changes nothing:
-    // a number may be half typed.
+    // A first size, and one for another model (PFP-R22). The same model read again changes nothing: a
+    // number may be half typed.
     onProfileChanged: {
-        if (!profile || profile.id === _fits)
+        if (!profile)
             return
-        _fits = profile.id
-        if (sizeWidth <= 0 || sizeHeight <= 0) {
-            const first = (profile.presets || [])[0]
-            if (first)
-                set(first[0], first[1])
-        } else {
+        const before = _fits
+        _fits = profile
+        if (before && before.id === profile.id)
+            return
+        const sizes = profile.presets || []
+        // What stands in the fields, so a number that is half typed is none of the old model's sizes.
+        const old = ((before && before.presets) || []).find(p => String(p[0]) === widthField.text
+                                                                 && String(p[1]) === heightField.text)
+        const size = sizeWidth <= 0 || sizeHeight <= 0 ? sizes[0]
+                   : old ? Call.nearestShape(old[0], old[1], sizes) : null
+        if (size) {
+            note = ""
+            set(size[0], size[1])
+        } else if (sizeWidth > 0 && sizeHeight > 0) {
             commit()
         }
     }

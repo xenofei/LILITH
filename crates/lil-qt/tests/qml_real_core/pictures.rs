@@ -53,8 +53,8 @@ pub struct Pictures {
 }
 
 impl Pictures {
-    /// Sets `env` and its workspace `ws` up for pictures. The personal profile has the shipped
-    /// one's id, so it stands in its place and is the default one.
+    /// Sets `env` and its workspace `ws` up for pictures. The personal profile has the id
+    /// of the shipped one that is the default, so it stands in its place and is the default itself.
     pub fn new(env: &TestEnv, ws: &Path) -> Pictures {
         let fake = FakeComfy::start();
         let models = fake.root().join("models");

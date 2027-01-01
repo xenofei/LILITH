@@ -157,6 +157,19 @@ TestCase {
         compare(Call.nearestSide(row.n, Shapes.imageProfile(row.over)), row.side)
     }
 
+    function test_the_size_of_the_nearest_shape_data() {
+        return [{tag: "the same shape", size: [832, 1216], near: [1248, 1824]},
+                {tag: "wider than all", size: [2048, 512], near: [2016, 1152]},
+                {tag: "higher than all", size: [512, 2048], near: [1248, 1824]},
+                {tag: "nearly a square", size: [1024, 1120], near: [1536, 1536]},
+                {tag: "the first of two", size: [512, 512], near: [1024, 1024], sizes: [[1024, 1024], [2048, 2048]]},
+                {tag: "no sizes", size: [512, 512], near: undefined, sizes: []}]
+    }
+
+    function test_the_size_of_the_nearest_shape(row) { // spec: IMG-142, PFP-R22
+        compare(Call.nearestShape(row.size[0], row.size[1], row.sizes || large().presets), row.near)
+    }
+
     function test_the_seeds_the_core_takes_data() {
         return [{tag: "zero", text: "0", seed: 0}, {tag: "the largest", text: "9007199254740991", seed: 9007199254740991},
                 {tag: "one more", text: "9007199254740992", seed: null}, {tag: "spaces", text: " 7 ", seed: 7},
@@ -237,6 +250,87 @@ TestCase {
         compare([size.sizeWidth, size.sizeHeight, size.note], [1344, 768, ""])
         compare(size.box.model, ["Square 1024 × 1024", "Portrait 832 × 1216", "Landscape 1216 × 832",
                                  "Landscape 1344 × 768", "Your own size"])
+    }
+
+    // A model whose own sizes are larger.
+    function large(over) {
+        return Shapes.imageProfile(Object.assign({id: "large", name: "Large", is_default: false, multiple: 32,
+                                                  presets: [[1536, 1536], [1248, 1824], [1824, 1248], [2016, 1152]]}, over))
+    }
+
+    function sizeOf(t) {
+        const size = t.panel.sizeField
+        compare([size.widthField.text, size.heightField.text], [String(size.sizeWidth), String(size.sizeHeight)])
+        return [size.sizeWidth, size.sizeHeight]
+    }
+
+    function test_another_model_keeps_the_shape_data() {
+        return [{tag: "square", at: 0, small: [1024, 1024], large: [1536, 1536], name: "Square 1536 × 1536"},
+                {tag: "portrait", at: 1, small: [832, 1216], large: [1248, 1824], name: "Portrait 1248 × 1824"},
+                {tag: "landscape", at: 2, small: [1216, 832], large: [1824, 1248], name: "Landscape 1824 × 1248"},
+                {tag: "wide", at: 3, small: [1344, 768], large: [2016, 1152], name: "Landscape 2016 × 1152"}]
+    }
+
+    function test_another_model_keeps_the_shape(row) { // spec: IMG-142, PFP-R22
+        const t = make({profiles: [Shapes.imageProfile(), large()]})
+        const size = t.panel.sizeField
+        size.box.activated(row.at)
+        // What was said of a number typed before is no longer true.
+        size.widthField.text = String(row.small[0] + 1)
+        size.commit()
+        verify(size.note !== "")
+        t.panel.modelField.box.activated(1)
+        compare([sizeOf(t), size.note, size.box.displayText], [row.large, "", row.name])
+        t.panel.modelField.box.activated(0)
+        compare([sizeOf(t), size.note, size.box.currentIndex], [row.small, "", row.at])
+    }
+
+    function test_another_model_only_corrects_a_typed_size() { // spec: IMG-142, PFP-R22
+        const t = make({profiles: [Shapes.imageProfile(), large()]})
+        const size = t.panel.sizeField
+        size.widthField.text = "1008"
+        size.heightField.text = "704"
+        size.commit()
+        t.panel.modelField.box.activated(1)
+        compare(sizeOf(t), [1024, 704])
+        compare(size.note, "The width was changed to 1024. Each side is a multiple of 32, from 512 to 2048.")
+        // Also a number that is typed and not left yet, over one of the model's own sizes.
+        size.box.activated(0)
+        size.widthField.text = "900"
+        t.panel.modelField.box.activated(0)
+        compare(sizeOf(t), [896, 1536])
+        // One of the model's own sizes, typed and not left yet, is that size.
+        size.widthField.text = "1216"
+        size.heightField.text = "832"
+        t.panel.modelField.box.activated(1)
+        compare([sizeOf(t), size.note], [[1824, 1248], ""])
+    }
+
+    function test_the_first_size_is_the_models_first() { // spec: IMG-142
+        const t = make({profiles: [Shapes.imageProfile({is_default: false}), large({is_default: true})]})
+        compare([sizeOf(t), t.panel.sizeField.note], [[1536, 1536], ""])
+        // The same model read again, with other sizes, changes nothing.
+        t.core.emit("engines", "event", {engine: "comfyui"})
+        tryVerify(() => open_(t.core, "image.profiles").length === 1, 3000)
+        answerReads(t.core, [large({is_default: true, presets: [[2048, 2048]]})])
+        tryCompare(t.panel.sizeField.box, "count", 2, 3000, "the new list is there")
+        compare(sizeOf(t), [1536, 1536])
+    }
+
+    // One of the other model's sizes, typed for this one, is this one's own business.
+    function test_a_size_that_was_kept_isnt_changed_by_the_first_read() { // spec: APP-157, PFP-R22
+        const dir = TestFiles.newDir("generate")
+        const profiles = [Shapes.imageProfile(), large()]
+        const t = make({dir: dir, profiles: profiles})
+        t.panel.modelField.box.activated(1)
+        t.panel.sizeField.widthField.text = "1024"
+        t.panel.sizeField.heightField.text = "1024"
+        t.panel.sizeField.commit()
+        t.host.destroy()
+        tryVerify(() => (kept(dir) || {}).profile === "large", 3000, "it is written")
+        const u = make({dir: dir, core: t.core, profiles: profiles})
+        compare([u.panel.profile.id, sizeOf(u), u.panel.sizeField.note, u.panel.sizeField.box.displayText],
+                ["large", [1024, 1024], "", "Your own size"])
     }
 
     // ---- the model's states -----------------------------------------------------------------------

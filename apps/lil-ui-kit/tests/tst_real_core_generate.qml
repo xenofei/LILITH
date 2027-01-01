@@ -2,7 +2,7 @@
 // "Picture jobs"), never FakeCore: what it sends is taken, and what comes back is read as it is meant.
 // crates/lil-qt/tests/qml_real_core.rs runs it as it runs tst_real_core.qml, on a channel whose
 // ComfyUI is lil-testkit's stand-in: LIL_QML_COMFY is its folder. The library holds a small model in
-// the shipped one's place, and a broken one.
+// the place of the shipped one that is the default, and a broken one. The other shipped one is there too.
 //
 // The stand-in keeps each of the panel's prompts, a finish's too, waiting once its first picture is
 // saved. It goes on when a folder is made in LIL_QML_COMFY_ASK (`goOn`), so nothing here waits for a time.
@@ -108,7 +108,11 @@ TestCase {
     }
 
     function test_1_three_pictures_are_drawn_and_opened() { // spec: IMG-142, APP-112
-        says("modelName", "Small test model")
+        const models = panel.modelField.box
+        tryVerify(() => models.visible && models.displayText === "Small test model", 30000,
+                  "the default model is chosen among several: " + JSON.stringify(panel.profiles))
+        compare(models.model.map(m => m.text), ["Small test model", "Qwen-Image 2.1 Turbo"])
+        compare(line("modelName"), "", "a list, and not the one name")
         // The core reads the files as soon as it sees ComfyUI, so they may be checked already.
         tryVerify(() => line("modelState").startsWith("Ready."), 30000, line("modelState"))
         says("modelAddOns", "1 add-on is on.")
