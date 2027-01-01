@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lil_core::desktop::{
-    DesktopSettingsStore, DesktopWatch, POLL_EVERY, RELEASE_RETRY_EVERY, start_autopause,
+    DesktopSettingsStore, DesktopWatch, POLL_EVERY, RELEASE_RETRY_EVERY, UiApps, start_autopause,
     start_keep_awake,
 };
 use lil_core::events::{DiagnosticsSink, EventBus, Op, PlaceComponent, Reporter};
@@ -21,8 +21,10 @@ use lil_core::jobs::{
     JobCaller, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobId, JobOrigin, JobSpec,
     JobStatus, Jobs, Lane, PauseReason, Priority, SubmittedSlot,
 };
+use lil_core::session::Session;
 use lil_core::state::StateRegistry;
 use lil_core::store::FailPoints;
+use lil_core::transport::ConnObserver;
 use lil_core::workspace::WorkspaceHub;
 use lil_platform::desktop::{Fullscreen, HandlerState, ShortcutState, ToastsState};
 use lil_platform::desktop_fake::FakeDesktop;
@@ -84,6 +86,7 @@ struct Fx {
     handler: Arc<Gated>,
     store: Arc<DesktopSettingsStore>,
     watch: Arc<DesktopWatch>,
+    apps: Arc<UiApps>,
     rx: Mutex<mpsc::Receiver<String>>,
     _states: Arc<StateRegistry>,
     env: TestEnv,
@@ -140,7 +143,14 @@ impl Fx {
         events
             .subscribe(1, &["desktop".to_string()], &BTreeMap::new())
             .await;
-        let watch = DesktopWatch::start(fake.clone(), dyn_clock, POLL_EVERY, events.clone());
+        let apps = Arc::new(UiApps::default());
+        let watch = DesktopWatch::start(
+            fake.clone(),
+            dyn_clock,
+            POLL_EVERY,
+            events.clone(),
+            apps.clone(),
+        );
         settle().await;
         Fx {
             fake,
@@ -149,6 +159,7 @@ impl Fx {
             handler,
             store,
             watch,
+            apps,
             rx: Mutex::new(rx),
             _states: states,
             env,
@@ -345,6 +356,45 @@ async fn leaving_fullscreen_counts_after_two_polls() {
         ],
         "one event per change"
     );
+}
+
+/// A suite window that fills the screen (a picture shown large) is no game: the GPU work that
+/// draws the next pictures goes on, and a game in front still counts.
+#[tokio::test(start_paused = true)] // spec: CORE-160, APP-146
+async fn a_suite_window_that_fills_the_screen_is_no_game() {
+    const SUITE: u32 = 4242;
+    const GAME: u32 = 4243;
+    let fx = Fx::new(None).await;
+    fx.apps.ready(
+        1,
+        &Session {
+            id: "s_1".into(),
+            caller: CallerKind::Ui("lil-image".into()),
+            non_interactive: false,
+            workspace: None,
+            capabilities: Vec::new(),
+            client_pid: SUITE,
+            profile_id: None,
+        },
+    );
+    let fullscreen = fx.watch.fullscreen();
+    fx.fake.set_fullscreen(Fullscreen::Busy);
+    fx.fake.set_foreground(Some(SUITE));
+    fx.poll().await;
+    assert!(!*fullscreen.borrow(), "the suite's own window");
+    fx.fake.set_foreground(Some(GAME));
+    fx.poll().await;
+    assert!(*fullscreen.borrow(), "another program's");
+    // From the game to the suite is leaving, as from the game to the desktop.
+    fx.fake.set_foreground(Some(SUITE));
+    fx.poll().await;
+    assert!(*fullscreen.borrow(), "one poll out isn't leaving");
+    fx.poll().await;
+    assert!(!*fullscreen.borrow());
+    // Nobody known in front: what Windows says counts.
+    fx.fake.set_foreground(None);
+    fx.poll().await;
+    assert!(*fullscreen.borrow());
 }
 
 // ---------------------------------------------------------------------------------------------

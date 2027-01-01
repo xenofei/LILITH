@@ -1686,6 +1686,7 @@ impl PathRig {
             clock.clone(),
             lil_core::desktop::POLL_EVERY,
             events.clone(),
+            Arc::new(lil_core::desktop::UiApps::default()),
         );
         let notifier =
             lil_core::interchange::Notifier::start(lil_core::interchange::NotifierParts {

@@ -1017,13 +1017,14 @@ async fn new_desk(suite_toml: Option<&str>) -> Desk {
         bus.clone(),
         FailPoints::none(),
     );
+    let apps = Arc::new(UiApps::default());
     let watch = DesktopWatch::start(
         fake.clone(),
         dyn_clock.clone(),
         Duration::from_millis(10),
         bus.clone(),
+        apps.clone(),
     );
-    let apps = Arc::new(UiApps::default());
     let notifier = Notifier::start(NotifierParts {
         desktop: fake.clone(),
         watch: watch.clone(),

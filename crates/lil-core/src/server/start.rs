@@ -99,6 +99,7 @@ async fn start_serving_unboxed(
         cfg.clock.clone(),
         cfg.desktop_poll.unwrap_or(crate::desktop::POLL_EVERY),
         events.clone(),
+        desktop.ui_apps.clone(),
     );
     let notifier = notices::start_notifier(core, &desktop, &desktop_watch).await;
     modules.interchange.set_notifier(notifier.clone());
