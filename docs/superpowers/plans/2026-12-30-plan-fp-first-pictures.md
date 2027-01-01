@@ -64,6 +64,9 @@ Nothing below starts before a yes. The other tasks don't wait for it.
 - **PFP-R17** The ComfyUI move is treated as the major lane's (QA-102, QA-103), although nothing the suite uses breaks: this plan is the plan that lane asks for, Task 7 writes its design note, and the PR names the lane.
 - **PFP-R18** The client keeps its present routes. 0.49.3 still serves them all; the change to `/api/` belongs to the move to 0.50 or later, which reports the old ones as outdated.
 - **PFP-R19** The panel gets no key of its own. Ctrl+G is the canvas's "group" (IMG-008), and Ctrl+0 to Ctrl+9 are taken.
+- **PFP-R20** Two adapters need no trait either: each of the three functions chooses by name, and what both graphs share (a graph as it grows, the add-ons, the files' names) is one helper beside them. Anima's graphs don't change, so its adapter's version stays.
+- **PFP-R21** Qwen's adapter draws the graph that was compared: its own text node, its own schedule as numbers, one guider. It leaves out the cache node, whose settings there are what ComfyUI does without it. The schedule is the profile's data, so the recipe holds it.
+- **PFP-R22** Qwen has no finish. The comparison's finish is Anima's: it loads another model and lost part of the objects that were good as drafts. Its profile offers the large sizes instead. The panel keeps the shape of the picture when the model changes: a size from the old model's list becomes the new model's size of that shape, and a size typed by hand is only corrected.
 
 ## Order of work
 
@@ -231,6 +234,24 @@ Needs the owner's yes to the downloads and the time. No product code. Prompts, p
 - [ ] Measured for each model: seconds for the first and for a later picture, the highest use of graphics memory, and what spilled into main memory.
 - [ ] **The report** goes to the owner: what was kept, per kind and model, times, memory, licences with the date read, and what each possible change would cost. Then nothing happens until they decide.
 - [ ] After the decision: `docs/research/2026-12-local-image-models.md` with the result, without hardware names or personal remarks; the profile's `best_for`; a further adapter as a task of its own, if the owner wants one.
+
+### Task 8b: Qwen as a second model
+
+(owner decision 2027-01-01) Qwen-Image 2.1 Turbo was kept most often. It joins the list, and Anima stays the one a new workspace starts with.
+
+**Files:** `crates/lil-schema/src/model_profile.rs`; `crates/lil-core/src/image/adapters/` (create `graph.rs`, `qwen_image_2_1.rs`); `crates/lil-core/src/image/recipe.rs`; create `crates/lil-core/profiles/qwen_image_2_1_turbo.json`; `crates/lil-core/src/resources/shipped.rs`; `crates/lil-testkit/src/fake_comfy/node_classes.rs`; `apps/lil-ui-kit/qml/panels/generate/SizeField.qml`; their tests.
+
+| Role | Folder | File (`.safetensors`) | Bytes | SHA-256 |
+|---|---|---|---|---|
+| model | `diffusion_models` | `qwen_image_2.1_turbo_int8_convrot` | 7,256,787,829 | `8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c` |
+| text encoder | `text_encoders` | `qwen3vl_8b_int8_convrot` | 9,350,798,360 | `8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f` |
+| VAE | `vae` | `qwen_image_2.1_vae_bf16` | 675,509,688 | `bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9` |
+
+- [ ] The profile: 8 steps, CFG 1.0, `euler`, `scheduler: "manual"`, `sigmas` 1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0; the dialect `natural_sentences`; `best_for: ["objects"]`; no finish; `loras: false`, since no add-on was tried on it. Sizes: multiples of 32 from 512 to 2048; 1536×1536, 1248×1824, 1824×1248, 2016×1152.
+- [ ] The adapter `qwen_image_2_1` (PFP-R20, PFP-R21). Shared: `UNETLoader`, `CLIPLoader` with the type `qwen_image`, `VAELoader`, the profile's add-ons, `TextEncodeQwenImage21`, `ManualSigmas`, `KSamplerSelect`, `CFGGuider`. For each picture: `EmptyLatentImage`, `RandomNoise`, `SamplerCustomAdvanced`, `VAEDecode`, `SaveImage`. Its graphs are committed as Anima's are.
+- [ ] `sigmas` in the profile's shape and in the recipe; a `finish` or `sigmas` that doesn't go with the adapter is refused.
+- [ ] The panel: a list of two models with the hint, and the size that follows the shape (PFP-R22).
+- [ ] On the real engine, once: with the seed, the size and the text of a compared picture, LILITH draws the same picture; a request for two draws two; one of 2048×2048 fits into the memory.
 
 ---
 
