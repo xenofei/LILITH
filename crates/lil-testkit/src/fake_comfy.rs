@@ -25,9 +25,8 @@
 //! promises no order of the branches; here it is the graph's, or the test's
 //! ([`FakeComfy::run_branches_in`]). In a branch,
 //! each node that saves nothing sends a
-//! `progress_state` (`running`), `executing`, and for a node that reports steps (a class type
-//! starting `KSampler`, or a numeric `steps` input) one `progress` and one `progress_state` per
-//! step, then a `progress_state` (`finished`). Then (unless it is held,
+//! `progress_state` (`running`), `executing`, and for a node that reports steps (a sampler, or a
+//! numeric `steps` input) one `progress` and one `progress_state` per step, then a `progress_state` (`finished`). Then (unless it is held,
 //! [`FakeComfy::hold_prompts`]) the branch's save writes one PNG into
 //! [`FakeComfy::output_dir`] as ComfyUI names them (`<prefix>_00001_.png`), with
 //! `progress_state`, `executing` and `executed`. The prompt ends with `execution_success` and

@@ -138,13 +138,14 @@ pub(super) fn save_nodes(graph: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The steps a node reports (`progress`): a class type starting `KSampler` (20 steps unless its
-/// `steps` input says otherwise), or any node with a numeric `steps` input; at most 1,000.
+/// The steps a node reports (`progress`): a sampler, whose class type starts with `KSampler` or
+/// `SamplerCustom` (20 steps unless its `steps` input says otherwise; `KSamplerSelect` only names a
+/// method), or any node with a numeric `steps` input; at most 1,000.
 pub(super) fn node_steps(node: &Value) -> Option<u64> {
     let steps = node["inputs"]["steps"].as_u64();
-    let sampler = node["class_type"]
-        .as_str()
-        .is_some_and(|c| c.starts_with("KSampler"));
+    let sampler = node["class_type"].as_str().is_some_and(|c| {
+        c.starts_with("SamplerCustom") || (c.starts_with("KSampler") && c != "KSamplerSelect")
+    });
     steps.or(sampler.then_some(20)).map(|s| s.clamp(1, 1000))
 }
 
@@ -162,6 +163,20 @@ mod tests {
 
     fn save(from: &str) -> Value {
         json!({"class_type": "SaveImage", "inputs": {"images": [from, 0], "filename_prefix": "p"}})
+    }
+
+    #[test] // spec: QA-066
+    fn the_nodes_that_sample_report_steps() {
+        for (class, inputs, steps) in [
+            ("KSampler", json!({"steps": 8}), Some(8)),
+            ("KSamplerAdvanced", json!({}), Some(20)),
+            ("SamplerCustomAdvanced", json!({}), Some(20)),
+            ("KSamplerSelect", json!({"sampler_name": "euler"}), None),
+            ("VAEDecode", json!({}), None),
+        ] {
+            let node = json!({"class_type": class, "inputs": inputs});
+            assert_eq!(node_steps(&node), steps, "{class}");
+        }
     }
 
     #[test] // spec: QA-066
