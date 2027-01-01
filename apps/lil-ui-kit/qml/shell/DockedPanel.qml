@@ -38,12 +38,12 @@ KDDW.DockWidget {
 
     // The panel's own item, once loaded. (The loader is gone first as the dock is deleted.)
     readonly property Item content: loader ? loader.item : null
-    // Whether the keyboard focus is in the panel, or in the window of its picture (a panel
-    // that has one has it as `pictureWindow`, a PictureWindow).
+    // Whether the keyboard focus is in the panel, or in the picture window while that
+    // shows the panel's picture (a panel that has one has it as `pictureWindow`, a PictureSource).
     readonly property bool panelHasFocus: loader ? loader.activeFocus || _pictureHasFocus : false
     readonly property bool _pictureHasFocus: {
-        const full = content && "pictureWindow" in content ? content.pictureWindow.window : null
-        return !!full && full.activeFocusItem !== null
+        const shows = content && "pictureWindow" in content ? content.pictureWindow.window : null
+        return !!shows && shows.activeFocusItem !== null
     }
 
     uniqueName: panel.id

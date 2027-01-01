@@ -3,7 +3,8 @@
 // (CompareView) and Survey (SurveyView) are built, and region notes (below).
 //
 // The asset: the panel's one AssetDetail (`detail`), active only while the panel is shown and
-// visible, so a panel that isn't shown holds no `asset:` subscription. Its `assetRef` is the last
+// visible, or its picture is in the picture window, so a panel that isn't shown holds no `asset:`
+// subscription. Its `assetRef` is the last
 // of: the shell Selection's `active` when it changes to an asset's ref (an Inbox item or nothing
 // leaves the asset as it is), and the `ref` of a `showView` call. With no asset it says, in one
 // sentence, to select one in the Asset browser. What it reads of the detail more than one thing at
@@ -56,9 +57,9 @@
 // size of the Grid's pictures (`tilePx`, one setting for every asset, kept in browser.json as
 // `review_tile_px`; a picture is never wider than the panel) and "Own window". A double click on a
 // take, Enter, or the button on its picture shows it large; Esc there goes back to the Grid. W shows
-// the picture over the whole screen (ReviewPicture). That window is another one, so while it is open
-// the panel has no active focus: the Selection's `scope` stays as it was, the line of QA checks stays,
-// and the keyboard is given back when it closes.
+// the picture in a window of its own (ReviewPicture, PictureWindow), which stays open while another tab
+// covers the panel. While the keyboard is there the panel has no active focus: the Selection's `scope`
+// stays as it was, the line of QA checks stays, and the keyboard is given back when it closes.
 //
 // Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
 // through the focus chain and never while text is typed. On the current take (RoundGrid): P, X, U
@@ -1354,7 +1355,7 @@ ScopeKeys {
     AssetDetail {
         id: detail
         core: root.core
-        active: root.shown && root.visible
+        active: root.shown && (root.visible || !!pictureWindow.window)
         assetRef: root._refHere
     }
 
@@ -1586,7 +1587,7 @@ ScopeKeys {
         }
 
         // The current take's QA checks, while the grid, the Loupe, Compare (of takes) or Survey has
-        // the keyboard; while the picture window is open too, so that the picture over it doesn't move.
+        // the keyboard; while the picture window has it too, so that the pictures over it don't move.
         Text {
             objectName: "currentQaLine"
             Layout.fillWidth: true

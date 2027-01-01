@@ -80,6 +80,8 @@ TestCase {
     }
 
     function cleanup() {
+        // There is one for the app, and so for all tests.
+        OpenPicture.close()
         Thumbs.core = null
     }
 
@@ -149,10 +151,21 @@ TestCase {
         return t.panel.pictureWindow.window
     }
 
-    // It is open and has the keyboard. (`active` doesn't say it: a window counts as active while its
-    // transient parent is.)
+    // It is open and has the keyboard.
     function isOpen(t) {
-        tryVerify(() => !!win(t) && !!win(t).activeFocusItem, 3000, "the picture window is open and has the keyboard")
+        tryVerify(() => !!win(t) && win(t).active && !!win(t).activeFocusItem, 3000, "the picture window is open and has the keyboard")
+    }
+
+    // LILITH's window is in front with the keyboard at `item`, and the picture window stays open.
+    function homeOnto(t, item, what) {
+        tryVerify(() => t.host.active && item().activeFocus, 3000, what || "the keyboard is in LILITH's window")
+        verify(!!win(t), "the picture window stays open")
+    }
+
+    // The keyboard goes into the open picture window again, as by a click in it.
+    function enter(t) {
+        win(t).requestActivate()
+        isOpen(t)
     }
 
     // W pressed.

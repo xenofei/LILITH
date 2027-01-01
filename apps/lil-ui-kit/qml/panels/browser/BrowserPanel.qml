@@ -39,7 +39,8 @@
 // Reads start when the panel is first shown (P4c-R18: `shown` latches then), never before: until
 // then its AssetListModel has no core, so nothing is asked and no topic is followed; its AssetDetail
 // is active only while a stack is open or quick look shows, and the panel is visible, so a panel
-// not in use holds no `asset:` subscription. Hidden, it lets quick look go and closes the stack.
+// not in use holds no `asset:` subscription. Hidden, it lets quick look go and closes the stack; with
+// its picture in the picture window the stack stays, and is read on, until that closes.
 // The list follows the core's events itself (P4c-R15).
 //
 // States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
@@ -301,7 +302,8 @@ ScopeKeys {
         if (!visible) {
             _endSeek()
             quickLookRef = ""
-            grid.closeStack()
+            if (!pictureWindow.window)
+                grid.closeStack()
             if (_menu)
                 _menu.close()
             if (writeWait.running)
@@ -878,8 +880,8 @@ ScopeKeys {
     }
 
     // `ref`: the one asset or Inbox item the key acts on, for a picture shown outside the grid; without
-    // it, 0 to 9, B and the Inbox's X act on the selection. P and the other keys act on the current tile
-    // or take either way.
+    // it, 0 to 9, B and the Inbox's X act on the selection, and E, C and N on the current tile. P, X and U
+    // act on the open stack's take, and the Inbox's P on the current item, either way.
     function _cullKey(name, ref) {
         if (source === "")
             return
@@ -895,6 +897,9 @@ ScopeKeys {
             }
             return
         }
+        const view = /^view\.(loupe|compare|survey)$/.exec(name)
+        if (view)
+            return _openReview(ref === undefined ? grid.currentRef : ref, view[1])
         switch (name) {
         case "flag.pick": return _flag("pick", false)
         case "flag.reject": return _flag("reject", false)
@@ -902,9 +907,6 @@ ScopeKeys {
         case "flag.pick_next": return _flag("pick", true)
         case "flag.reject_next": return _flag("reject", true)
         case "quick.toggle": return _quickToggle(ref)
-        case "view.loupe": return _openReview(grid.currentRef, "loupe")
-        case "view.compare": return _openReview(grid.currentRef, "compare")
-        case "view.survey": return _openReview(grid.currentRef, "survey")
         }
         const rate = /^rate\.([0-5])$/.exec(name)
         if (rate)
@@ -1962,7 +1964,7 @@ ScopeKeys {
         core: root.shown ? root.core : null
         assetRef: grid.expandedRef !== "" ? grid.expandedRef
                 : root.quickLookRef !== "" && root.source !== "inbox" ? root.quickLookRef : ""
-        active: assetRef !== "" && root.visible
+        active: assetRef !== "" && (root.visible || !!pictureWindow.window)
     }
 
     Rectangle {
@@ -2372,5 +2374,9 @@ ScopeKeys {
     BrowserPicture {
         id: pictureWindow
         browser: root
+        onWindowChanged: {
+            if (!window && !root.visible)
+                grid.closeStack()
+        }
     }
 }

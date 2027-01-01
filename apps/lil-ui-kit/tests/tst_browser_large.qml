@@ -467,30 +467,57 @@ LargePictureCase {
         compare(argsOf(i.core, "inbox.dismiss"), [])
     }
 
-    function test_a_views_key_closes_it_first_data() {
+    // Review's views are asked of the shell, which brings them to the front (tst_picture_window_shell.qml).
+    function test_a_views_key_data() {
         return [{tag: "E", key: Qt.Key_E, view: "loupe"}, {tag: "C", key: Qt.Key_C, view: "compare"},
-                {tag: "N", key: Qt.Key_N, view: "survey"}, {tag: "G", key: Qt.Key_G, view: ""}]
+                {tag: "N", key: Qt.Key_N, view: "survey"}]
     }
 
-    function test_a_views_key_closes_it_first(row) { // spec: APP-112, APP-143
+    function test_a_views_key(row) { // spec: APP-112, APP-143
         const t = browse()
         t.panel.grid.selectRow(2, "only")
         openWindow(t)
         keyClick(row.key)
-        closedOnto(t, () => t.panel.grid)
-        compare(t.panel.shell.opened.map(o => o.arg), row.view === "" ? [] : [{ref: ref("plain02"), view: row.view}])
+        compare(t.panel.shell.opened, [{id: "review", method: "showView", arg: {ref: ref("plain02"), view: row.view}, focus: true}])
+        verify(!!win(t))
     }
 
-    // Keep opens its dialog, which the window never covers.
-    function test_keep_in_the_inbox_closes_it() { // spec: APP-112, CORE-179
+    function test_g_goes_to_the_grid() { // spec: APP-112, APP-143
+        const t = browse()
+        t.panel.grid.selectRow(2, "only")
+        openWindow(t)
+        keyClick(Qt.Key_G)
+        homeOnto(t, () => t.panel.grid)
+    }
+
+    // The browser behind another tab: the window goes on with its list, and with the stack's takes.
+    function test_it_stays_while_the_browser_is_covered() { // spec: APP-112, APP-143, APP-163
+        const t = browse()
+        openStack(t)
+        openWindow(t)
+        t.panel.visible = false
+        wait(50)
+        verify(win(t) && win(t).active)
+        keyClick(Qt.Key_Right)
+        compare(part(t, "pictureLine").text, "hero · Round 1, take 2 of 3 · picked · rated 4 of 5")
+        keyClick(Qt.Key_U)
+        compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "hero", run_id: run, take: 2, flag: null, review_view: "grid"}])
+        keyClick(Qt.Key_G)
+        compare(t.panel.shell.opened, [{id: "browser", method: "", arg: "", focus: true}])
+        win(t).close()
+        tryVerify(() => !win(t) && t.panel.grid.expandedRef === "" && !t.panel.detail.active, 2000, "the stack closes with it")
+    }
+
+    // Keep's dialog opens in the browser's window, in front.
+    function test_keep_in_the_inbox() { // spec: APP-112, CORE-179
         const t = browseInbox()
         t.panel.grid.selectRow(0, "only")
         openWindow(t)
         keyClick(Qt.Key_Right)
         compare(part(t, "pictureLine").text, "ComfyUI_00002_.png (untrusted Inbox item)")
         keyClick(Qt.Key_P)
-        tryVerify(() => t.panel.keepDialog && t.panel.keepDialog.opened, 2000, "the dialog is open")
-        verify(!win(t))
+        tryVerify(() => t.panel.keepDialog && t.panel.keepDialog.opened && t.host.active, 2000, "the dialog is open, in front")
+        verify(!!win(t))
         keyClick(Qt.Key_Escape)
         tryVerify(() => !t.panel.keepDialog.visible, 2000)
         compare(OpenPrompts.count, 0)
@@ -501,8 +528,7 @@ LargePictureCase {
             {tag: "the asset goes", end: t => t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "plain02", change: "trashed"})},
             {tag: "another source", end: t => t.panel.chooseSource("all")},
             {tag: "another workspace", end: t => t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}},
-            {tag: "the panel is hidden", end: t => t.panel.visible = false},
-            {tag: "a confirmation opens", end: t => OpenPrompts.count += 1, after: () => OpenPrompts.count -= 1}
+            {tag: "the panel's dock is closed", end: t => t.panel.parent = null}
         ]
     }
 
@@ -513,8 +539,6 @@ LargePictureCase {
         keyClick(Qt.Key_Right)
         row.end(t)
         tryVerify(() => !win(t), 3000, "closed")
-        if (row.after)
-            row.after()
     }
 
     // Another asset gone, and a reload that still lists the one shown: it stays.

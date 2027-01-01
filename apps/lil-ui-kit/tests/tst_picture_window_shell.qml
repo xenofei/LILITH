@@ -1,11 +1,13 @@
-// Large pictures in the whole window (APP-112, APP-065; Appendix J "Large pictures"): a double click in
-// the Asset browser brings Review forward with the keyboard in its Large view; and a panel whose full
-// screen has the keyboard counts as the panel that has it (DockedPanel), so nothing opened without the
-// focus covers it, which would close the window under the user's hands.
+// Large pictures in the whole shell (APP-112, APP-065; Appendix J "Large pictures"): a double click in
+// the Asset browser brings Review forward with the keyboard in its Large view; the one picture window
+// stays when another tab covers its panel, goes over to another panel that opens a picture, sends the
+// keyboard to the shell's window for a view, a note, another panel and a confirmation, and closes with the
+// shell's window. A panel whose picture has the keyboard counts as the panel that has it (DockedPanel).
 import QtQuick
 import QtTest
 import Lilith.Core
 import Lilith.UiKit
+import "ConfirmShapes.js" as Confirm
 import "CoreShapes.js" as Shapes
 
 LargePictureCase {
@@ -92,10 +94,121 @@ LargePictureCase {
         verify(t.panel.visible && !!win(t), other.uniqueName + " stays behind")
         keyClick(Qt.Key_Escape)
         closedOnto(t, () => t.panel.grid)
-        // A key for another panel does cover it, and the window goes with its panel.
+    }
+
+    // {core, host, panel: Review}, img_dock's take in its Large view, with Review in front.
+    function reviewing(t) {
+        t.host.openPanelOn("review", "showView", {ref: ref("img_dock"), view: "loupe"}, true)
+        const review = t.host.docks.review.content
+        tryVerify(() => {
+            answerAll()
+            return review.visible && review.loupe && review.loupe.activeFocus && review.hasOpenRound
+                   && review.loupe.zoomView.pictureState === "ready"
+        }, 5000, "Review's Large view has the keyboard")
+        return {core: core, host: t.host, panel: review}
+    }
+
+    // Another tab in front of Review.
+    function cover(r) {
+        const docks = r.host.docks
+        const other = r.host.openPanels().find(d => d !== docks.review && d.tabHolder() === docks.review.tabHolder())
+        verify(other, "a panel in Review's tabs")
+        r.host.showPanel(other.uniqueName)
+        tryVerify(() => !r.panel.visible && r.host.active, 3000, other.uniqueName + " covers Review")
+        return other
+    }
+
+    function test_a_key_for_another_panel_brings_the_shell_to_the_front_data() {
+        return [{tag: "F6", key: Qt.Key_F6, modifiers: Qt.NoModifier}, {tag: "Ctrl+1", key: Qt.Key_1, modifiers: Qt.ControlModifier}]
+    }
+
+    function test_a_key_for_another_panel_brings_the_shell_to_the_front(row) { // spec: APP-112, APP-143
+        const t = browse()
+        const w = openWindow(t)
+        keyClick(row.key, row.modifiers)
+        tryVerify(() => t.host.active && !w.active, 3000, "the shell's window has the keyboard")
+        verify(t.host.openPanels().some(d => d.panelHasFocus))
+        compare(win(t), w, "the picture window stays open")
+        if (row.key === Qt.Key_F6)
+            verify(!t.host.docks.browser.panelHasFocus, "on from the picture's panel")
+    }
+
+    function test_it_stays_while_another_tab_covers_its_panel() { // spec: APP-112, APP-143, APP-165
+        const r = reviewing(browse())
+        const w = openWindow(r)
+        cover(r)
+        enter(r)
+        compare(win(r), w)
+        // A view, then a note: Review comes to the front with the keyboard there.
+        keyClick(Qt.Key_G)
+        homeOnto(r, () => r.panel.grid)
+        cover(r)
+        r.panel.showView({ref: ref("img_dock"), view: "loupe"}, false)
+        settle(r)
+        enter(r)
+        keyClick(Qt.Key_A)
+        homeOnto(r, () => r.panel.noteEditor || r.panel.grid, "the note has the keyboard")
+        verify(!!r.panel.noteEditor)
+    }
+
+    function test_a_view_from_the_browsers_picture() { // spec: APP-112, APP-143
+        const t = browse()
         openWindow(t)
-        t.host.showPanel(other.uniqueName)
-        tryVerify(() => !win(t) && !t.panel.visible, 3000, "closed with its panel")
-        tryVerify(() => other.panelHasFocus, 3000, "the keyboard is in the panel asked for")
+        keyClick(Qt.Key_E)
+        const review = t.host.docks.review.content
+        tryVerify(() => {
+            answerAll()
+            return review.visible && review.loupe && review.loupe.activeFocus && t.host.active
+        }, 5000, "Review's Large view has the keyboard")
+        verify(!!OpenPicture.window)
+    }
+
+    // One window for the app, whichever panel opens it.
+    function test_another_panel_takes_the_window_over() { // spec: APP-112
+        const t = browse()
+        const w = openWindow(t)
+        const r = reviewing(t)
+        openWindow(r)
+        compare([win(r), win(t)], [w, null])
+        tryCompare(part(r, "pictureView"), "path", r.panel.pictureWindow.picture.path)
+        // What the browser does now is none of the window's business.
+        t.panel.chooseSource("all")
+        wait(50)
+        compare(win(r), w)
+    }
+
+    // Still open, it would keep the app running with no window of its own.
+    function test_it_closes_with_the_shells_window() { // spec: APP-112
+        const t = browse()
+        const w = openWindow(t)
+        t.host.close()
+        compare([t.host.visible, w.visible, OpenPicture.window], [false, false, null], "in the same turn")
+    }
+
+    function test_a_confirmation_gets_no_key_meant_for_the_picture() { // spec: APP-112, P4a-R10
+        const r = reviewing(browse())
+        const panel = r.host.docks.confirmations.content
+        const view = Confirm.view({id: "cf_0000000000000101"})
+        r.host.openPanelOn("confirmations", "", "", true)
+        tryVerify(() => {
+            Confirm.answerLists(core, [view], [])
+            return panel.list.loaded
+        }, 3000)
+        r.host.showPanel("review")
+        tryVerify(() => r.panel.visible, 3000)
+        r.panel._takeKeyboard()
+        openWindow(r)
+        panel.showConfirmation(view.id)
+        for (const key of [Qt.Key_Return, Qt.Key_P, Qt.Key_Return, Qt.Key_X])
+            keyClick(key)
+        tryVerify(() => r.host.active && panel.dialogPopup.visible, 3000, "the confirmation is in front")
+        for (const key of [Qt.Key_P, Qt.Key_Return, Qt.Key_X])
+            keyClick(key)
+        wait(50)
+        verify(panel.dialogPopup.visible, "not answered")
+        compare([Confirm.answers(core), argsOf(core, "asset.mark")], [[], []])
+        verify(!!win(r))
+        panel.dialogPopup.close()
+        tryVerify(() => OpenPrompts.count === 0, 2000)
     }
 }

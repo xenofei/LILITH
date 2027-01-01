@@ -1,29 +1,29 @@
-// Review's picture window (Appendix J "Large pictures"): what PictureWindow shows of the ReviewPanel,
-// and what its keys do there. It holds no picture and no take of its own.
+// Review's picture in the picture window (Appendix J "Large pictures"): what PictureWindow shows of the
+// ReviewPanel, and what its keys do there. It holds no picture and no take of its own.
 //
 // It shows the picture the panel's view has as its one: the current take in the Grid and the Large view,
 // the signed-off version the Large view shows with no open round, the active side in Compare (of two
-// versions too) and the active cell in Survey. It is off where there is none, and while a note is
-// placed or typed on the picture.
+// versions too) and the active cell in Survey. There is none where the view has none.
 //
 // The arrow keys, Home and End move through what the panel's view moves through: the Grid's takes, the
 // Large view's (Home and End in the round), Survey's cells; in Compare, which shows two pictures, from
-// the one side to the other. The other keys go to the panel as they are; after a view's key that view has
-// the keyboard.
+// the one side to the other. The other keys go to the panel as they are; a view's key and A (a note)
+// bring the panel to the front first, and that view or the note has the keyboard.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
 import "ReviewRules.js" as Rules
 
-PictureWindow {
+PictureSource {
     id: root
 
     // The ReviewPanel.
     required property var review
 
     panel: review
+    panelId: "review"
     picture: {
-        if (!review.readable || !review.visible || review.noteEditor)
+        if (!review.readable)
             return null
         if (review.shownView === "compare") {
             const c = review.compare
@@ -42,14 +42,15 @@ PictureWindow {
     keepKey: review.detail.assetRef
     message: review.message.text
     bindings: review.bindings
+    stateDir: review.stateDir
 
-    // Opens it. The bar's button pressed by mouse while the keyboard was in another panel: the
-    // view has it first, so that it comes back there.
+    // Shows the current take, or what else the view has as its one. The bar's button pressed by mouse
+    // while the keyboard was in another panel: the view has it first, so that it comes back there.
     function open() {
-        if (window)
-            return
         if (!review.activeFocus)
             review._takeKeyboard()
+        // A take chosen a moment ago (the panel reads it in the next turn).
+        review._readCurrent()
         quality = review._readQuality()
         show()
     }
@@ -63,7 +64,7 @@ PictureWindow {
             inView = item === view
         if (from && from.visible && from.enabled && !inView)
             from.forceActiveFocus(Qt.OtherFocusReason)
-        else
+        else if (review.visible)
             review._takeKeyboard()
     }
 
@@ -93,8 +94,11 @@ PictureWindow {
     }
 
     onActionAsked: name => {
+        const view = name.startsWith("view.")
+        if (view || name === "note.add")
+            toFront()
         review._key(name)
-        if (name.startsWith("view."))
+        if (view)
             review._takeKeyboard()
     }
 }

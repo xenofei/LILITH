@@ -1,18 +1,19 @@
-// The Asset browser's picture window (Appendix J "Large pictures"): what PictureWindow shows of the
-// BrowserPanel, and what its keys do there. It holds no picture of its own.
+// The Asset browser's picture in the picture window (Appendix J "Large pictures"): what PictureWindow shows
+// of the BrowserPanel, and what its keys do there. It holds no picture of its own.
 //
 // It shows the grid's current tile, an asset's picture (the one on its row, as quick look starts with) or
 // an Inbox item; with a stack open and read, the stack's current take. The arrow keys, Home and End move
 // the grid's current tile, selected alone, or the stack's take; the grid follows, and every other key
 // goes to the panel's culling keys, for the asset or item shown alone: nobody sees here what else is
-// selected, and the selection stays as it is. It closes when the asset or item it shows leaves the list (the grid
+// selected, and the selection stays as it is. G brings the grid to the front, and so does P in the Inbox,
+// whose dialog opens there; E, C and N bring Review's views. It closes when the asset or item it shows leaves the list (the grid
 // then has another tile current, which nobody chose); at another source or workspace the panel closes it.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
 import "../review/ReviewRules.js" as Rules
 
-PictureWindow {
+PictureSource {
     id: root
 
     // The BrowserPanel.
@@ -21,17 +22,21 @@ PictureWindow {
     readonly property var _grid: browser.grid
     readonly property var _stack: browser.takeStack
     readonly property var _take: _stack.ready && _stack.current ? browser.detail.takes.get(_stack.current.row) : null
-    // The list's row of the tile shown, read again when the model says it changed while the window is open.
+    // The asset or item shown, which the keys act on: the open stack's, else the current tile's. (A tile
+    // made current while the list is read again leaves the stack open.)
+    readonly property string _shown: _grid.expandedRef !== "" ? _grid.expandedRef : _grid.currentRef
+    // Its row in the list, read again when the model says it changed while the window is open.
     property int _revision: 0
     readonly property var _row: {
         _revision
-        const at = browser.visible ? browser.assets.rowOf(_grid.currentRef) : -1
+        const at = browser.assets.rowOf(_shown)
         return at >= 0 ? browser.assets.get(at) : null
     }
     // The ref the user chose, by now maybe not the current tile's: gone from the list, it closes the window.
     property string _ref
 
     panel: browser
+    panelId: "browser"
     picture: {
         if (!_row)
             return null
@@ -46,12 +51,11 @@ PictureWindow {
     keepKey: _take ? _grid.expandedRef : ""
     message: browser.sources.message
     bindings: browser.bindings
+    stateDir: browser.stateDir
 
     function open() {
-        if (window)
-            return
         quality = browser._readLoupe() !== "speed"
-        _ref = _grid.currentRef
+        _ref = _shown
         ++_revision
         show()
     }
@@ -67,7 +71,7 @@ PictureWindow {
     onLeaving: from => {
         if (from && from.visible && from.enabled)
             from.forceActiveFocus(Qt.OtherFocusReason)
-        else
+        else if (browser.visible)
             _grid.forceActiveFocus(Qt.OtherFocusReason)
     }
 
@@ -81,11 +85,17 @@ PictureWindow {
         _grid.selectRow(_grid.target(key, _grid.currentIndex), "only")
     }
 
-    onActionAsked: name => browser._cullKey(name, _grid.currentRef)
+    onActionAsked: name => {
+        if (name === "view.grid" || (browser.source === "inbox" && name.startsWith("flag.pick")))
+            toFront()
+        browser._cullKey(name, _shown)
+        if (name === "view.grid")
+            _grid.forceActiveFocus(Qt.OtherFocusReason)
+    }
 
     Connections {
         target: root._grid
-        function onSelectionEdited() { root._ref = root._grid.currentRef }
+        function onSelectionEdited() { root._ref = root._shown }
     }
 
     Connections {

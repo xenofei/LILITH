@@ -1,277 +1,227 @@
-// One picture over the whole screen (APP-112, APP-143, APP-156; Appendix J "Large pictures"): a window
-// without a frame, on the screen that `panel` is on, with the picture in a ZoomView and one line under
-// it. It is made only while it is open. It knows neither Review nor the Asset browser: its owner gives
-// it what to show and does what it asks, so it holds nothing of its own.
+// The picture window (APP-112, APP-143, APP-156; Appendix J "Large pictures", "The picture window"): an
+// ordinary window with the picture of one panel in a ZoomView, and one line under it. It shows what its
+// `source` (PictureSource) gives it and asks it for what the user wants, so it holds nothing of its own but
+// its place. OpenPicture makes it, and there is one.
 //
-// In:
-//   panel           the panel it belongs to: its window is the transient parent, its screen the one
-//                   filled
-//   picture         what to show, {path, name, kind (the media kind), line (what it is, in words)}, or
-//                   null for nothing. Null for longer than a turn of the event loop (a re-read may take a
-//                   picture away and give it back), it closes the window
-//   quality         the Large view's setting, Quality or not
-//   keepKey         pictures with the same key keep the place and the zoom (KeptView)
-//   message         what the panel said last
-//   bindings        the shortcut map
-// Out:
-//   window          the window, or null while it is closed
-//   moveAsked(key)  Qt.Key_Left, Key_Right, Key_Home or Key_End, or a press of Previous (Left) or Next
-//                   (Right)
-//   actionAsked(name)   a key of the scope "browser_review" but W, and but Space, which does nothing here.
-//                   A key of a view or of a note closes the window first
-//   leaving(from)   it is about to close and has the keyboard: the owner puts it where it was in the
-//                   panel's window, which then becomes the active one. `from` had it when the window opened
-//                   (null when that item has gone)
-// Functions: show() opens it (nothing while it is open, without a picture, or while a confirmation is
-// open), close() closes it as the user does.
+// Its place is `picture_window` in browser.json, read as it opens (ShellState.picturePlace moves it into
+// view) and written a moment after it was moved, resized or maximised, and as it closes.
 //
-// Esc, W, Close and the system's own closing (Alt+F4) close it. It also closes by itself when the
-// picture has gone, when the panel isn't shown any more, and when a confirmation opens (OpenPrompts):
-// then, and with the panel hidden, `leaving` doesn't come: the panel's window is made active, and the
-// keyboard is the dialog's, or stays with what that window shows now. When the user is in another window
-// meanwhile (the panel's, on another screen), neither happens.
+// Esc, W and the title bar close it. A key for another view, a note or another panel is its source's or
+// the shell's, which bring LILITH's window to the front; this one stays. When a confirmation opens while the
+// user is here, the window it shows in comes to the front, and until it is answered nothing here
+// takes a key or a click, so that neither the confirmation nor a picture gets a key meant for the other.
 //
 // The picture fills the window at fit, a small one scaled up (ZoomView's `fills`). The next picture not
-// there yet: the one before stays for a moment (ZoomView's `lingerMs`), so going
-// through pictures shows no empty window.
+// there yet: the one before stays for a moment, fading (ZoomView's `lingerMs`).
 import QtQuick
 import QtQuick.Layouts
+import Lilith.Core
+import Lilith.Shim
 import Lilith.UiKit
 
-Item {
-    id: root
+Window {
+    id: win
 
-    property Item panel: null
-    property var picture: null
-    property bool quality: true
-    property string keepKey
-    property string message
-    property var bindings: []
+    // The PictureSource shown, never null, and its picture.
+    required property var source
+    readonly property var picture: source.last
+    // How it was last shown when not minimised (OpenPicture.bringForward).
+    property int _shownVisibility: Window.Windowed
+    property bool _placed: false
+    // The place as last read or written (_words).
+    property string _kept
 
-    readonly property var window: maker.item
+    function _words(place) {
+        return JSON.stringify(place ? [place.x, place.y, place.width, place.height, place.screen, place.maximized] : null)
+    }
 
-    signal moveAsked(int key)
-    signal actionAsked(string name)
-    signal leaving(Item from)
+    // Shown for the first time, where it was last.
+    function open() {
+        const kept = ShellState.pictureWindow(source.stateDir)
+        const here = source.panel.Screen.name
+        const was = JSON.parse(kept)
+        DockLayout.placeWindow(win, (screens, margins) => JSON.parse(
+            ShellState.picturePlace(kept, here, JSON.stringify(screens), JSON.stringify(margins))))
+        _kept = _words(was)
+        _placed = true
+        visibility = was && was.maximized ? Window.Maximized : Window.Windowed
+    }
 
-    // The last picture there was: one taken away for a moment doesn't empty the window.
-    property var _last: null
-    // What had the keyboard when the window opened.
-    property Item _from: null
-
-    function show() {
-        if (maker.active || !picture || !panel || OpenPrompts.count > 0)
+    function keepPlace() {
+        keepSoon.stop()
+        if (source.stateDir === "")
             return
-        _last = picture
-        _from = panel.Window.activeFocusItem
-        maker.active = true
+        const now = Object.assign(DockLayout.windowPlace(win), {maximized: _shownVisibility === Window.Maximized})
+        if (_words(now) !== _kept && ShellState.setPictureWindow(source.stateDir, JSON.stringify(now)) === "")
+            _kept = _words(now)
     }
 
-    function close() {
-        _end(panel && panel.visible)
+    function _moved() {
+        if (_placed)
+            keepSoon.restart()
     }
 
-    // `back`: the keyboard goes back to where it was in the panel.
-    function _end(back) {
-        if (!maker.active)
-            return
-        // Not `window.active`: a window counts as active while its transient parent is.
-        const home = panel && window.activeFocusItem ? panel.Window.window : null
-        if (home && back)
-            leaving(_from)
-        _from = null
-        maker.active = false
-        if (home)
-            home.requestActivate()
-    }
-
-    // The screen the panel's window is on, as `Window.screen` wants it: an entry of the
-    // application's screens.
-    function _screen() {
-        const on = panel.Screen
-        return Qt.application.screens.find(s => s.name === on.name && s.virtualX === on.virtualX && s.virtualY === on.virtualY)
-               || Qt.application.screens[0]
-    }
-
-    visible: false
-    onPictureChanged: {
-        if (picture)
-            _last = picture
-        else
-            gone.restart()
+    objectName: "pictureWindow"
+    title: picture.name + " — LILITH"
+    // Not the panel's window, which QML gives a window by itself: this one would always lie over it.
+    transientParent: null
+    minimumWidth: 320
+    minimumHeight: 240
+    color: Theme.bg
+    onClosing: source.close()
+    onXChanged: _moved()
+    onYChanged: _moved()
+    onWidthChanged: _moved()
+    onHeightChanged: _moved()
+    onVisibilityChanged: {
+        if (visibility === Window.Windowed || visibility === Window.Maximized || visibility === Window.FullScreen)
+            _shownVisibility = visibility
+        _moved()
     }
 
     Timer {
-        id: gone
-        interval: 0
-        onTriggered: if (!root.picture) root.close()
+        id: keepSoon
+        interval: 400
+        onTriggered: win.keepPlace()
     }
 
     Connections {
         target: OpenPrompts
         function onCountChanged() {
-            if (OpenPrompts.count > 0)
-                root._end(false)
+            if (OpenPrompts.count === 0 || !win.active)
+                return
+            const panel = OpenPicture.confirmPanel
+            const at = panel && panel.dialogPopup.visible ? panel : win.source.panel
+            if (at.Window.window)
+                OpenPicture.bringForward(at.Window.window)
         }
     }
 
-    Loader {
-        id: maker
-        active: false
-        sourceComponent: Window {
-            id: win
-            readonly property var on: root._screen()
-            objectName: "pictureWindow"
-            title: "Picture"
-            transientParent: root.panel.Window.window
-            // Its place and size too: without them it opens on the first screen whatever `screen` says.
-            screen: on
-            x: on.virtualX
-            y: on.virtualY
-            width: on.width
-            height: on.height
-            flags: Qt.Window | Qt.FramelessWindowHint
-            visibility: Window.FullScreen
-            color: Theme.bg
-            onClosing: root.close()
-            Component.onCompleted: requestActivate()
+    FocusScope {
+        objectName: "pictureMain"
+        anchors.fill: parent
+        focus: true
+        enabled: OpenPrompts.count === 0
 
-            FocusScope {
-                objectName: "pictureMain"
+        Accessible.role: Accessible.Pane
+        Accessible.name: win.title
+
+        // A key held down since before the window opened, or after it closed, acts once.
+        Keys.onPressed: event => {
+            if ((event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
+                return
+            switch (event.key) {
+            case Qt.Key_Escape:
+                event.accepted = true
+                if (!event.isAutoRepeat)
+                    win.source.close()
+                break
+            case Qt.Key_Left:
+            case Qt.Key_Right:
+            case Qt.Key_Home:
+            case Qt.Key_End:
+                event.accepted = true
+                win.source.moveAsked(event.key)
+                break
+            }
+        }
+
+        ScopeKeys {
+            anchors.fill: parent
+            scope: "browser_review"
+            bindings: win.source.bindings
+            onAction: name => {
+                if (name === "view.window")
+                    win.source.close()
+                else if (name !== "view.quick_look")
+                    win.source.actionAsked(name)
+            }
+
+            ColumnLayout {
                 anchors.fill: parent
-                focus: true
+                spacing: 0
 
-                Accessible.role: Accessible.Pane
-                Accessible.name: win.title
-
-                // A key held down since before the window opened, or after it closed, acts once.
-                Keys.onPressed: event => {
-                    if ((event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
-                        return
-                    switch (event.key) {
-                    case Qt.Key_Escape:
-                        event.accepted = true
-                        if (!event.isAutoRepeat)
-                            root.close()
-                        break
-                    case Qt.Key_Left:
-                    case Qt.Key_Right:
-                    case Qt.Key_Home:
-                    case Qt.Key_End:
-                        event.accepted = true
-                        root.moveAsked(event.key)
-                        break
-                    }
+                ZoomView {
+                    id: zoom
+                    objectName: "pictureView"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    focus: true
+                    name: win.picture.name
+                    mediaKind: win.picture.kind
+                    quality: win.source.quality
+                    fills: true
+                    lingerMs: 500
                 }
 
-                ScopeKeys {
-                    anchors.fill: parent
-                    scope: "browser_review"
-                    bindings: root.bindings
-                    onAction: name => {
-                        if (name === "view.quick_look")
-                            return
-                        if (name.startsWith("view.") || name === "note.add")
-                            root.close()
-                        if (name !== "view.window")
-                            root.actionAsked(name)
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.margins: Theme.spacing / 2
+                    Layout.leftMargin: Theme.spacing
+                    Layout.rightMargin: Theme.spacing
+                    spacing: Theme.spacing * 2
+
+                    Text {
+                        objectName: "pictureLine"
+                        Layout.maximumWidth: win.width / 2
+                        text: win.picture.line
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                        color: Theme.text
+                        font.pixelSize: Theme.fontSize
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
                     }
 
-                    ColumnLayout {
-                        anchors.fill: parent
-                        spacing: 0
+                    // Its place stays without one, so the buttons stand at the right end.
+                    Item {
+                        Layout.fillWidth: true
+                        implicitHeight: said.implicitHeight
 
-                        ZoomView {
-                            id: zoom
-                            objectName: "pictureView"
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            focus: true
-                            name: root._last.name
-                            mediaKind: root._last.kind
-                            quality: root.quality
-                            fills: true
-                            lingerMs: 500
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Layout.margins: Theme.spacing / 2
-                            Layout.leftMargin: Theme.spacing
-                            Layout.rightMargin: Theme.spacing
-                            spacing: Theme.spacing * 2
-
-                            Text {
-                                objectName: "pictureLine"
-                                Layout.maximumWidth: win.width / 2
-                                text: root._last.line
-                                textFormat: Text.PlainText
-                                elide: Text.ElideRight
-                                maximumLineCount: 1
-                                color: Theme.text
-                                font.pixelSize: Theme.fontSize
-                                Accessible.role: Accessible.StaticText
-                                Accessible.name: text
-                            }
-
-                            // Its place stays without one, so the buttons stand at the right end.
-                            Item {
-                                Layout.fillWidth: true
-                                implicitHeight: said.implicitHeight
-
-                                Text {
-                                    id: said
-                                    objectName: "pictureMessage"
-                                    width: parent.width
-                                    visible: text !== ""
-                                    text: root.message
-                                    textFormat: Text.PlainText
-                                    elide: Text.ElideRight
-                                    maximumLineCount: 1
-                                    color: Theme.textMuted
-                                    font.pixelSize: Theme.fontSize
-                                    Accessible.role: Accessible.StaticText
-                                    Accessible.name: text
-                                }
-                            }
-
-                            Row {
-                                spacing: Theme.spacing / 2
-
-                                LineButton {
-                                    objectName: "picturePrevious"
-                                    glyph: "‹"
-                                    text: "Previous"
-                                    tip: "Previous (left arrow)"
-                                    onClicked: root.moveAsked(Qt.Key_Left)
-                                }
-
-                                LineButton {
-                                    objectName: "pictureNext"
-                                    glyph: "›"
-                                    text: "Next"
-                                    tip: "Next (right arrow)"
-                                    onClicked: root.moveAsked(Qt.Key_Right)
-                                }
-
-                                LineButton {
-                                    objectName: "pictureClose"
-                                    glyph: "×"
-                                    text: "Close"
-                                    tip: "Close (Esc)"
-                                    onClicked: root.close()
-                                }
-                            }
+                        Text {
+                            id: said
+                            objectName: "pictureMessage"
+                            width: parent.width
+                            visible: text !== ""
+                            text: win.source.message
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                            color: Theme.textMuted
+                            font.pixelSize: Theme.fontSize
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: text
                         }
                     }
-                }
 
-                KeptView {
-                    view: zoom
-                    path: root._last.path
-                    key: root.keepKey
+                    Row {
+                        spacing: Theme.spacing / 2
+
+                        LineButton {
+                            objectName: "picturePrevious"
+                            glyph: "‹"
+                            text: "Previous"
+                            tip: "Previous (left arrow)"
+                            onClicked: win.source.moveAsked(Qt.Key_Left)
+                        }
+
+                        LineButton {
+                            objectName: "pictureNext"
+                            glyph: "›"
+                            text: "Next"
+                            tip: "Next (right arrow)"
+                            onClicked: win.source.moveAsked(Qt.Key_Right)
+                        }
+                    }
                 }
             }
+        }
+
+        KeptView {
+            view: zoom
+            path: win.picture.path
+            key: win.source.keepKey
         }
     }
 

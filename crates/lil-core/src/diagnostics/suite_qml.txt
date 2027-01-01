@@ -35,8 +35,10 @@ apps/lil-ui-kit/qml/core/KeptView.qml
 apps/lil-ui-kit/qml/core/NotePins.qml
 apps/lil-ui-kit/qml/core/NoteRows.js
 apps/lil-ui-kit/qml/core/NoteWords.js
+apps/lil-ui-kit/qml/core/OpenPicture.qml
 apps/lil-ui-kit/qml/core/OwnerWatch.qml
 apps/lil-ui-kit/qml/core/Paths.js
+apps/lil-ui-kit/qml/core/PictureSource.qml
 apps/lil-ui-kit/qml/core/PictureWindow.qml
 apps/lil-ui-kit/qml/core/PopupFocus.js
 apps/lil-ui-kit/qml/core/PreviewImage.qml

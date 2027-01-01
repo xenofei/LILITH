@@ -4,6 +4,7 @@
 # (CONFIGURE_DEPENDS), so a new file needs no change here (P4c-R33); a singleton still needs its
 # line below.
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+set_source_files_properties(qml/core/OpenPicture.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 set_source_files_properties(qml/dialogs/OpenPrompts.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 file(GLOB_RECURSE lil_ui_kit_qml_files CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
     qml/*.qml qml/*.js)

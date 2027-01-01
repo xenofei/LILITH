@@ -1,10 +1,11 @@
-// The picture over the whole screen (APP-112, APP-143, APP-156; Appendix J "Large pictures"), from
-// Review: PictureWindow and ReviewPicture. It opens with W and the bar's button, shows the
-// panel's current take and follows it; the arrows, Home and End and its own buttons move the panel;
-// the culling keys send what they send in the panel, once; what the panel says is said there; each way
-// out puts the keyboard back; and it closes by itself when its picture, its panel or its place goes.
-// The Asset browser's is in tst_browser_large.qml. Offscreen only: these windows fill a
-// screen.
+// The picture window (APP-112, APP-143, APP-156; Appendix J "Large pictures", "The picture window"), from
+// Review: PictureWindow, PictureSource and ReviewPicture. It is an ordinary window, opens with W and the
+// bar's button, shows the panel's current take and follows it, also while another tab covers the panel;
+// the arrows, Home and End and its own buttons move the panel; the culling keys send what they send in
+// the panel, once; what the panel says is said there; a key for another view or a note brings the panel
+// to the front; each way out puts the keyboard back; nothing in it answers a confirmation; and it closes
+// by itself with its picture and with LILITH's window. Where it opens is in tst_picture_place.qml, the
+// Asset browser's in tst_browser_large.qml, several panels in tst_picture_window_shell.qml.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -23,16 +24,17 @@ ReviewCase {
 
     // ---- in and out -----------------------------------------------------------------------------
 
-    function test_w_fills_the_screen_with_the_current_take() { // spec: APP-112, APP-143
+    function test_w_shows_the_current_take_in_a_window_of_its_own() { // spec: APP-112, APP-143
         const t = review()
         keyClick(Qt.Key_Right)
         keyClick(Qt.Key_Right)
         verify(!win(t), "made only while it is open")
         const w = openWindow(t)
-        compare(w.visibility, Window.FullScreen)
-        verify(w.flags & Qt.FramelessWindowHint, "without a frame")
-        compare(w.transientParent, t.host)
-        compare([w.width, w.height], [Screen.width, Screen.height])
+        compare(w.visibility, Window.Windowed)
+        verify(!(w.flags & Qt.FramelessWindowHint), "with a title bar")
+        compare(w.transientParent, null, "LILITH's window can stand in front of it")
+        compare([w.minimumWidth, w.minimumHeight], [320, 240])
+        compare(w.title, "t3.png — LILITH")
         shows(t, r2, 3)
         const zoom = part(t, "pictureView")
         verify(zoom.activeFocus && zoom.quality)
@@ -48,8 +50,7 @@ ReviewCase {
 
     function test_the_ways_out_data() {
         return [{tag: "Esc", out: t => keyClick(Qt.Key_Escape)}, {tag: "W", out: t => keyClick(Qt.Key_W)},
-                {tag: "the button", out: t => mouseClick(part(t, "pictureClose"))},
-                {tag: "the window is closed", out: t => win(t).close()}]
+                {tag: "the title bar", out: t => win(t).close()}]
     }
 
     function test_the_ways_out(row) { // spec: APP-112, APP-143
@@ -95,28 +96,59 @@ ReviewCase {
         compare([t.panel.shownView, win(t)], ["loupe", null])
     }
 
-    function test_a_key_for_another_view_closes_it_and_shows_that_view_data() {
+    // Opening a picture while the window is open: shown in it, in front, with the keyboard.
+    function test_opening_while_it_is_open_data() {
+        return [{tag: "behind", before: w => {}, as: Window.Windowed},
+                {tag: "minimised", before: w => w.visibility = Window.Minimized, as: Window.Windowed},
+                {tag: "minimised from maximised", before: w => {
+                    w.visibility = Window.Maximized
+                    w.visibility = Window.Minimized
+                }, as: Window.Maximized}]
+    }
+
+    function test_opening_while_it_is_open(row) { // spec: APP-112
+        const t = review()
+        const w = openWindow(t)
+        row.before(w)
+        t.host.requestActivate()
+        tryVerify(() => t.host.active && !w.active, 3000)
+        keyClick(Qt.Key_Right)
+        tryCompare(part(t, "pictureView"), "path", takePath(r2, 2), 2000, "it follows the panel")
+        verify(t.host.active, "without taking the keyboard")
+        keyClick(Qt.Key_W)
+        isOpen(t)
+        compare([win(t), w.visibility], [w, row.as], "the same window, shown again as it was")
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.grid)
+    }
+
+    function test_a_key_for_another_view_shows_that_view_data() {
         return [{tag: "E", key: Qt.Key_E, view: "loupe"}, {tag: "C", key: Qt.Key_C, view: "compare"},
                 {tag: "N", key: Qt.Key_N, view: "survey"}, {tag: "G", key: Qt.Key_G, view: "grid"}]
     }
 
-    function test_a_key_for_another_view_closes_it_and_shows_that_view(row) { // spec: APP-143
+    function test_a_key_for_another_view_shows_that_view(row) { // spec: APP-112, APP-143
         const t = review()
         openWindow(t)
         keyClick(row.key)
         compare(t.panel.shownView, row.view)
-        closedOnto(t, () => row.view === "grid" ? t.panel.grid : t.panel[row.view])
+        homeOnto(t, () => row.view === "grid" ? t.panel.grid : t.panel[row.view])
         compare(t.panel.selection.scope, row.view === "grid" ? "grid" : "active")
+        shows(t, r2, 1)
     }
 
-    function test_the_note_key_closes_it_and_starts_the_note() { // spec: APP-165
+    // The window stays while the note is placed and written.
+    function test_the_note_key_starts_the_note_in_the_panel() { // spec: APP-112, APP-165
         const t = review()
         show(t, "loupe")
         openWindow(t)
         keyClick(Qt.Key_A)
         verify(!!t.panel.noteEditor, "a note is placed on the large picture")
-        closedOnto(t, () => t.panel.noteEditor)
+        homeOnto(t, () => t.panel.noteEditor)
+        shows(t, r2, 1)
         compare(argsOf(t.core, "note.add").length, 0)
+        enter(t)
+        verify(!!t.panel.noteEditor, "a click in the window leaves the note as it is")
     }
 
     function test_nothing_to_show_opens_nothing() { // spec: APP-112
@@ -303,6 +335,80 @@ ReviewCase {
         verify(!t.panel.quickLook && !!win(t))
     }
 
+    // ---- with the panel behind another tab --------------------------------------------------------
+
+    // The panel isn't on the screen: the window shows its take still, and the keys go on.
+    function test_it_stays_while_the_panel_is_covered() { // spec: APP-112, APP-143
+        const t = review()
+        openWindow(t)
+        t.panel.visible = false
+        wait(50)
+        verify(win(t) && win(t).active)
+        keyClick(Qt.Key_Right)
+        shows(t, r2, 2)
+        keyClick(Qt.Key_X)
+        compare(argsOf(t.core, "asset.mark").map(a => [a.run_id, a.take, a.flag]), [[r2, 2, "reject"]])
+        t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        // What changes elsewhere still reaches it.
+        t.core.emit("asset:" + ref("img_dock"), "event", {kind: "take_marked"})
+        t.panel.detail.reload()
+        answerRead(t, twoRounds("img_dock", {2: "reject"}))
+        tryCompare(part(t, "pictureLine"), "text", "Round 2, take 2 of 4 · rejected · not rated")
+        // A view's key asks for the panel first.
+        keyClick(Qt.Key_E)
+        compare(t.panel.shell.opened, [{id: "review", method: "", arg: "", focus: true}])
+        compare(t.panel.shownView, "loupe")
+        // Closed, the panel reads nothing more.
+        verify(t.panel.detail.active)
+        win(t).close()
+        tryVerify(() => !win(t) && !t.panel.detail.active, 2000)
+    }
+
+    // ---- confirmations ---------------------------------------------------------------------------
+
+    // The panel's window comes to the front, and until it is answered no key and no button here acts.
+    function test_nothing_acts_while_a_confirmation_is_open() { // spec: APP-112, P4a-R10
+        const t = review()
+        const w = openWindow(t)
+        OpenPrompts.count += 1
+        try {
+            tryVerify(() => t.host.active, 3000, "LILITH's window is in front")
+            w.requestActivate()
+            tryVerify(() => w.active, 3000, "the user goes back")
+            for (const key of [Qt.Key_P, Qt.Key_Right, Qt.Key_Return, Qt.Key_E, Qt.Key_A, Qt.Key_W, Qt.Key_Escape])
+                keyClick(key)
+            mouseClick(part(t, "pictureNext"))
+            wait(50)
+            compare([win(t), t.panel.shownView, t.panel.noteEditor, argsOf(t.core, "asset.mark")], [w, "grid", null, []])
+            shows(t, r2, 1)
+        } finally {
+            OpenPrompts.count -= 1
+        }
+        tryVerify(() => part(t, "pictureView").activeFocus, 2000, "the picture has the keyboard again")
+        keyClick(Qt.Key_P)
+        compare(argsOf(t.core, "asset.mark").length, 1)
+    }
+
+    function test_a_confirmation_leaves_a_user_elsewhere_alone() { // spec: APP-112
+        const t = review()
+        openWindow(t)
+        t.host.requestActivate()
+        tryVerify(() => t.host.active, 3000)
+        const other = createTemporaryObject(otherWindow, tc)
+        other.requestActivate()
+        tryVerify(() => other.active, 3000)
+        OpenPrompts.count += 1
+        wait(50)
+        const stays = other.active
+        OpenPrompts.count -= 1
+        verify(stays)
+    }
+
+    Component {
+        id: otherWindow
+        Window { visible: true; width: 50; height: 50 }
+    }
+
     // ---- it closes by itself --------------------------------------------------------------------
 
     function test_it_closes_by_itself_data() {
@@ -310,8 +416,8 @@ ReviewCase {
             {tag: "the asset goes", end: t => t.core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "t_1"})},
             {tag: "the workspace changes", end: t => t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}},
             {tag: "another asset is shown", end: t => t.panel.showView({ref: ref("img_gate"), view: "grid"}, false)},
-            {tag: "the panel is hidden", end: t => t.panel.visible = false},
-            {tag: "a confirmation opens", end: t => OpenPrompts.count += 1, after: () => OpenPrompts.count -= 1}
+            {tag: "the panel's dock is closed", end: t => t.panel.parent = null},
+            {tag: "LILITH's window is closed", end: t => t.host.close()}
         ]
     }
 
@@ -320,8 +426,6 @@ ReviewCase {
         openWindow(t)
         row.end(t)
         tryVerify(() => !win(t), 3000, "closed")
-        if (row.after)
-            row.after()
     }
 
     // Never over a confirmation, whichever came first.
@@ -342,7 +446,7 @@ ReviewCase {
         t.host.requestActivate()
         const button = t.panel.viewBar.viewButton("survey")
         button.forceActiveFocus(Qt.TabFocusReason)
-        tryVerify(() => button.activeFocus && !win(t).activeFocusItem, 3000)
+        tryVerify(() => button.activeFocus && !win(t).active, 3000)
         win(t).close()
         tryVerify(() => !win(t), 2000)
         wait(50)
@@ -363,10 +467,10 @@ ReviewCase {
         openWindow(t)
         const root = win(t).contentItem
         compare(walk.report(root), [])
-        compare(["picturePrevious", "pictureNext", "pictureClose"].map(n => LilShim.accessibleOf(part(t, n)).name),
-                ["Previous", "Next", "Close"])
-        compare(LilShim.accessibleOf(part(t, "pictureMain")).name, "Picture")
-        for (const n of ["picturePrevious", "pictureNext", "pictureClose"])
+        compare(["picturePrevious", "pictureNext"].map(n => LilShim.accessibleOf(part(t, n)).name),
+                ["Previous", "Next"])
+        compare(LilShim.accessibleOf(part(t, "pictureMain")).name, "t1.png — LILITH")
+        for (const n of ["picturePrevious", "pictureNext"])
             verify(part(t, n).width >= 24 && part(t, n).height >= 24)
     }
 }
