@@ -67,13 +67,16 @@ Nothing below starts before a yes. The other tasks don't wait for it.
 - **PFP-R20** Two adapters need no trait either: each of the three functions chooses by name, and what both graphs share (a graph as it grows, the add-ons, the files' names) is one helper beside them. Anima's graphs don't change, so its adapter's version stays.
 - **PFP-R21** Qwen's adapter draws the graph that was compared: its own text node, its own schedule as numbers, one guider. It leaves out the cache node, whose settings there are what ComfyUI does without it. The schedule is the profile's data, so the recipe holds it.
 - **PFP-R22** Qwen has no finish. The comparison's finish is Anima's: it loads another model and lost part of the objects that were good as drafts. Its profile offers the large sizes instead. The panel keeps the shape of the picture when the model changes: a size from the old model's list becomes the new model's size of that shape, and a size typed by hand is only corrected.
+- **PFP-R23** (owner decision 2027-01-01: Review shows its pictures larger, and a click opens one) What Review could do with keys alone gets buttons. A click still chooses a take, since the keys act on the chosen one; the double click, Enter and the button on the picture open it.
+- **PFP-R24** Full screen is a window that borrows everything: the picture from the panel's current take, the zoom from `ZoomView`, the keys from the panel's own handler. So a flag set there is the same call as in the panel, and nothing can differ between the two.
+- **PFP-R25** The size of Review's pictures is one setting, not one for each asset: an asset is open for minutes, a screen stays. 256 is the default, since a draft of 832 × 1216 can't be judged at 160.
 
 ## Order of work
 
 1. Task 1. Beside it: 2, then 3, one after another, since each divides rows of `dev/diagnostics-allow.toml` and lists in `report_texts.rs`. Beside those: 5 and 9. Task 4 after 3 and 5: its tests stop a prompt after its first picture.
 2. Task 6 after 4. Task 10 after 6 and 9. Task 11 after 10.
 3. Task 12 after 2, 3, 4, 5 and 11. Task 13 after 1, against the agreed tool shapes; its last step after 12.
-4. Task 14 after 12 and 13. Task 15 last.
+4. Task 14 after 12 and 13. Task 15 last; Task 16, added after the first try, before the PR.
 5. Task 7 after 5, 6 and 11, once the owner agrees. Task 8 after 7.
 
 Tasks 9 to 14 don't wait for the comparison: Anima is the starting model, and the next plan builds on it.
@@ -420,6 +423,18 @@ pub fn finish_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>, picture:
 ---
 
 ## Part E — the end
+
+### Task 16: Large pictures
+
+(owner decision 2027-01-01, after the first try of the panel) The spec says what is built: APP-112, APP-143, Appendix J "Large pictures", "App state" and "Shortcut map", Appendix G "Fullscreen" (PFP-R23 to PFP-R25).
+
+**Files:** in `apps/lil-ui-kit/qml`: create `panels/review/ReviewBar.qml` and `core/FullScreenPicture.qml`; change `panels/review/{ReviewPanel,RoundGrid,TakeCell,LoupeView}.qml`, `panels/browser/{BrowserPanel,BrowserToolbar,AssetGrid,AssetTile,TakeStack}.qml`, `panels/settings/LoupeQuality.qml`; `crates/lil-qt/src/{browser_state,shortcuts}.rs` and `qt/layout.rs`; `crates/lil-core/src/desktop.rs` and where it is wired; their tests.
+
+- [ ] Review's bar with the four views, the size of the pictures (kept) and "Full screen".
+- [ ] A take opens large with a double click, Enter and the button on its picture; Esc goes back.
+- [ ] The Asset browser opens an asset, a take of a stack and an Inbox item with a double click.
+- [ ] Full screen from the grid, the Large view and the Asset browser, with the keys of the panel that opened it.
+- [ ] A suite window that fills the screen doesn't count as a game: neither the auto-pause nor the quiet mode starts.
 
 ### Task 15: The whole way, once for real
 
