@@ -4,7 +4,8 @@
 //! resume GPU work, and F6 / Shift+F6 to move between panels. Plan 4c adds Ctrl+7 to Ctrl+0 for its
 //! four panels and the browser and Review scope: APP-143's keys plus `A` and `Shift+A` for notes
 //! (APP-165, Appendix J). Plan 4e adds the global Ctrl+Shift+N, which starts Point and note's
-//! pointing (`notes.pick`, QA-091). The shell makes only the global keys application shortcuts; a
+//! pointing (`notes.pick`, QA-091). Plan FP adds `F` to the browser and Review scope: the picture
+//! over the whole screen (Appendix J "Large pictures"). The shell makes only the global keys application shortcuts; a
 //! scope's keys are dispatched by the panel that has the focus (`ScopeKeys`, P4c-R16). The canvas
 //! scope (plan 5) is declared empty. The conflict check covers each scope together with the global
 //! keys: a scope may reuse another scope's key, never a global one.
@@ -93,6 +94,9 @@ const PLAN_4C: [(&str, &str, Scope); 27] = [
 /// Plan 4e's keys, after plan 4c's: Ctrl+Shift+N starts pointing (QA-091, APP-143).
 const PLAN_4E: [(&str, &str, Scope); 1] = [("Ctrl+Shift+N", "notes.pick", Scope::Global)];
 
+/// Plan FP's keys, after plan 4e's: `F` shows the picture over the whole screen (APP-143).
+const PLAN_FP: [(&str, &str, Scope); 1] = [("F", "view.full_screen", Scope::BrowserReview)];
+
 impl ShortcutMap {
     /// Plan 4a's map: the global keys alone.
     pub fn plan_4a() -> ShortcutMap {
@@ -117,6 +121,15 @@ impl ShortcutMap {
     pub fn plan_4e() -> ShortcutMap {
         let mut map = ShortcutMap::plan_4c();
         for (keys, action, scope) in PLAN_4E {
+            map.add(Binding::new(keys, action, scope));
+        }
+        map
+    }
+
+    /// Plan FP's map: plan 4e's, then [`PLAN_FP`]'s keys.
+    pub fn plan_fp() -> ShortcutMap {
+        let mut map = ShortcutMap::plan_4e();
+        for (keys, action, scope) in PLAN_FP {
             map.add(Binding::new(keys, action, scope));
         }
         map
@@ -306,6 +319,18 @@ mod tests {
         assert_eq!(
             map.bindings()[c.bindings().len()..],
             [Binding::new("Ctrl+Shift+N", "notes.pick", Scope::Global)]
+        );
+    }
+
+    #[test] // spec: APP-143
+    fn plan_fp_has_no_conflicts() {
+        let map = ShortcutMap::plan_fp();
+        assert_eq!(map.conflicts(), []);
+        let e = ShortcutMap::plan_4e();
+        assert_eq!(&map.bindings()[..e.bindings().len()], e.bindings());
+        assert_eq!(
+            map.bindings()[e.bindings().len()..],
+            [Binding::new("F", "view.full_screen", Scope::BrowserReview)]
         );
     }
 
