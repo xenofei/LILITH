@@ -156,6 +156,27 @@ async fn a_cancel_while_it_gives_way_keeps_the_first_output() {
     }
 }
 
+/// ComfyUI restarts while a job gives way: nobody cancelled the job and it runs again anyway, so it
+/// isn't interrupted; it goes on as the same job and is drawn whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_while_it_gives_way_interrupts_nothing() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    let rig = Rig::new(&env, &fake);
+    rig.jobs.set_preempt_agent_batches(true);
+    let (id, prompt) = after_one_picture(&rig, &fake).await;
+    let interactive = submit_interactive(&rig).await;
+    let cancel = format!("/jobs/{prompt}/cancel");
+    until("it is told to stop", || count(&fake, "POST", &cancel) == 1).await;
+    fake.restart(0);
+    assert_eq!(rig.done(&interactive).await.status, JobStatus::Succeeded);
+    let job = rig.done(&id).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    assert_eq!(rig.attempts(), [false, true]);
+    assert_eq!(nodes(&fake, &rig.kept().files), ["21", "22", "23"]);
+    assert_eq!(output(&fake), [""; 0]);
+}
+
 /// A core that stops isn't kept waiting by a cancelled job whose prompt ComfyUI still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-021
 async fn a_core_that_stops_ends_the_wait() {
@@ -230,6 +251,38 @@ async fn giving_way_before_the_prompt_is_sent_leaves_older_files() {
     assert_eq!(rig.attempts(), [false, true]);
     assert_eq!(prompts(&fake).len(), 2, "the first attempt sent none");
     assert!(!output(&fake).contains(&old), "{:?}", output(&fake));
+}
+
+/// The second attempt fails for good, before it makes a picture or even before ComfyUI takes its
+/// prompt: the job ends with that error, and the first attempt's picture doesn't stay behind in
+/// ComfyUI's folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_final_error_removes_what_an_earlier_attempt_left() {
+    let message = "a sample failure".to_string();
+    let refused = FakeFailure::Reject400 {
+        node_errors: json!({}),
+    };
+    for failure in [FakeFailure::Execution { message }, refused] {
+        let env = TestEnv::new();
+        let fake = FakeComfy::start();
+        let rig = Rig::new(&env, &fake);
+        fake.fail_next_after(1, FakeFailure::Oom);
+        fake.fail_next(failure);
+        let there = Arc::new(Mutex::new(Vec::new()));
+        let (seen, folder) = (there.clone(), fake.output_dir());
+        fake.on_prompt(move |_| {
+            let files = std::fs::read_dir(&folder).unwrap().count();
+            seen.lock().unwrap().push(files);
+        });
+        let id = rig.submit_kept(json!({"graph": saves(2)})).await;
+        let job = rig.done(&id).await;
+        assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+        // It stays for the next attempt.
+        assert_eq!(*there.lock().unwrap(), [0, 1]);
+        assert_eq!(job.error.unwrap().code, "comfyui.execution_failed");
+        assert_eq!(rig.attempts(), [false, false]);
+        assert_eq!(output(&fake), [""; 0]);
+    }
 }
 
 /// Cancelled while nobody can tell whether its prompt arrived, a job removes nothing: ComfyUI may

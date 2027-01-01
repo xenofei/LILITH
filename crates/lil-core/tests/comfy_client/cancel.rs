@@ -113,6 +113,29 @@ async fn comfyui_killed_mid_job_interrupts_salvages_and_never_resubmits() {
     );
 }
 
+/// ComfyUI restarts while a `comfy.prompt` job is being cancelled: you cancelled it, so it is
+/// cancelled and not interrupted, and what it had made stays in ComfyUI's folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-021, QA-009
+async fn a_restart_during_a_cancel_leaves_a_cancelled_job() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake);
+    fake.hold_next_after(1);
+    fake.hold_cancels(true);
+    let rig = Rig::new(&env);
+    let id = rig.submit(tiny_args(2), Priority::Agent).await;
+    let outputs = || files_with_prefix(&fake.output_dir(), "lil_").len();
+    rig.until(&id, "one output", |_| outputs() == 1).await;
+    rig.jobs
+        .cancel(&rig.caller(), &JobId(id.clone()))
+        .await
+        .unwrap();
+    fake.restart(0);
+    let done = rig.done(&id).await;
+    assert_eq!(done.status, JobStatus::Cancelled, "{done:?}");
+    assert_eq!(outputs(), 1, "nothing was salvaged");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-009, CORE-128
 async fn agent_jobs_rerun_once_while_the_core_runs() {
     let env = TestEnv::new();
@@ -194,6 +217,39 @@ async fn oom_frees_then_retries_at_most_twice() {
         .skip(5)
         .collect();
     assert_eq!(calls, ["/prompt", "/free", "/prompt", "/free", "/prompt"]);
+}
+
+/// The websocket is gone when ComfyUI runs out of memory, so only the prompt's history tells: it is
+/// known for what it is there too, and the job is tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-072, CORE-120
+async fn an_out_of_memory_that_only_the_history_tells_is_retried() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake);
+    fake.hold_prompts(true);
+    fake.oom_next(1);
+    let rig = Rig::new(&env);
+    let id = rig.submit(tiny_args(1), Priority::Agent).await;
+    rig.executing(&id).await;
+    let prompt_id = rig.row(&id).await.external_id.unwrap();
+    fake.refuse_ws(true);
+    fake.hold_prompts(false);
+    let client = ComfyClient::new(&fake.url()).unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    while client.history(&prompt_id).await.unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the prompt never ended");
+        tokio::time::sleep(POLL).await;
+    }
+    // The next attempt needs one.
+    fake.refuse_ws(false);
+    let done = rig.done(&id).await;
+    assert_eq!(
+        (done.status, done.attempt),
+        (JobStatus::Succeeded, 2),
+        "{done:?}"
+    );
+    assert_eq!(posted(&fake).len(), 2);
+    assert_eq!(count(&fake, "POST", "/free"), 1);
 }
 
 /// The last out of memory after the two retries fails with Appendix G's advice (CORE-163).
