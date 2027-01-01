@@ -1344,7 +1344,6 @@ ScopeKeys {
                 root._endSeek()
                 root._unlistedRef = ""
                 root.quickLookRef = ""
-                pictureWindow.close()
                 grid.closeStack()
                 grid.setSelection([])
                 root.writeSelection()
@@ -1898,7 +1897,6 @@ ScopeKeys {
         grid.startFresh()
         grid.setSelection([])
         quickLookRef = ""
-        pictureWindow.close()
         _closeMenu()
         _closeKeep()
         writeSelection()

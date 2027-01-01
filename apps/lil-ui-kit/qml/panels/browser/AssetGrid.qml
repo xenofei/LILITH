@@ -45,9 +45,8 @@
 // (`startFresh()`) goes to the top. As the view scrolls or the tile size changes it tells the model
 // `visibleRange(first, last, tier, scalePct)`, so only the tiles in view ask for thumbnails.
 //
-// `currentGone()` says that the current tile's asset, or the open stack's current take, has just
-// gone, not by the user's move, and before another is current. `selectionEdited()` says the user
-// changed the selection or the current tile; the panel writes the shell's Selection then.
+// `selectionEdited()` says the user changed the selection or the current tile; the panel writes the
+// shell's Selection then.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.Core
@@ -105,7 +104,6 @@ GridView {
     property bool _currentDuringReset: false
 
     signal selectionEdited()
-    signal currentGone()
     // The user acted on the grid: a key it acts on, a tap on a tile, its stack button or the stack,
     // or the stack button's accessible press. Emitted once per action, before the action's effect
     // (the panel ends a showAsset search on it).
@@ -684,11 +682,6 @@ GridView {
             grid.hoveredIndex = -1
             restoreTimer.restart()
         }
-        function onRowsAboutToBeRemoved(parent, first, last) {
-            const at = grid.rowOf(grid.expandedRef !== "" ? grid.expandedRef : grid.currentRef)
-            if (at >= first && at <= last)
-                grid.currentGone()
-        }
         function onRowsRemoved() {
             grid.hoveredIndex = -1
             tidyTimer.restart()
@@ -764,7 +757,6 @@ GridView {
         still: clickWait.running
         onWidthChanged: if (open) grid.placeStack()
         onTakeTapped: (index, at, modifiers) => grid.takeTapped(index, at, modifiers)
-        onCurrentGone: grid.currentGone()
 
         // A tap on the stack but not on a take (its round label) closes it; the tiles under it
         // don't get it (WithinBounds takes the press for itself). A right click anywhere on the

@@ -6,9 +6,8 @@
 // the grid's current tile, selected alone, or the stack's take; the grid follows, and every other key
 // goes to the panel's culling keys, for the asset or item shown alone: nobody sees here what else is
 // selected, and the selection stays as it is. G brings the grid to the front, and so does P in the Inbox,
-// whose dialog opens there; E, C and N bring Review's views. It closes when what it shows goes
-// (AssetGrid's `currentGone`): another tile or take is current then, which nobody chose. At another
-// source or workspace the panel closes it.
+// whose dialog opens there; E, C and N bring Review's views. Two pictures are the same when they are the
+// same asset's or item's, and with a stack open the same take's.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -30,28 +29,35 @@ PictureSource {
         return t && t.run_id === _at.run_id && t.take === _at.take ? t : null
     }
     readonly property bool _rereading: !!_at && !_take
+    // Its takes are on their way: the asset's own picture isn't what will be shown.
+    readonly property bool _readingStack: _stack.open && !(_stack.detailIsMine
+                                                           && (browser.detail.loaded || browser.detail.error))
     // The asset or item shown, which the keys act on: the open stack's, else the current tile's. (A tile
     // made current while the list is read again leaves the stack open.)
-    readonly property string _shown: _grid.expandedRef !== "" ? _grid.expandedRef : _grid.currentRef
+    readonly property string _ref: _grid.expandedRef !== "" ? _grid.expandedRef : _grid.currentRef
     // Its row in the list, read again when the model says it changed while the window is open.
     property int _revision: 0
     readonly property var _row: {
         _revision
-        const at = browser.assets.rowOf(_shown)
+        const at = browser.assets.rowOf(_ref)
         return at >= 0 ? browser.assets.get(at) : null
     }
 
     panel: browser
     panelId: "browser"
+    place: "the Asset browser"
+    reading: browser.source !== "" && (_readingStack || _grid._resetting
+                                       || (!browser.assets.loaded && !browser.assets.error))
     picture: {
-        if (!_row || _rereading)
+        if (!_row || _rereading || _readingStack)
             return null
         const name = Core.shownText(_row.name !== "" ? _row.name : _row.asset_id, 200)
         if (_take)
-            return {path: _take.display_path, name: Core.shownText(_take.file, 200), kind: _take.media_kind,
+            return {id: [_ref, _take.run_id, _take.take].join("#"), path: _take.display_path,
+                    name: Core.shownText(_take.file, 200), kind: _take.media_kind,
                     line: name + " · " + Rules.takeLine({round: _take.round, take: _take.take, count: _stack.takeCount,
                                                          flag: _take.flag, rating: _take.rating})}
-        return {path: _row.display_path, name: name, kind: String(_row.media_kind || "other"),
+        return {id: _ref, path: _row.display_path, name: name, kind: String(_row.media_kind || "other"),
                 line: name + (_row.untrusted ? " (untrusted Inbox item)" : "")}
     }
     keepKey: _take ? _grid.expandedRef : ""
@@ -61,8 +67,14 @@ PictureSource {
 
     function open() {
         quality = browser._readLoupe() !== "speed"
-        ++_revision
+        readNow()
         show()
+    }
+
+    onReadNow: {
+        if (!_grid._resetting)
+            _grid.followCurrent()
+        ++_revision
     }
 
     onLeaving: from => {
@@ -85,14 +97,9 @@ PictureSource {
     onActionAsked: name => {
         if (name === "view.grid" || (browser.source === "inbox" && name.startsWith("flag.pick")))
             toFront()
-        browser._cullKey(name, _shown)
+        browser._cullKey(name, _ref)
         if (name === "view.grid")
             _grid.forceActiveFocus(Qt.OtherFocusReason)
-    }
-
-    Connections {
-        target: root._grid
-        function onCurrentGone() { root.close() }
     }
 
     Connections {

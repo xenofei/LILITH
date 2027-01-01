@@ -17,9 +17,7 @@
 // It is a row of the grid for the accessibility walk (role Row, named "Takes of <name>, round N"),
 // so the grid stays one tab stop; each take is a static item named "Take N" with its flag. A read
 // that failed says so with "Try again" (AssetDetail.reload()). A click on a take says
-// `takeTapped(index, at, modifiers)`: its place in `takes`, and where in the window. `currentGone()`: a
-// re-read no longer has the current take (it says so before another is current); a new round's take of
-// the same number is another one.
+// `takeTapped(index, at, modifiers)`: its place in `takes`, and where in the window.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -43,7 +41,6 @@ Rectangle {
     property bool _scrolled: false
 
     signal takeTapped(int index, point at, int modifiers)
-    signal currentGone()
 
     readonly property bool open: assetRef !== ""
     // The detail follows this stack's asset (whatever version its ref names).
@@ -138,10 +135,7 @@ Rectangle {
             last = i
             list.push({row: i, take: r.take, run_id: r.run_id, file: r.file, flag: r.flag})
         }
-        const was = current
-        if (was && detailIsMine && detail.loaded && !list.some(t => t.run_id === was.run_id && t.take === was.take))
-            currentGone()
-        const keep = was ? was.take : 0
+        const keep = current ? current.take : 0
         round = latest
         takes = list
         const at = list.findIndex(t => t.take === keep)

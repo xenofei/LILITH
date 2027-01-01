@@ -188,6 +188,49 @@ TestCase {
         }, 3000, "the picture is there")
     }
 
+    // The keyboard goes to LILITH's window, as by a click there; the picture window stays open.
+    function leave(t) {
+        t.host.requestActivate()
+        tryVerify(() => t.host.active && !(win(t) && win(t).active), 3000, "the user is in LILITH's window")
+    }
+
+    // What was sent that changes something, and the notes begun.
+    function changes(t) {
+        const names = ["asset.mark", "collection.save", "collections.list", "inbox.dismiss", "note.add"]
+        return t.core.calls.filter(c => names.includes(c.name)).map(c => c.name + " " + JSON.stringify(c.args))
+    }
+
+    // Every key that marks or notes, pressed: nothing is sent, and no note or dialog begins.
+    function keysDoNothing(t) {
+        const before = changes(t)
+        for (const key of [Qt.Key_P, Qt.Key_X, Qt.Key_U, Qt.Key_0, Qt.Key_5, Qt.Key_6, Qt.Key_9, Qt.Key_B, Qt.Key_A])
+            keyClick(key)
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(changes(t).slice(before.length), [], "nothing is sent")
+        verify(!t.panel.noteEditor && !(t.panel.keepDialog && t.panel.keepDialog.opened), "nothing begins")
+    }
+
+    // The window stays and says `words` in place of a picture, and under them `hint` while the user is in it.
+    readonly property string gone: "This picture is no longer here."
+    readonly property string nextHint: "Press the right arrow for the next one, or Esc to close."
+    readonly property string escHint: "Esc closes this window."
+
+    function says(t, words, hint) {
+        verify(!!win(t), "the picture window stays open")
+        tryVerify(() => part(t, "pictureWords").visible && part(t, "pictureWords").text === words, 3000, words)
+        tryVerify(() => (part(t, "pictureHint").visible ? part(t, "pictureHint").text : "") === (hint || ""), 3000, hint)
+        compare([part(t, "pictureView").path, part(t, "pictureLine").text, win(t).title], ["", "", "LILITH"])
+    }
+
+    // From now on, whether the window's words showed.
+    function watchWords(t) {
+        const seen = []
+        const words = part(t, "pictureWords")
+        words.visibleChanged.connect(() => { if (words.visible) seen.push(words.text) })
+        return seen
+    }
+
     // It is closed and `item` has the keyboard again.
     function closedOnto(t, item, what) {
         tryVerify(() => !win(t), 2000, "the picture window is closed")

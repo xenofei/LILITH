@@ -3,8 +3,9 @@
 // bar's button, shows the panel's current take and follows it, also while another tab covers the panel;
 // the arrows, Home and End and its own buttons move the panel; the culling keys send what they send in
 // the panel, once; what the panel says is said there; a key for another view or a note brings the panel
-// to the front; each way out puts the keyboard back; nothing in it answers a confirmation; and it closes
-// by itself with its picture and with LILITH's window. Where it opens is in tst_picture_place.qml, the
+// to the front; each way out puts the keyboard back; nothing in it answers a confirmation; it
+// closes with its panel and with LILITH's window alone; and when its picture goes it says so, and no key
+// meets another picture. Where it opens is in tst_picture_place.qml, the
 // Asset browser's in tst_browser_large.qml, several panels in tst_picture_window_shell.qml.
 import QtQuick
 import QtTest
@@ -249,6 +250,11 @@ ReviewCase {
         compare(part(t, "pictureLine").text, "Version 1.1.0")
         keyClick(Qt.Key_P)
         compare(argsOf(t.core, "asset.mark").length, 0, "nothing marks a sealed version")
+        // A newer one is approved: both are still there.
+        t.panel.detail.reload()
+        answerRead(t, Shapes.tool(Object.assign({}, all, {candidate_runs: all.candidate_runs.slice(0, 2), approved_version: "1.2.0"})))
+        wait(50)
+        compare(part(t, "pictureLine").text, "Version 1.1.0")
     }
 
     // The next picture not made yet: the one before stays a moment, never an empty window, and fades at
@@ -412,23 +418,68 @@ ReviewCase {
         Window { visible: true; width: 50; height: 50 }
     }
 
-    // ---- it closes by itself --------------------------------------------------------------------
+    // ---- what closes it, and what doesn't -------------------------------------------------------
 
-    function test_it_closes_by_itself_data() {
+    function test_it_closes_with_its_panel_data() {
         return [
-            {tag: "the asset goes", end: t => t.core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "t_1"})},
-            {tag: "the workspace changes", end: t => t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}},
-            {tag: "another asset is shown", end: t => t.panel.showView({ref: ref("img_gate"), view: "grid"}, false)},
             {tag: "the panel's dock is closed", end: t => t.panel.parent = null},
             {tag: "LILITH's window is closed", end: t => t.host.close()}
         ]
     }
 
-    function test_it_closes_by_itself(row) { // spec: APP-112
+    function test_it_closes_with_its_panel(row) { // spec: APP-112
         const t = review()
         openWindow(t)
         row.end(t)
         tryVerify(() => !win(t), 3000, "closed")
+    }
+
+    // Nothing is current in the panel any more: no key finds anything.
+    function test_with_nothing_left_it_stays_data() {
+        return [
+            {tag: "the asset goes", end: t => t.core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "t_1"})},
+            {tag: "the workspace changes", end: t => t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}}
+        ]
+    }
+
+    function test_with_nothing_left_it_stays(row) { // spec: APP-112
+        for (const view of ["grid", "loupe", "compare", "survey"]) {
+            const t = review()
+            show(t, view)
+            openWindow(t)
+            row.end(t)
+            keysDoNothing(t)
+            says(t, gone, escHint)
+            keysDoNothing(t)
+            for (const key of [Qt.Key_Right, Qt.Key_Left, Qt.Key_Home, Qt.Key_End])
+                keyClick(key)
+            mouseClick(part(t, "pictureNext"))
+            says(t, gone, escHint)
+            leave(t)
+            says(t, "No picture is chosen in Review.")
+            enter(t)
+            keyClick(Qt.Key_Escape)
+            tryVerify(() => !win(t), 2000)
+            t.host.visible = false
+        }
+    }
+
+    // A view that shows none of a signed-off version: the key does what it does, and the window stays.
+    function test_a_views_key_with_a_signed_off_version_data() {
+        return [{tag: "G", key: Qt.Key_G, view: "grid"}, {tag: "C", key: Qt.Key_C, view: "compare"},
+                {tag: "N", key: Qt.Key_N, view: "survey"}]
+    }
+
+    function test_a_views_key_with_a_signed_off_version(row) { // spec: APP-112, APP-143
+        const t = review("", null, sealedOnly("img_dock"))
+        show(t, "loupe")
+        openWindow(t)
+        keyClick(row.key)
+        compare(t.panel.shownView, row.view)
+        tryVerify(() => t.host.active, 3000, "LILITH's window is in front")
+        says(t, "No picture is chosen in Review.")
+        t.panel.showView({ref: ref("img_dock"), view: "loupe"}, false)
+        tryCompare(part(t, "pictureLine"), "text", "Version 1.0.0")
     }
 
     // Never over a confirmation, whichever came first.
@@ -442,37 +493,142 @@ ReviewCase {
         verify(!opened)
     }
 
-    // Its take goes, by whatever hand: the window closes and never goes on to a take nobody chose.
-    function test_it_closes_when_its_take_goes_data() {
+    // ---- its picture goes -----------------------------------------------------------------------
+
+    // By whatever hand: the window says so, and no key meets another take. Right shows what is current
+    // by now, without going past it.
+    function test_its_take_goes_data() {
         const r2Gone = detailOf("img_dock", [round(r3, "2026-12-01T09:00:00Z", 2)])
-        const take1Gone = twoRounds("img_dock")
-        const runs = take1Gone.structured.candidate_runs
-        const at = runs.findIndex(r => r.run_id === r2)
-        runs[at].files = runs[at].files.filter(f => f.take !== 1)
+        const take1Gone = without(1)
         return [
-            {tag: "Grid: its round is signed off", view: "grid", answer: r2Gone},
-            {tag: "Grid: the take is gone", view: "grid", answer: take1Gone},
-            {tag: "Large: its round is rejected", view: "loupe", answer: r2Gone},
-            {tag: "Large: no round is left", view: "loupe", answer: sealedOnly("img_dock")},
+            {tag: "Grid: its round is signed off", view: "grid", answer: r2Gone, next: [r3, 1]},
+            {tag: "Grid: the take is gone", view: "grid", answer: take1Gone, next: [r2, 2]},
+            {tag: "Large: its round is rejected", view: "loupe", answer: r2Gone, next: [r3, 1]},
+            {tag: "Large: the take is gone", view: "loupe", answer: take1Gone, next: [r2, 2]},
             {tag: "Compare: the take is gone", view: "compare", answer: take1Gone},
-            {tag: "Narrow down: rejected elsewhere", view: "survey", answer: twoRounds("img_dock", {1: "reject"})},
-            {tag: "Narrow down: its round is signed off", view: "survey", answer: r2Gone}
+            {tag: "Narrow down: rejected elsewhere", view: "survey", answer: twoRounds("img_dock", {1: "reject"}), next: [r2, 2]},
+            {tag: "Narrow down: its round is signed off", view: "survey", answer: r2Gone, next: [r3, 1]}
         ]
     }
 
-    function test_it_closes_when_its_take_goes(row) { // spec: APP-112
+    // The two rounds without round 2's take `n`.
+    function without(n) {
+        const a = twoRounds("img_dock")
+        const run = a.structured.candidate_runs.find(r => r.run_id === r2)
+        run.files = run.files.filter(f => f.take !== n)
+        return a
+    }
+
+    function test_its_take_goes(row) { // spec: APP-112, APP-143
         const t = review()
         show(t, row.view)
         openWindow(t)
         shows(t, r2, 1)
-        const zoom = part(t, "pictureView")
-        const after = []
-        zoom.pathChanged.connect(() => { if (win(t)) after.push(zoom.path) })
+        const paths = []
+        part(t, "pictureView").pathChanged.connect(() => { if (win(t)) paths.push(part(t, "pictureView").path) })
         t.panel.detail.reload()
-        answerRead(t, row.answer)
-        tryVerify(() => !win(t), 3000, "closed")
-        compare(after, [], "no other picture first")
-        tryVerify(() => t.host.active, 3000, "the keyboard is back in the panel's window")
+        tryVerify(() => open(t.core, "asset.get").length === 1, 3000)
+        t.core.respond(open(t.core, "asset.get")[0].id, row.answer)
+        // In the same turn, then when the panel has gone on.
+        keysDoNothing(t)
+        wait(50)
+        keysDoNothing(t)
+        says(t, gone, nextHint)
+        compare(paths, [""], "no other picture shows by itself")
+        verify(win(t).active, "the keyboard stays")
+        const next = current(t)
+        if (row.next)
+            compare(next, row.next)
+        keyClick(Qt.Key_Right)
+        shows(t, next[0], next[1])
+        verify(!part(t, "pictureWords").visible)
+        keyClick(Qt.Key_P)
+        compare(argsOf(t.core, "asset.mark").map(a => [a.run_id, a.take, a.flag]), [next.concat("pick")])
+    }
+
+    // The other moves go on from what is current now.
+    function test_a_move_after_its_take_is_gone_data() {
+        return [{tag: "Left", move: t => keyClick(Qt.Key_Left), to: 2}, {tag: "Home", move: t => keyClick(Qt.Key_Home), to: 1},
+                {tag: "Previous", move: t => mouseClick(part(t, "picturePrevious")), to: 2},
+                {tag: "Next", move: t => mouseClick(part(t, "pictureNext")), to: 4}]
+    }
+
+    function test_a_move_after_its_take_is_gone(row) { // spec: APP-112, APP-143
+        const t = review()
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Right)
+        openWindow(t)
+        shows(t, r2, 3)
+        t.panel.detail.reload()
+        answerRead(t, without(3))
+        says(t, gone, nextHint)
+        compare(current(t), [r2, 4])
+        row.move(t)
+        shows(t, r2, row.to)
+    }
+
+    // The user goes elsewhere: it follows the panel again.
+    function test_leaving_it_while_it_says_so() { // spec: APP-112
+        const t = review()
+        openWindow(t)
+        t.panel.detail.reload()
+        answerRead(t, without(1))
+        says(t, gone, nextHint)
+        leave(t)
+        shows(t, r2, 2)
+        enter(t)
+        shows(t, r2, 2)
+        keyClick(Qt.Key_X)
+        compare(argsOf(t.core, "asset.mark").map(a => a.take), [2])
+    }
+
+    // While the user is elsewhere it shows what the panel has, another asset's too. No words while that
+    // one is read.
+    function test_it_follows_a_user_elsewhere() { // spec: APP-112
+        const t = review()
+        const w = openWindow(t)
+        ready(t)
+        leave(t)
+        const seen = watchWords(t)
+        t.panel.showView({ref: ref("img_gate"), view: "grid"}, false)
+        wait(50)
+        compare(part(t, "pictureView").path, takePath(r2, 1), "the one before stays for a moment")
+        tryVerify(() => part(t, "pictureView")._fade < 1, 300, "and fades")
+        answerRead(t, twoRounds("img_gate"))
+        const gate = takePath(r2, 1).replace("img_dock", "img_gate")
+        tryCompare(part(t, "pictureView"), "path", gate)
+        compare([win(t), w.title, seen], [w, "t1.png — LILITH", []])
+        // Its take goes meanwhile: the one that follows shows.
+        t.panel.detail.reload()
+        const next = twoRounds("img_gate")
+        next.structured.candidate_runs.splice(1, 1)
+        answerRead(t, next)
+        tryCompare(part(t, "pictureView"), "path", gate.replace(r2, r3))
+        compare(seen, [])
+        // One with no round open.
+        t.panel.showView({ref: ref("img_dock"), view: "grid"}, false)
+        answerRead(t, sealedOnly("img_dock"))
+        says(t, "No picture is chosen in Review.")
+        // A user who comes in now: no key acts, also on a picture that comes meanwhile.
+        enter(t)
+        t.panel.detail.reload()
+        answerRead(t, twoRounds("img_dock"))
+        keysDoNothing(t)
+        says(t, "No picture is chosen in Review.", nextHint)
+        keyClick(Qt.Key_Right)
+        shows(t, r2, 1)
+    }
+
+    // Read for longer than a moment: the one before goes, and the words wait for the answer.
+    function test_a_long_read_says_nothing() { // spec: APP-112
+        const t = review()
+        openWindow(t)
+        leave(t)
+        t.panel.showView({ref: ref("img_gate"), view: "grid"}, false)
+        tryCompare(part(t, "pictureView"), "path", "", 3000)
+        verify(!part(t, "pictureWords").visible)
+        answerRead(t, sealedOnly("img_gate"))
+        says(t, "No picture is chosen in Review.")
     }
 
     // In Large and Compare a double click stays the zoom's.
@@ -497,25 +653,33 @@ ReviewCase {
         verify(!win(t))
     }
 
-    // In Narrow down X takes the picture away: the window doesn't go on to the next by itself. Shift+X
-    // moves on first.
-    function test_x_in_narrow_down_data() {
-        return [{tag: "X", modifiers: Qt.NoModifier, stays: false}, {tag: "Shift+X", modifiers: Qt.ShiftModifier, stays: true}]
-    }
-
-    function test_x_in_narrow_down(row) { // spec: APP-112, APP-142, APP-143
+    // In Narrow down X takes the picture away, and the window doesn't go on by itself: a second X does
+    // nothing. Shift+X moves on first.
+    function test_x_in_narrow_down() { // spec: APP-112, APP-142, APP-143
         const t = review()
         show(t, "survey")
         openWindow(t)
-        keyClick(Qt.Key_X, row.modifiers)
-        t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
-        t.panel.detail.reload()
-        answerRead(t, twoRounds("img_dock", {1: "reject"}))
+        const rejected = () => argsOf(t.core, "asset.mark").map(a => [a.run_id, a.take, a.flag])
+        const answer = flags => {
+            t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
+            t.panel.detail.reload()
+            answerRead(t, twoRounds("img_dock", flags))
+        }
+        keyClick(Qt.Key_X)
+        answer({1: "reject"})
         tryVerify(() => t.panel.survey.list.count === 3, 2000)
-        compare(!!win(t), row.stays)
-        compare(current(t), [r2, 2])
-        if (row.stays)
-            shows(t, r2, 2)
+        keyClick(Qt.Key_X)
+        compare(rejected(), [[r2, 1, "reject"]], "take 2 was never looked at")
+        says(t, gone, nextHint)
+        keyClick(Qt.Key_Right)
+        shows(t, r2, 2)
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(rejected(), [[r2, 1, "reject"], [r2, 2, "reject"]])
+        shows(t, r2, 3)
+        answer({1: "reject", 2: "reject"})
+        tryVerify(() => t.panel.survey.list.count === 2, 2000)
+        shows(t, r2, 3)
+        verify(!part(t, "pictureWords").visible)
     }
 
     // What the picture is marked as, and what goes beside it, closes nothing.
@@ -532,24 +696,32 @@ ReviewCase {
     }
 
     // The signed-off version shown: a newer one, or a round that opens, isn't the picture the user chose.
-    function test_it_closes_when_another_version_or_a_round_takes_its_place_data() {
-        const newer = sealedOnly("img_dock")
-        newer.structured.approved_version = newer.structured.version = "1.1.0"
-        newer.structured.display.path = "projects/p/assets/img_dock/v1.1.0/a.png"
-        return [{tag: "a version", answer: newer}, {tag: "a round", answer: twoRounds("img_dock")}]
+    function test_another_version_or_a_round_takes_its_place_data() {
+        return [{tag: "a version", answer: newer(), line: "Version 1.1.0"},
+                {tag: "a round", answer: twoRounds("img_dock"), line: "Round 2, take 1 of 4 · not flagged · not rated"}]
     }
 
-    function test_it_closes_when_another_version_or_a_round_takes_its_place(row) { // spec: APP-112
+    function newer() {
+        const a = sealedOnly("img_dock")
+        a.structured.approved_version = a.structured.version = "1.1.0"
+        a.structured.display.path = "projects/p/assets/img_dock/v1.1.0/a.png"
+        return a
+    }
+
+    function test_another_version_or_a_round_takes_its_place(row) { // spec: APP-112
         const t = review("", null, sealedOnly("img_dock"))
         show(t, "loupe")
         openWindow(t)
         t.panel.detail.reload()
         answerRead(t, sealedOnly("img_dock"))
         wait(30)
-        verify(!!win(t), "read again, the same: it stays")
+        compare(part(t, "pictureLine").text, "Version 1.0.0", "read again, the same")
         t.panel.detail.reload()
         answerRead(t, row.answer)
-        tryVerify(() => !win(t), 3000, "closed")
+        keysDoNothing(t)
+        says(t, gone, nextHint)
+        keyClick(Qt.Key_Right)
+        tryCompare(part(t, "pictureLine"), "text", row.line)
     }
 
     // The user has gone back to the panel's window (on another screen): the keyboard stays there.

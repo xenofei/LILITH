@@ -18,6 +18,8 @@
 //   lingerMs     how long the picture of the path before stays on screen, where it was, while the new
 //                path's first one is pending, fading to a quarter at once; 0 (the default): not at
 //                all. After it the placeholder shows.
+//   waiting      the picture of `path` isn't wanted any more, and the next path isn't known yet: it fades
+//                the same way, and goes on with it when the path comes
 //   follows      another ZoomView, or null (below)
 // The view, readable and writable, clamped whoever sets it:
 //   centreX, centreY   the picture point at the middle of the view, as fractions 0 to 1 of the
@@ -143,6 +145,7 @@ Item {
     property bool interactive: true
     property bool fills: false
     property int lingerMs: 0
+    property bool waiting: false
     property ZoomView follows: null
 
     property real centreX: 0.5
@@ -682,8 +685,20 @@ Item {
         before.y = r.y
         before.width = r.width
         before.height = r.height
-        fading.restart()
+        if (!waiting)
+            fading.restart()
         lingering.restart()
+    }
+
+    // How much of the picture that isn't the current one any more still shows.
+    property real _fade: 1
+    onWaitingChanged: if (waiting) fading.restart()
+    NumberAnimation on _fade {
+        id: fading
+        running: false
+        from: 1
+        to: 0.25
+        duration: 150
     }
 
     Timer {
@@ -868,14 +883,7 @@ Item {
         visible: root._state === "pending" && status === Image.Ready
         fillMode: Image.Stretch
         smooth: true
-
-        NumberAnimation on opacity {
-            id: fading
-            running: false
-            from: 1
-            to: 0.25
-            duration: 150
-        }
+        opacity: root._fade
     }
 
     Image {
@@ -889,6 +897,7 @@ Item {
         width: root.pictureRect.width
         height: root.pictureRect.height
         visible: root._front === imageA
+        opacity: root.waiting ? root._fade : 1
         asynchronous: true
         fillMode: Image.Stretch
         smooth: true
@@ -910,6 +919,7 @@ Item {
         width: root.pictureRect.width
         height: root.pictureRect.height
         visible: root._front === imageB
+        opacity: root.waiting ? root._fade : 1
         asynchronous: true
         fillMode: Image.Stretch
         smooth: true

@@ -3,7 +3,8 @@
 // Grid at 256, 512 and 96 px (review-large-256.png, -512.png, -96.png) and in a panel 300 px wide
 // (review-large-narrow.png), the Large view (review-large-view.png) and the picture window with a line
 // that the panel says, laid over Review at 1600 x 1000 where it opens (review-picture-window.png;
-// offscreen has no title bar, so a strip with the title stands in for it). The pictures are the ones
+// offscreen has no title bar, so a strip with the title stands in for it), and the same once its picture is gone
+// (review-picture-window-gone.png). The pictures are the ones
 // ReviewCase makes. Each grab must have its window's size and not be one flat colour.
 import QtQuick
 import Lilith.Core
@@ -98,11 +99,30 @@ ReviewCase {
         keyClick(Qt.Key_P)
         t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.refusal("store.io", "The round is locked."))
         wait(50)
+        saveBoth(t, "review-picture-window")
+    }
+
+    // X pressed in Narrow down: the picture is gone, and the others are larger behind the window.
+    function test_the_picture_is_gone() {
+        const t = review("", {width: 1600, height: 1000})
+        show(t, "survey")
+        openWindow(t)
+        ready(t)
+        keyClick(Qt.Key_X)
+        t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        t.panel.detail.reload()
+        answerRead(t, twoRounds("img_dock", {1: "reject"}))
+        says(t, gone, nextHint)
+        settle(t)
+        saveBoth(t, "review-picture-window-gone")
+    }
+
+    function saveBoth(t, name) {
         const w = win(t)
         const both = createTemporaryObject(bothComponent, tc, {
             behind: picked(t.host.contentItem, "review"), front: picked(w.contentItem, "picture"), caption: w.title,
             at: Qt.rect((1600 - w.width) / 2, (1000 - w.height) / 2, w.width, w.height)})
         tryVerify(() => both.ready, 3000)
-        save(both.contentItem, "review-picture-window", 1600, 1000)
+        save(both.contentItem, name, 1600, 1000)
     }
 }

@@ -1,8 +1,8 @@
 // Large pictures in the whole shell (APP-112, APP-065; Appendix J "Large pictures"): a double click in
 // the Asset browser opens the picture window and leaves the browser in front; the one picture window
 // stays when another tab covers its panel, goes over to another panel that opens a picture, sends the
-// keyboard to the shell's window for a view, a note, another panel and a confirmation, and closes
-// with the shell's window. A panel whose picture has the keyboard counts as the panel that has it
+// keyboard to the shell's window for a view, a note, another panel and a confirmation, follows Review to
+// an asset chosen in the browser, and closes with the shell's window. A panel whose picture has the keyboard counts as the panel that has it
 // (DockedPanel).
 import QtQuick
 import QtTest
@@ -175,6 +175,30 @@ LargePictureCase {
         t.panel.chooseSource("all")
         wait(50)
         compare(win(r), w)
+    }
+
+    // Review's picture open, and another asset chosen in the browser: one click shows that one in the
+    // window, as Review does; a double click takes the same window over.
+    function test_another_asset_in_the_browser() { // spec: APP-112, APP-147
+        const t = browse()
+        const r = reviewing(t)
+        const w = openWindow(r)
+        t.host.openPanelOn("browser", "", "", true)
+        tryVerify(() => t.panel.visible && t.host.active, 3000)
+        const gate = t.panel.grid.itemAtIndex(t.panel.grid.rowOf(ref("img_gate")))
+        mouseClick(gate, 60, 90)
+        tryVerify(() => {
+            for (const c of open(core, "asset.get"))
+                core.respond(c.id, Shapes.tool(Shapes.assetGetResult("p", "img_gate")))
+            return win(r) && part(r, "pictureView").path.indexOf("/img_gate/") > 0
+        }, 3000, "it follows Review to the other asset")
+        compare([win(r), t.host.active], [w, true])
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+        mouseClick(gate, 60, 90)
+        mouseClick(gate, 60, 90)
+        isOpen(t)
+        compare([win(t), win(r)], [w, null])
+        compare(part(t, "pictureLine").text, "img_gate")
     }
 
     // Still open, it would keep the app running with no window of its own.

@@ -10,9 +10,7 @@
 // the one side to the other. The other keys go to the panel as they are; a view's key and A (a note)
 // bring the panel to the front first, and that view or the note has the keyboard.
 //
-// It closes when what it shows goes: the take (RoundGrid's `currentGone`, which Compare's active side
-// shares), Survey's active cell (also by X here), or the signed-off version, when a newer one or an open
-// round takes its place.
+// Two pictures are the same when they are the same asset's and the same take's or signed-off version's.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -26,21 +24,26 @@ PictureSource {
 
     panel: review
     panelId: "review"
+    place: "Review"
+    reading: review.hasAsset && !review.detail.loaded && !review.detail.error
     picture: {
         if (!review.readable)
             return null
         if (review.shownView === "compare") {
             const c = review.compare
             const side = c ? (c.activeSide === "b" ? c.infoB : c.infoA) : null
-            return side && side.path !== "" ? side : null
+            return side && side.path !== ""
+                   ? Object.assign({id: _idOf(c.activeSide === "b" ? c.shownB : c.shownA)}, side) : null
         }
         if (!review.hasOpenRound) {
             const s = review.shownView === "loupe" ? review._sealed : null
-            return s ? {path: s.path, name: Core.shownText(s.path.substring(s.path.lastIndexOf("/") + 1), 200),
+            return s ? {id: _idOf(s), path: s.path,
+                        name: Core.shownText(s.path.substring(s.path.lastIndexOf("/") + 1), 200),
                         kind: s.media_kind, line: "Version " + Core.shownText(s.version, 40)} : null
         }
         const t = review.shownView === "survey" && !(review.survey && review.survey.activeTake) ? null : review._current
-        return t ? {path: t.path, name: Core.shownText(t.file, 200), kind: t.media_kind, line: Rules.takeLine(t)} : null
+        return t ? {id: _idOf(t), path: t.path, name: Core.shownText(t.file, 200), kind: t.media_kind,
+                    line: Rules.takeLine(t)} : null
     }
 
     keepKey: review.detail.assetRef
@@ -48,23 +51,18 @@ PictureSource {
     bindings: review.bindings
     stateDir: review.stateDir
 
-    // The signed-off version the panel shows, "" with an open round.
-    readonly property string _version: !review.hasOpenRound && review._sealed ? review._sealed.version : ""
-    property string _versionBefore
-    on_VersionChanged: {
-        if (_versionBefore !== "")
-            close()
-        _versionBefore = _version
+    // `s`, a take ({run_id, take}) or a signed-off version ({version}).
+    function _idOf(s) {
+        return [review.detail.assetRef, s.version || s.run_id, s.take || ""].join("#")
     }
 
-    Connections {
-        target: root.review.grid
-        function onCurrentGone() { root.close() }
-    }
-
-    Connections {
-        target: root.review.survey
-        function onActiveGone() { root.close() }
+    // The view settles first (Compare and Survey make their take the grid's current one), then the panel
+    // reads that take.
+    onReadNow: {
+        const view = review.compare || review.survey
+        if (view)
+            view._settle()
+        review._readCurrent()
     }
 
     // Shows the current take, or what else the view has as its one. The bar's button pressed by mouse
@@ -72,8 +70,8 @@ PictureSource {
     function open() {
         if (!review.activeFocus)
             review._takeKeyboard()
-        // A take chosen a moment ago (the panel reads it in the next turn).
-        review._readCurrent()
+        // A take chosen a moment ago.
+        readNow()
         quality = review._readQuality()
         show()
     }
@@ -94,6 +92,9 @@ PictureSource {
     onMoveAsked: key => {
         const back = key === Qt.Key_Left || key === Qt.Key_Home
         const end = key === Qt.Key_Home || key === Qt.Key_End
+        // A view with nothing to show isn't made.
+        if (!review[review.shownView])
+            return
         switch (review.shownView) {
         case "loupe":
             review.loupe.move(key)

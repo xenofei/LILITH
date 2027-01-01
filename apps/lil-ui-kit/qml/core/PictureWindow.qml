@@ -13,7 +13,8 @@
 // the other.
 //
 // The picture fills the window at fit, a small one scaled up (ZoomView's `fills`). The next picture not
-// there yet: the one before stays for a moment, fading (ZoomView's `lingerMs`).
+// there yet: the one before stays for a moment, fading (ZoomView's `lingerMs`). With no picture to show, the
+// source's words stand in its place.
 import QtQuick
 import QtQuick.Layouts
 import Lilith.Core
@@ -23,9 +24,9 @@ import Lilith.UiKit
 Window {
     id: win
 
-    // The PictureSource shown, never null, and its picture.
+    // The PictureSource shown, never null, and its picture, empty while it has words instead.
     required property var source
-    readonly property var picture: source.last
+    readonly property var picture: source.shown || {path: "", name: "", kind: "other", line: ""}
     // How it was last shown when not minimised (OpenPicture.bringForward).
     property int _shownVisibility: Window.Windowed
     property bool _placed: false
@@ -63,7 +64,7 @@ Window {
     }
 
     objectName: "pictureWindow"
-    title: picture.name + " — LILITH"
+    title: (source.shown ? picture.name + " — " : "") + "LILITH"
     // Not the panel's window, which QML gives a window by itself: this one would always lie over it.
     transientParent: null
     minimumWidth: 320
@@ -122,7 +123,7 @@ Window {
             case Qt.Key_Home:
             case Qt.Key_End:
                 event.accepted = true
-                win.source.moveAsked(event.key)
+                win.source.move(event.key)
                 break
             }
         }
@@ -135,7 +136,7 @@ Window {
                 if (name === "view.window")
                     win.source.close()
                 else if (name !== "view.quick_look")
-                    win.source.actionAsked(name)
+                    win.source.act(name)
             }
 
             ColumnLayout {
@@ -148,11 +149,35 @@ Window {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     focus: true
-                    name: win.picture.name
+                    name: win.picture.name || win.source.words
                     mediaKind: win.picture.kind
                     quality: win.source.quality
                     fills: true
-                    lingerMs: 500
+                    lingerMs: win.source.lingerMs
+                    waiting: win.source.waiting
+
+                    Column {
+                        parent: zoom
+                        anchors.centerIn: parent
+                        width: parent.width - 4 * Theme.spacing
+                        spacing: Theme.spacing
+
+                        WordsText {
+                            objectName: "pictureWords"
+                            visible: text !== ""
+                            text: win.source.words
+                            color: Theme.text
+                            font.pixelSize: Theme.fontSize + 8
+                        }
+
+                        WordsText {
+                            objectName: "pictureHint"
+                            visible: win.source.words !== "" && win.active
+                            text: win.source.hint
+                            color: Theme.textMuted
+                            font.pixelSize: Theme.fontSize
+                        }
+                    }
                 }
 
                 RowLayout {
@@ -204,7 +229,7 @@ Window {
                             glyph: "‹"
                             text: "Previous"
                             tip: "Previous (left arrow)"
-                            onClicked: win.source.moveAsked(Qt.Key_Left)
+                            onClicked: win.source.move(Qt.Key_Left)
                         }
 
                         LineButton {
@@ -212,7 +237,7 @@ Window {
                             glyph: "›"
                             text: "Next"
                             tip: "Next (right arrow)"
-                            onClicked: win.source.moveAsked(Qt.Key_Right)
+                            onClicked: win.source.move(Qt.Key_Right)
                         }
                     }
                 }
@@ -224,6 +249,15 @@ Window {
             path: win.picture.path
             key: win.source.keepKey
         }
+    }
+
+    component WordsText: Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
     }
 
     // A button of the line: an icon with a tooltip. A click leaves the keyboard on the picture.

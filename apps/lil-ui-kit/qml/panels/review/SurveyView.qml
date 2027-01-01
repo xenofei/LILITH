@@ -25,8 +25,7 @@
 // active cell's take back. Shift+P and Shift+X (APP-143): the panel sends the mark for the active
 // take, then calls `step(1)`: the next cell of the set becomes active (the last cell stays), so the
 // Grid never leaves the set and Survey never changes round by them. When the active cell leaves,
-// the one that followed it becomes active, or the last; `activeGone()` says so first, unless another
-// cell's take was made current meanwhile.
+// the one that followed it becomes active, or the last.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -57,7 +56,6 @@ FocusScope {
     // Bumped at each settle, so the cells read their words again.
     property int _rev: 0
 
-    signal activeGone()
     signal openAsked()
 
     objectName: "surveyView"
@@ -154,11 +152,8 @@ FocusScope {
                 else if (i === active)
                     fallback = i
             }
-            if (fallback >= 0) {
-                if (_indexOf(grid.currentRunId, grid.currentTake) < 0)
-                    activeGone()
+            if (fallback >= 0)
                 active = Math.min(fallback, cells.count - 1)
-            }
             activeIndex = cells.count > 0 ? Math.max(0, active) : -1
         }
         const g = _indexOf(grid.currentRunId, grid.currentTake)

@@ -465,10 +465,45 @@ LargePictureCase {
         keyClick(Qt.Key_X)
         compare(argsOf(t.core, "inbox.dismiss"), [{import_ids: [iid(2)]}])
         compare(t.panel.grid.selectedRefs(), selected, "the selection is as it was")
+        // It leaves the list: a second X is for none of the others.
+        t.core.respond(open(t.core, "inbox.dismiss")[0].id, Shapes.inboxDismissed([iid(2)]))
+        inbox.splice(1, 1)
+        t.core.emit("inbox", "event", Shapes.inboxEvent("dismissed", iid(2)))
+        listedAre(t, 2)
+        keysDoNothing(t)
+        compare(argsOf(t.core, "inbox.dismiss").length, 1)
+        // (The Inbox is listed anew, and no item is current then: an arrow begins at the first.)
+        says(t, gone, escHint)
+        keyClick(Qt.Key_Right)
+        compare(part(t, "pictureLine").text, "ComfyUI_00001_.png (untrusted Inbox item)")
+        keyClick(Qt.Key_X)
+        compare(argsOf(t.core, "inbox.dismiss").slice(1), [{import_ids: [iid(1)]}])
     }
 
-    // The picture shown has just gone, and the window closes in the next turn: a key meant for it is
-    // for nothing else.
+    // The asset shown goes from elsewhere, with others selected beside it.
+    function test_the_asset_shown_goes() { // spec: APP-112, APP-143
+        const t = browse()
+        t.panel.grid.selectRow(1, "only")
+        keyClick(Qt.Key_Right, Qt.ShiftModifier)
+        keyClick(Qt.Key_Right, Qt.ShiftModifier)
+        keyClick(Qt.Key_Left, Qt.ControlModifier)
+        openWindow(t)
+        shows(t, assetPath("plain02"), "plain02")
+        let atOnce = false
+        t.panel.assets.rowsRemoved.connect(() => { atOnce = true; keysDoNothing(t) })
+        t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "plain02", change: "trashed"})
+        tryVerify(() => t.panel.grid.count === 39 && t.panel.grid.selectedRefs().length === 2, 3000)
+        verify(atOnce, "the keys came in the turn of the loss too")
+        wait(30)
+        keysDoNothing(t)
+        says(t, gone, nextHint)
+        keyClick(Qt.Key_Right)
+        shows(t, assetPath("plain03"), "plain03")
+        keyClick(Qt.Key_0)
+        compare(argsOf(t.core, "asset.mark"), [{project: "p", asset_id: "plain03", rating: 0}])
+    }
+
+    // A ref that names nothing any more is for nothing else, whoever hands it in.
     function test_a_key_for_a_picture_that_is_gone_does_nothing_data() {
         return [{tag: "no tile is current", ref: ""}, {tag: "not listed any more", ref: ref("gone")}]
     }
@@ -543,62 +578,94 @@ LargePictureCase {
         compare(OpenPrompts.count, 0)
     }
 
-    function test_it_closes_by_itself_data() {
-        return [
-            {tag: "the asset goes", end: t => t.core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "plain02", change: "trashed"})},
-            {tag: "another source", end: t => t.panel.chooseSource("all")},
-            {tag: "another workspace", end: t => t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}},
-            {tag: "the panel's dock is closed", end: t => t.panel.parent = null}
-        ]
-    }
-
-    function test_it_closes_by_itself(row) { // spec: APP-112
+    function test_it_closes_with_its_panel() { // spec: APP-112
         const t = browse()
         t.panel.grid.selectRow(1, "only")
         openWindow(t)
-        keyClick(Qt.Key_Right)
-        row.end(t)
+        t.panel.parent = null
         tryVerify(() => !win(t), 3000, "closed")
+    }
+
+    // The list changes as a whole, and no tile is current then. The user does that in LILITH's window; it
+    // can come from elsewhere too, with the user in the picture window.
+    function test_another_list_data() {
+        const ends = {
+            "another source": t => t.panel.chooseSource("inbox"),
+            "another filter": t => t.panel.setFilters({status: ["approved"]}),
+            // With an asset of every name of this one's.
+            "another workspace": t => {
+                listed = listed.map(a => Object.assign({}, a, {ref: a.ref.replace("0123456789abcdef", "fedcba9876543210")}))
+                t.core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}
+                t.core.emit("workspace", "snapshot", {})
+            }
+        }
+        const rows = []
+        for (const name in ends)
+            rows.push({tag: name, end: ends[name], inIt: false}, {tag: name + ", in the window", end: ends[name], inIt: true})
+        return rows
+    }
+
+    function test_another_list(row) { // spec: APP-112
+        const t = browse()
+        t.panel.chooseSource("all")
+        listedAre(t, 40)
+        t.panel.grid.selectRow(2, "only")
+        const w = openWindow(t)
+        if (!row.inIt)
+            leave(t)
+        row.end(t)
+        if (row.inIt)
+            keysDoNothing(t)
+        tryVerify(() => {
+            answerLists(t)
+            return t.panel.assets.loaded && !part(t, "pictureView").path
+        }, 5000)
+        says(t, row.inIt ? gone : "No picture is chosen in the Asset browser.", row.inIt ? escHint : "")
+        compare(win(t), w)
+        enter(t)
+        keysDoNothing(t)
     }
 
     // The stack's take goes, or a new round takes its place: the take of the same number there is another
     // picture. A flag, a rating or a take beside it changes nothing.
-    function test_it_closes_when_its_take_goes_data() {
+    function test_the_stacks_take_goes_data() {
         const files = (run, takes) => takes.map(n => Shapes.runFile(run, "take" + n + ".png", {take: n, primary: true}))
         const answer = runs => Shapes.tool(Object.assign(Shapes.assetGetResult("p", "hero"), {candidate_runs: runs}))
         const first = state => Shapes.candidateRun(run, state, "2026-12-01T09:00:00Z", files(run, [1, 2, 3]))
         const next = "r_20261202_0900"
         return [
-            {tag: "a new round", stays: false, answer: answer([first("open"),
+            {tag: "a new round", next: "hero · Round 2, take 2 of 3 · not flagged · not rated", answer: answer([first("open"),
                 Shapes.candidateRun(next, "open", "2026-12-02T09:00:00Z", files(next, [1, 2, 3]))])},
-            {tag: "the take is gone", stays: false, answer: answer([
+            {tag: "the take is gone", next: "hero · Round 1, take 1 of 2 · not flagged · not rated", answer: answer([
                 Shapes.candidateRun(run, "open", "2026-12-01T09:00:00Z", files(run, [1, 3]))])},
-            {tag: "the round is signed off", stays: false, answer: answer([first("selected")])},
-            {tag: "another flag", stays: true, answer: heroDetail({2: "reject"}, {2: 1})},
-            {tag: "a take beside it is gone", stays: true, answer: answer([
+            {tag: "the round is signed off", next: "hero", answer: answer([first("selected")])},
+            {tag: "another flag", next: "", answer: heroDetail({2: "reject"}, {2: 1})},
+            {tag: "a take beside it is gone", next: "", answer: answer([
                 Shapes.candidateRun(run, "open", "2026-12-01T09:00:00Z", files(run, [2, 3]))])}
         ]
     }
 
-    function test_it_closes_when_its_take_goes(row) { // spec: APP-112, APP-163
+    function test_the_stacks_take_goes(row) { // spec: APP-112, APP-163
         const t = browse()
         openStack(t)
         openWindow(t)
         keyClick(Qt.Key_Right)
         const zoom = part(t, "pictureView")
-        const after = []
         const was = zoom.path
-        zoom.pathChanged.connect(() => { if (win(t)) after.push(zoom.path) })
         t.panel.detail.reload()
         tryVerify(() => open(t.core, "asset.get").length === 1, 3000)
         t.core.respond(open(t.core, "asset.get")[0].id, row.answer)
-        if (row.stays) {
+        if (row.next === "") {
             wait(60)
             compare([zoom.path, part(t, "pictureLine").text.indexOf("take 2 of") > 0], [was, true])
-        } else {
-            tryVerify(() => !win(t), 3000, "closed")
-            compare(after, [], "no other picture first")
+            return
         }
+        keysDoNothing(t)
+        wait(50)
+        keysDoNothing(t)
+        says(t, gone, nextHint)
+        keyClick(Qt.Key_Right)
+        compare(part(t, "pictureLine").text, row.next)
     }
 
     // Another asset gone, and a reload that still lists the one shown: it stays.
