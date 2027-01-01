@@ -92,6 +92,8 @@ TestCase {
         t.core.respond(open_(t.core, "asset.get")[0].id, rounds(id, recipes))
         tryCompare(t.panel.grid, "currentRunId", runId(1))
         wait(20)
+        // The button goes to its place with it, and the pointer would be left behind.
+        verify(waitForPolish(t.host), "the panel has its layout")
     }
 
     // The answer to the read of the models that is out.
