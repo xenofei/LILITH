@@ -4,8 +4,8 @@
 // The set is made when Survey opens and when the Grid's current round changes; nothing fills in
 // after: a cell leaves when the detail's re-read shows its take rejected (by X here, or by anything
 // else) or gone, never at the key press, and the cells left are laid out again. A line above says what X
-// does, and how many of the round's takes are left ("3 of 4 left"); past nine it says instead "Showing
-// the first 9 of N takes." (N: the round's takes that weren't rejected when the set was made). With none
+// does, and how many are left of the takes the round had when the set was made ("3 of 4 left"); past nine
+// it says instead "Showing the first 9 of N takes." (N: those that weren't rejected then). With none
 // left: "No takes are left in this view." and, quietly, "Press G for the grid."
 //
 // Layout by count: 1 → 1 × 1, 2 → 2 × 1, 3 or 4 → 2 × 2, 5 or 6 → 3 × 2, 7 to 9 → 3 × 3, filling the
@@ -46,18 +46,14 @@ FocusScope {
             ? {run_id: cells.get(activeIndex).run_id, take: cells.get(activeIndex).take} : null
     }
     readonly property int columns: cells.count <= 1 ? 1 : cells.count <= 4 ? 2 : 3
-    // The takes the set's round has, rejected ones too.
-    readonly property int roundCount: {
-        _rev
-        const r = panel ? panel.grid.rounds.find(x => x.run_id === _runId) : null
-        return r ? r.count : 0
-    }
     readonly property int rows: cells.count <= 2 ? 1 : cells.count <= 6 ? 2 : 3
 
     // The set's round (run id and number), and how many of its takes weren't rejected then.
     property string _runId
     property int _round: 0
     property int _total: 0
+    // The takes the round had then, rejected ones too.
+    property int _roundCount: 0
     // Bumped at each settle, so the cells read their words again.
     property int _rev: 0
 
@@ -129,6 +125,7 @@ FocusScope {
         _runId = r ? r.run_id : ""
         _round = r ? r.round : 0
         _total = takes.length
+        _roundCount = r ? r.count : 0
         cells.clear()
         for (const t of takes.slice(0, 9))
             cells.append({run_id: _runId, take: t})
@@ -224,7 +221,7 @@ FocusScope {
             objectName: "surveyLeft"
             anchors.right: parent.right
             visible: root._total <= 9
-            text: visible ? cells.count + " of " + root.roundCount + " left" : ""
+            text: visible ? cells.count + " of " + root._roundCount + " left" : ""
         }
     }
 

@@ -336,6 +336,20 @@ TestCase {
         verify(!find(survey, "surveyLine").visible, "with none left the view says so itself")
     }
 
+    // The view shows the takes there were when it opened, and counts those.
+    function test_takes_that_come_later_arent_counted() { // spec: APP-142
+        const core = makeCore()
+        const panel = makePanel(core)
+        const survey = surveyOn(core, panel, "img_dock", rounds("img_dock", 2))
+        compare(lines(survey)[1], "2 of 2 left")
+        snapshot(core, "img_dock", rounds("img_dock", 4))
+        wait(50)
+        compare(lines(survey)[1], "2 of 2 left")
+        snapshot(core, "img_dock", rounds("img_dock", 4, {1: "reject"}))
+        tryCompare(survey.list, "count", 1)
+        compare(lines(survey)[1], "1 of 2 left")
+    }
+
     function test_layouts_by_count() { // spec: APP-142
         const core = makeCore()
         const panel = makePanel(core)
