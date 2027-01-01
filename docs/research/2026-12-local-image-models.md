@@ -8,7 +8,7 @@
 
 - **Qwen-Image 2.1 Turbo** was kept most often in both rounds. With objects it was ahead of every other model.
 - **FLUX 3 Image Klein** was ahead for places with quick drafts. Drawn large it lost that lead.
-- **Anima Turbo** was level with Qwen for characters. It is the fastest, and its licence allows any use of its pictures.
+- **Anima Turbo** was level with Qwen for characters. It is the fastest, and its licence allows any use of its drafts. For a finished picture, see the upscaler in section 5.
 - **Decision (2027-01-01):** LILITH starts with Anima, and gets Qwen-Image 2.1 Turbo as a second model, with the hint that it is best for objects (IMG-112, IMG-189).
 
 ## 2. How it was done
@@ -69,7 +69,7 @@ Measured on a 16 GB GPU with large system RAM. Times are middle values, for one 
 
 | Model | A draft | A large picture | Card, at most | Licence | Read |
 |---|---|---|---|---|---|
-| Anima Turbo 1.2 | 1.8 s | 15.8 s more for the finish | 12.9 GB | CircleStone Non-Commercial v1.2: the model for non-commercial use only, its pictures for any use ([text](https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md)) | 2026-12-24 |
+| Anima Turbo 1.2 | 1.8 s | 15.8 s more for the finish | 12.9 GB | CircleStone Non-Commercial v1.2: the model for non-commercial use only, its pictures for any use ([text](https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md)). The finish's upscaler, 2x-AnimeSharpV4: CC BY-NC-SA 4.0, non-commercial; it doesn't say whether that covers the pictures ([page](https://huggingface.co/Kim2091/2x-AnimeSharpV4)) | 2026-12-24, the upscaler 2027-01-01 |
 | Qwen-Image 2.1 Turbo | 3.2 s | 21.8 s (10.9 to 42.5) | 15.5 GB | Qwen Research: non-commercial use only, for research and evaluation. It doesn't say whether the pictures may be sold ([text](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE)) | 2027-01-01 |
 | FLUX 3 Image Klein | 3.5 s, for a new idea 8.1 s | 12.7 s | 15.5 GB | FLUX Kommunity: personal use free, commercial use under US$5M of yearly revenue, with duties ([copy](https://huggingface.co/unsloth/flux-3-image-klein-GGUF)) | 2026-12-30 |
 | Krea 2 Turbo | 4.8 s | not drawn | 15.2 GB | Krea 2 community: commercial use under US$1M of yearly revenue, with duties ([text](https://www.krea.ai/krea-2-licensing)) | 2026-12-30 |

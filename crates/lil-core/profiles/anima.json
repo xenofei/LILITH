@@ -78,7 +78,7 @@
     "licence": {
       "name": "CircleStone Labs Non-Commercial License v1.2",
       "url": "https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md",
-      "note": "The model is for non-commercial use only. You may use the pictures you make with it for any purpose, within the licence's other terms.",
+      "note": "The model is for non-commercial use only. You may use the pictures you make with it for any purpose, within the licence's other terms. The finish also enlarges with 2x-AnimeSharpV4, whose licence (CC BY-NC-SA 4.0, read on 2027-01-01) is for non-commercial use; its page doesn't say whether that covers the pictures.",
       "flags": ["non_commercial"],
       "read": "2026-12-24"
     }
