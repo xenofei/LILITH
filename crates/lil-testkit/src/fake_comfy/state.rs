@@ -20,6 +20,14 @@ pub(super) struct Client {
     pub(super) preview_metadata: Arc<AtomicBool>,
 }
 
+/// An output of [`FakeComfy::report_extra_output_in`](super::FakeComfy::report_extra_output_in).
+pub(super) struct ExtraOutput {
+    pub(super) subfolder: String,
+    pub(super) filename: String,
+    /// The fake writes the file first.
+    pub(super) write: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Every prompt this run of the fake knows, in the order accepted.
@@ -46,7 +54,7 @@ pub(super) struct State {
     pub(super) fail_next: VecDeque<(u32, FakeFailure)>,
     pub(super) hold_next: VecDeque<u32>,
     pub(super) on_prompt: Option<PromptHook>,
-    pub(super) extra_outputs: Vec<(String, bool)>,
+    pub(super) extra_outputs: Vec<ExtraOutput>,
     pub(super) refuse_http: bool,
     pub(super) hold_uploads: bool,
     pub(super) hang_http: bool,

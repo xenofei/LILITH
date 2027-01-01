@@ -283,13 +283,17 @@ async fn run(shared: &Shared, job: Job) {
         return;
     }
     let extra = std::mem::take(&mut st.extra_outputs);
-    for (n, (filename, write)) in extra.into_iter().enumerate() {
-        if write {
-            let path = shared.root.join("output").join(&filename);
+    for (n, extra) in extra.into_iter().enumerate() {
+        if extra.write {
+            let dir = shared.root.join("output").join(&extra.subfolder);
+            std::fs::create_dir_all(&dir)
+                .unwrap_or_else(|e| panic!("cannot create {}: {e}", dir.display()));
+            let path = dir.join(&extra.filename);
             std::fs::write(&path, PNG)
                 .unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
         }
-        let image = json!({"filename": filename, "subfolder": "", "type": "output"});
+        let image = json!({"filename": extra.filename, "subfolder": extra.subfolder,
+                           "type": "output"});
         if let Some(p) = st.prompt_mut(&job.id) {
             p.outputs
                 .insert(format!("extra{n}"), json!({"images": [image]}));

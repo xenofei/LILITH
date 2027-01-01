@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::prompt::Prompt;
+use super::state::ExtraOutput;
 use super::{FakeComfy, FakeFailure, FakeRequest, Stall, picture};
 
 impl FakeComfy {
@@ -171,10 +172,18 @@ impl FakeComfy {
     /// `extra<n>`), as a custom save node might; with `write` the fake writes that file into
     /// `<root>\output` first, otherwise it only reports it.
     pub fn report_extra_output(&self, filename: &str, write: bool) {
-        self.shared
-            .lock()
-            .extra_outputs
-            .push((filename.to_string(), write));
+        self.report_extra_output_in("", filename, write);
+    }
+
+    /// [`FakeComfy::report_extra_output`] of a file in `subfolder` of `<root>\output` (with `/`, as
+    /// ComfyUI reports it). `..` leads out of that folder: the file is written there all the same,
+    /// and `/view` never serves it.
+    pub fn report_extra_output_in(&self, subfolder: &str, filename: &str, write: bool) {
+        self.shared.lock().extra_outputs.push(ExtraOutput {
+            subfolder: subfolder.to_string(),
+            filename: filename.to_string(),
+            write,
+        });
     }
 
     /// While on, every HTTP request but the websocket's is answered 503 (ComfyUI busy or
