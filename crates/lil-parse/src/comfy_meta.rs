@@ -8,11 +8,16 @@
 //! [`MAX_NODES`] nodes. A node counts by its `class_type` prefix (Appendix H's "…-class
 //! node"), and the first such node wins, with the graph's keys in order and numeric keys
 //! compared as numbers:
-//! - `seed`: the first `KSampler…` node's `seed`, else its `noise_seed` (a whole number from 0
-//!   to 2^64 - 1, as ComfyUI's samplers take; a negative or fractional one is left out);
-//! - `prompt` and `negative`: the `text` of the first `CLIPTextEncode…` node that that
-//!   sampler's `positive` and `negative` links reach, walking links depth first, each node at
-//!   most once (a visited set, so a cycle ends);
+//! - the sampler is the first `KSampler…` or `SamplerCustom…` node; `KSamplerSelect` only names
+//!   a method and is none;
+//! - `seed`: the sampler's `seed`, else its `noise_seed`, else the `noise_seed` of the node its
+//!   `noise` links to (a whole number from 0 to 2^64 - 1, as ComfyUI's samplers take; a negative
+//!   or fractional one is left out);
+//! - `prompt` and `negative`: the text of the first text node that the sampler's `positive` and
+//!   `negative` links reach, walking links depth first, each node at most once (a visited set, so
+//!   a cycle ends). A sampler with a `guider` has those links there; a guider with one text has
+//!   it as `conditioning`. A text node is a `CLIPTextEncode…` with its `text`, or a
+//!   `TextEncode…` with its `prompt`, whose second output is its `negative_prompt`;
 //! - `model`: the first `CheckpointLoader…` or `UNETLoader…` node's `ckpt_name` or `unet_name`.
 //!
 //! Every string is cut to [`MAX_STRING`] bytes (on a character boundary). A value of the wrong
@@ -83,32 +88,42 @@ pub fn comfy_meta(prompt_json: &str) -> Result<ComfyMeta, MetaError> {
         return Err(MetaError::TooManyNodes);
     }
     let order = ordered_keys(nodes);
-    let first = |prefixes: &[&str]| {
-        order.iter().copied().find(|id| {
-            class_of(nodes, id).is_some_and(|c| prefixes.iter().any(|p| c.starts_with(p)))
-        })
+    let first = |is: fn(&str) -> bool| {
+        order
+            .iter()
+            .copied()
+            .find(|id| class_of(nodes, id).is_some_and(is))
     };
     let mut meta = ComfyMeta::default();
-    if let Some(loader) = first(&["CheckpointLoader", "UNETLoader"]) {
+    if let Some(loader) = first(loads_a_model) {
         let inputs = inputs_of(nodes, loader);
         meta.model = ["ckpt_name", "unet_name"]
             .iter()
             .find_map(|k| inputs.and_then(|i| i.get(*k)).and_then(Value::as_str))
             .map(cut);
     }
-    if let Some(sampler) = first(&["KSampler"]) {
+    if let Some(sampler) = first(samples) {
         let inputs = inputs_of(nodes, sampler);
+        let linked = |key: &str| inputs_of(nodes, &link_target(inputs?.get(key)?)?.0);
         meta.seed = ["seed", "noise_seed"]
             .iter()
-            .find_map(|k| inputs.and_then(|i| i.get(*k)).and_then(whole));
-        meta.prompt = inputs
-            .and_then(|i| i.get("positive"))
-            .and_then(|link| encoded_text(nodes, link));
-        meta.negative = inputs
-            .and_then(|i| i.get("negative"))
-            .and_then(|link| encoded_text(nodes, link));
+            .find_map(|k| inputs.and_then(|i| i.get(*k)).and_then(whole))
+            .or_else(|| linked("noise")?.get("noise_seed").and_then(whole));
+        let guided = linked("guider").or(inputs);
+        let text = |key: &str| encoded_text(nodes, guided?.get(key)?);
+        meta.prompt = text("positive").or_else(|| text("conditioning"));
+        meta.negative = text("negative");
     }
     Ok(meta)
+}
+
+fn loads_a_model(class: &str) -> bool {
+    class.starts_with("CheckpointLoader") || class.starts_with("UNETLoader")
+}
+
+fn samples(class: &str) -> bool {
+    class.starts_with("SamplerCustom")
+        || (class.starts_with("KSampler") && class != "KSamplerSelect")
 }
 
 /// `v` as a seed: a whole number from 0 to `u64::MAX`, read as an unsigned or a non-negative
@@ -156,30 +171,46 @@ fn inputs_of<'a>(nodes: &'a Map<String, Value>, id: &str) -> Option<&'a Map<Stri
     nodes.get(id)?.get("inputs")?.as_object()
 }
 
-/// The node id a link input `["<id>", <index>]` names (an id given as a number too).
-fn link_target(v: &Value) -> Option<String> {
-    let [id, Value::Number(_)] = v.as_array()?.as_slice() else {
+/// The node id and the output a link input `["<id>", <index>]` names (an id given as a number too).
+fn link_target(v: &Value) -> Option<(String, &serde_json::Number)> {
+    let [id, Value::Number(output)] = v.as_array()?.as_slice() else {
         return None;
     };
-    match id {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
+    let id = match id {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    Some((id, output))
+}
+
+/// The input that holds the text a node of `class` gives at `output`; `None` for a node that
+/// encodes no text.
+fn text_input(class: &str, output: &serde_json::Number) -> Option<&'static str> {
+    if class.starts_with("CLIPTextEncode") {
+        Some("text")
+    } else if class.starts_with("TextEncode") {
+        Some(match output.as_u64() {
+            Some(1) => "negative_prompt",
+            _ => "prompt",
+        })
+    } else {
+        None
     }
 }
 
-/// The `text` of the first `CLIPTextEncode…` node `link` reaches, depth first through every
-/// link input (in key order), each node at most once.
+/// The text of the first text node `link` reaches, depth first through every link input (in key
+/// order), each node at most once.
 fn encoded_text(nodes: &Map<String, Value>, link: &Value) -> Option<String> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut todo = vec![link_target(link)?];
-    while let Some(id) = todo.pop() {
+    while let Some((id, output)) = todo.pop() {
         if !visited.insert(id.clone()) || visited.len() > MAX_NODES {
             continue;
         }
-        if class_of(nodes, &id).is_some_and(|c| c.starts_with("CLIPTextEncode")) {
+        if let Some(key) = class_of(nodes, &id).and_then(|c| text_input(c, output)) {
             if let Some(text) = inputs_of(nodes, &id)
-                .and_then(|i| i.get("text"))
+                .and_then(|i| i.get(key))
                 .and_then(Value::as_str)
             {
                 return Some(cut(text));
@@ -190,9 +221,9 @@ fn encoded_text(nodes: &Map<String, Value>, link: &Value) -> Option<String> {
             continue;
         };
         // Pushed in reverse so the first input is walked first.
-        let mut next: Vec<String> = inputs.values().filter_map(link_target).collect();
+        let mut next: Vec<_> = inputs.values().filter_map(link_target).collect();
         next.reverse();
-        todo.extend(next.into_iter().filter(|n| !visited.contains(n)));
+        todo.extend(next.into_iter().filter(|(n, _)| !visited.contains(n)));
     }
     None
 }
@@ -277,6 +308,66 @@ mod tests {
         let cut_text = comfy_meta(&graph.to_string()).unwrap().prompt.unwrap();
         assert!(cut_text.len() <= MAX_STRING && cut_text.len() > MAX_STRING - 2);
         assert!(long.starts_with(&cut_text));
+    }
+
+    /// The graphs of the newer models: the sampler has the noise and the texts behind links, and
+    /// the node that only names the method comes first.
+    #[test] // spec: CORE-179
+    fn a_sampler_with_a_guider_is_read_through_its_links() {
+        let read = |guider: Value, text: Value| {
+            let graph = serde_json::json!({
+                "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "m.safetensors"}},
+                "4": text,
+                "6": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+                "7": guider,
+                "8": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry"}},
+                "100": {"class_type": "EmptyLatentImage", "inputs": {"width": 8, "height": 8}},
+                "101": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["104", 0],
+                        "guider": ["7", 0], "sampler": ["6", 0], "latent_image": ["100", 0]}},
+                "104": {"class_type": "RandomNoise", "inputs": {"noise_seed": 20}},
+            });
+            let meta = comfy_meta(&graph.to_string()).unwrap();
+            assert_eq!(meta.model.as_deref(), Some("m.safetensors"));
+            assert_eq!(meta.seed, Some(20));
+            (meta.prompt, meta.negative)
+        };
+        let both = |negative: Value| {
+            serde_json::json!({"class_type": "CFGGuider", "inputs": {"cfg": 1.0,
+                "model": ["1", 0], "positive": ["4", 0], "negative": negative}})
+        };
+        let some = |s: &str| Some(s.to_string());
+        // One node with both texts, told apart by its outputs.
+        let two = serde_json::json!({"class_type": "TextEncodeQwenImage21", "inputs": {
+            "prompt": "a paper crane", "negative_prompt": "a boat", "resolution": 1024}});
+        assert_eq!(
+            read(both(serde_json::json!(["4", 1])), two.clone()),
+            (some("a paper crane"), some("a boat"))
+        );
+        assert_eq!(
+            read(both(serde_json::json!(["8", 0])), two),
+            (some("a paper crane"), some("blurry"))
+        );
+        let one = serde_json::json!({"class_type": "CLIPTextEncode", "inputs": {"text": "a kite"}});
+        let basic = serde_json::json!({"class_type": "BasicGuider",
+            "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}});
+        assert_eq!(read(basic, one), (some("a kite"), None));
+    }
+
+    #[test] // spec: CORE-179
+    fn a_custom_sampler_has_its_own_seed_and_texts() {
+        let meta = comfy_meta(
+            r#"{"1": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+                "2": {"class_type": "SamplerCustom", "inputs": {"noise_seed": 5, "sampler": ["1", 0],
+                      "positive": ["3", 0], "negative": ["4", 0]}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "a kite"}},
+                "4": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}}}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.seed, Some(5));
+        assert_eq!(
+            (meta.prompt.as_deref(), meta.negative.as_deref()),
+            (Some("a kite"), Some(""))
+        );
     }
 
     #[test] // spec: CORE-179, ARCH-060
