@@ -272,16 +272,17 @@ TestCase {
         const panel = makePanel(core)
         const survey = surveyOn(core, panel, "img_big", rounds("img_big", 11, {2: "reject"}))
         compare(cells(panel), takesOf(r2, [1, 3, 4, 5, 6, 7, 8, 9, 10]), "the first nine that aren't rejected")
-        const more = find(survey, "surveyMore")
+        const more = find(survey, "surveyLine")
         verify(more.visible)
         compare(more.text, "Showing the first 9 of 10 takes.")
         compare(more.textFormat, Text.PlainText)
         compare(findAll(survey, "surveyCell").length, 9)
-        // Nine or fewer: no line.
+        verify(!find(survey, "surveyLeft").visible)
+        // Nine or fewer: what X does, and how many are left.
         showAsset(core, panel, "img_nine", rounds("img_nine", 9), "survey")
         tryVerify(() => !!panel.survey)
         compare(cells(panel).length, 9)
-        verify(!find(panel.survey, "surveyMore").visible)
+        compare(lines(panel.survey), ["Press X to take a picture away. The others get larger.", "9 of 9 left"])
     }
 
     function test_the_set_and_nothing_fills_in() { // spec: APP-142
@@ -289,8 +290,8 @@ TestCase {
         const panel = makePanel(core)
         const survey = surveyOn(core, panel, "img_big", rounds("img_big", 11))
         compare(cells(panel), takesOf(r2, [1, 2, 3, 4, 5, 6, 7, 8, 9]))
-        compare(find(survey, "surveyMore").text, "Showing the first 9 of 11 takes.")
-        compare(survey.list.Accessible.name, "Survey of round 2")
+        compare(find(survey, "surveyLine").text, "Showing the first 9 of 11 takes.")
+        compare(survey.list.Accessible.name, "Narrow down round 2")
         // Take 1 rejected: its cell leaves; take 10 doesn't come in.
         keyClick(Qt.Key_X)
         answerMarks(core)
@@ -303,10 +304,36 @@ TestCase {
         compare(cells(panel).length, 8)
         // The Grid's current round changes: the set is made again.
         panel.grid.choose(r3, 2, false)
-        tryVerify(() => survey.list.Accessible.name === "Survey of round 3", 2000)
+        tryVerify(() => survey.list.Accessible.name === "Narrow down round 3", 2000)
         compare(cells(panel), takesOf(r3, [1, 2]))
         compare(survey.activeTake, {run_id: r3, take: 2}, "the current take is the active cell")
-        verify(!find(survey, "surveyMore").visible)
+        compare(lines(survey)[1], "2 of 2 left")
+    }
+
+    // The two texts above the takes.
+    function lines(survey) {
+        return ["surveyLine", "surveyLeft"].map(n => {
+            const line = find(survey, n)
+            verify(line.visible && line.width >= line.implicitWidth, n + " shows whole")
+            compare(LilShim.accessibleOf(line).name, line.text)
+            return line.text
+        })
+    }
+
+    function test_it_counts_the_takes_left() { // spec: APP-142
+        const core = makeCore()
+        const panel = makePanel(core)
+        const survey = surveyOn(core, panel, "img_dock", rounds("img_dock", 4, {2: "reject"}))
+        compare(lines(survey)[1], "3 of 4 left")
+        keyClick(Qt.Key_X)
+        answerMarks(core)
+        compare(lines(survey)[1], "3 of 4 left", "not before the core has it")
+        snapshot(core, "img_dock", rounds("img_dock", 4, {1: "reject", 2: "reject"}))
+        tryCompare(survey.list, "count", 2)
+        compare(lines(survey)[1], "2 of 4 left")
+        snapshot(core, "img_dock", rounds("img_dock", 4, {1: "reject", 2: "reject", 3: "reject", 4: "reject"}))
+        tryCompare(survey.list, "count", 0)
+        verify(!find(survey, "surveyLine").visible, "with none left the view says so itself")
     }
 
     function test_layouts_by_count() { // spec: APP-142
@@ -383,7 +410,7 @@ TestCase {
         wait(50)
         compare(survey.activeTake, {run_id: r2, take: 3}, "the next cell of the set, over the gap")
         compare(current(panel), [r2, 3], "the Grid's current take follows the active cell")
-        compare(survey.list.Accessible.name, "Survey of round 2")
+        compare(survey.list.Accessible.name, "Narrow down round 2")
     }
 
     function test_shift_x_on_the_last_cell_stays_in_the_round() { // spec: APP-142, APP-143
@@ -397,14 +424,14 @@ TestCase {
         wait(50)
         compare(survey.activeTake, {run_id: r2, take: 4}, "the last cell stays active")
         compare(current(panel), [r2, 4], "the Grid stays in the round")
-        compare(survey.list.Accessible.name, "Survey of round 2")
+        compare(survey.list.Accessible.name, "Narrow down round 2")
         compare(cells(panel), takesOf(r2, [1, 2, 3, 4]), "still there before the re-read")
         answerMarks(core)
         snapshot(core, "img_dock", rounds("img_dock", 4, {4: "reject"}))
         tryCompare(survey.list, "count", 3)
         compare(survey.activeTake, {run_id: r2, take: 3}, "the cell left: the last is active")
         compare(current(panel), [r2, 3])
-        compare(survey.list.Accessible.name, "Survey of round 2", "the same round")
+        compare(survey.list.Accessible.name, "Narrow down round 2", "the same round")
     }
 
     // A take key handled before Survey settles (both already queued while the GUI thread was busy;
@@ -432,7 +459,7 @@ TestCase {
         } finally {
             panel.detail.updated.disconnect(onRead)
         }
-        tryVerify(() => survey.list.Accessible.name === "Survey of round 3", 2000, "the set made again")
+        tryVerify(() => survey.list.Accessible.name === "Narrow down round 3", 2000, "the set made again")
         wait(50)
         compare(markArgs(core).length, 0, "nothing marked: the take then current wasn't in the set shown")
         // Settled: the same key acts on the take shown as active.
@@ -681,7 +708,7 @@ TestCase {
         compare(walk.report(panel), [])
         const list = survey.list
         compare(LilShim.accessibleOf(list).role, Accessible.List)
-        compare(LilShim.accessibleOf(list).name, "Survey of round 2")
+        compare(LilShim.accessibleOf(list).name, "Narrow down round 2")
         const chain = walk.tabChain(panel)
         verify(chain.indexOf(list) >= 0, "Survey is a tab stop")
         const c3 = findAll(list, "surveyCell").find(c => c.take === 3)

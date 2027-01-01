@@ -1,20 +1,23 @@
-// Review's Survey view (APP-142, APP-156; P4c-R14; Appendix J "Review"): the takes of the Grid's
-// current round that aren't rejected, in the round's order, at most nine (APP-142), side by side.
+// Review's Survey view, "Narrow down" in the window (APP-142, APP-156; P4c-R14; Appendix J "Review"):
+// the takes of the Grid's current round that aren't rejected, in the round's order, at most nine
+// (APP-142), side by side.
 // The set is made when Survey opens and when the Grid's current round changes; nothing fills in
 // after: a cell leaves when the detail's re-read shows its take rejected (by X here, or by anything
-// else) or gone, never at the key press, and the cells left are laid out again. Past nine, a line
-// says "Showing the first 9 of N takes." (N: the round's takes that weren't rejected when the set
-// was made). With none left: "No takes are left in this view." and, quietly, "Press G for the grid."
+// else) or gone, never at the key press, and the cells left are laid out again. A line above says what X
+// does, and how many of the round's takes are left ("3 of 4 left"); past nine it says instead "Showing
+// the first 9 of N takes." (N: the round's takes that weren't rejected when the set was made). With none
+// left: "No takes are left in this view." and, quietly, "Press G for the grid."
 //
 // Layout by count: 1 → 1 × 1, 2 → 2 × 1, 3 or 4 → 2 × 2, 5 or 6 → 3 × 2, 7 to 9 → 3 × 3, filling the
 // view. Each cell is a ZoomView at the large sizes (`quality: true`), with no zoom (`interactive:
 // false`) and no tab stop, and under it the take, its flag and its rating as the Grid's cell words
-// them. Survey is one tab stop, a list named "Survey of round N" whose cells are list items named as
+// them. Survey is one tab stop, a list named "Narrow down round N" whose cells are list items named as
 // the Grid's cells, the active one with ", active" after its name. Plain Left and Right move the
 // active cell by one, Up and Down by a row, Home and End to the first and the last (Survey's own
 // keys: it takes every navigation key, modified ones doing nothing, so the GridView's own navigation
-// never moves its current item); a click makes a cell active. The active cell has a
-// ring, in the focus colour while Survey has the keyboard and muted otherwise, as the Grid's cell.
+// never moves its current item); a click makes a cell active, and a double click asks for its picture
+// in the picture window (`openAsked()`). The active cell has a ring, in the focus colour while Survey
+// has the keyboard and muted otherwise, as the Grid's cell.
 //
 // The active cell's take is the Grid's current take: a cell made active makes its take current, so
 // the panel's take keys act on it with `review_view: "survey"`; when the Grid's current take moves
@@ -43,6 +46,12 @@ FocusScope {
             ? {run_id: cells.get(activeIndex).run_id, take: cells.get(activeIndex).take} : null
     }
     readonly property int columns: cells.count <= 1 ? 1 : cells.count <= 4 ? 2 : 3
+    // The takes the set's round has, rejected ones too.
+    readonly property int roundCount: {
+        _rev
+        const r = panel ? panel.grid.rounds.find(x => x.run_id === _runId) : null
+        return r ? r.count : 0
+    }
     readonly property int rows: cells.count <= 2 ? 1 : cells.count <= 6 ? 2 : 3
 
     // The set's round (run id and number), and how many of its takes weren't rejected then.
@@ -53,6 +62,7 @@ FocusScope {
     property int _rev: 0
 
     signal activeGone()
+    signal openAsked()
 
     objectName: "surveyView"
 
@@ -190,15 +200,36 @@ FocusScope {
 
     ListModel { id: cells }
 
-    Text {
-        id: more
-        objectName: "surveyMore"
+    DoubleClick { id: clicks }
+
+    Item {
+        id: top
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
         height: visible ? Theme.fontSize + 8 : 0
-        visible: root._total > 9
-        text: "Showing the first 9 of " + root._total + " takes."
+        visible: cells.count > 0 || root._total > 9
+
+        LineText {
+            objectName: "surveyLine"
+            anchors.left: parent.left
+            anchors.right: left.left
+            anchors.rightMargin: Theme.spacing
+            text: root._total > 9 ? "Showing the first 9 of " + root._total + " takes."
+                                  : "Press X to take a picture away. The others get larger."
+        }
+
+        LineText {
+            id: left
+            objectName: "surveyLeft"
+            anchors.right: parent.right
+            visible: root._total <= 9
+            text: visible ? cells.count + " of " + root.roundCount + " left" : ""
+        }
+    }
+
+    component LineText: Text {
+        height: parent.height
         textFormat: Text.PlainText
         elide: Text.ElideRight
         verticalAlignment: Text.AlignVCenter
@@ -213,7 +244,7 @@ FocusScope {
         objectName: "surveyList"
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: more.bottom
+        anchors.top: top.bottom
         anchors.bottom: parent.bottom
         focus: true
         activeFocusOnTab: true
@@ -228,7 +259,7 @@ FocusScope {
         highlightFollowsCurrentItem: false
 
         Accessible.role: Accessible.List
-        Accessible.name: "Survey of round " + root._round
+        Accessible.name: "Narrow down round " + root._round
 
         Keys.onPressed: event => {
             const navigation = [Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End,
@@ -282,9 +313,11 @@ FocusScope {
                              + (rating > 0 ? "rated " + rating + " of 5" : "not rated") + (active ? ", active" : "")
 
             TapHandler {
-                onTapped: {
+                onTapped: eventPoint => {
                     root.activate(cell.index)
                     list.forceActiveFocus(Qt.MouseFocusReason)
+                    if (clicks.tapped(eventPoint.scenePosition, cell.run_id + "#" + cell.take))
+                        root.openAsked()
                 }
             }
 

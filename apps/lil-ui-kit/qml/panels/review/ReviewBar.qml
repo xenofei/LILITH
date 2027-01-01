@@ -56,7 +56,7 @@ Flow {
             {view: "grid", text: "Grid", what: "All takes"},
             {view: "loupe", text: "Large", what: "One take large"},
             {view: "compare", text: "Compare", what: "Two takes side by side"},
-            {view: "survey", text: "Survey", what: "Several takes, to drop the weaker ones"}
+            {view: "survey", text: "Narrow down", what: "Several takes, to take the weaker ones away"}
         ]
         delegate: BarButton {
             required property var modelData

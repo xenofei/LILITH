@@ -77,7 +77,8 @@ FocusScope {
         zoom.forceActiveFocus(Qt.OtherFocusReason)
     }
 
-    // Another take, by an arrow key, Home or End (above); the filmstrip and the picture window ask it too.
+    // Another take, by an arrow key, Home or End (above); the filmstrip and the picture window ask it
+    // too.
     function move(key) {
         if (!grid || !current)
             return

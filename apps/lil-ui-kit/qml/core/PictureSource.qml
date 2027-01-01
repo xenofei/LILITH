@@ -17,7 +17,8 @@
 //   last         the last picture there was: one taken away for a moment doesn't empty the window
 //   moveAsked(key)      Qt.Key_Left, Key_Right, Key_Home or Key_End, or a press of Previous (Left) or
 //                       Next (Right)
-//   actionAsked(name)   a key of the scope "browser_review" but W, and but Space, which does nothing there
+//   actionAsked(name)   a key of the scope "browser_review" but W, and but Space, which does nothing
+//                       there
 //   leaving(from)       the window had the keyboard and closes: the owner puts it where it was in the
 //                       panel's window, which then becomes the active one. `from` had it last there
 //                       (null when that item has gone)

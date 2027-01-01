@@ -1,15 +1,16 @@
 // The picture window (APP-112, APP-143, APP-156; Appendix J "Large pictures", "The picture window"): an
 // ordinary window with the picture of one panel in a ZoomView, and one line under it. It shows what its
-// `source` (PictureSource) gives it and asks it for what the user wants, so it holds nothing of its own but
-// its place. OpenPicture makes it, and there is one.
+// `source` (PictureSource) gives it and asks it for what the user wants, so it holds nothing of its
+// own but its place. OpenPicture makes it, and there is one.
 //
 // Its place is `picture_window` in browser.json, read as it opens (ShellState.picturePlace moves it into
 // view) and written a moment after it was moved, resized or maximised, and as it closes.
 //
 // Esc, W and the title bar close it. A key for another view, a note or another panel is its source's or
-// the shell's, which bring LILITH's window to the front; this one stays. When a confirmation opens while the
-// user is here, the window it shows in comes to the front, and until it is answered nothing here
-// takes a key or a click, so that neither the confirmation nor a picture gets a key meant for the other.
+// the shell's, which bring LILITH's window to the front; this one stays. When a confirmation opens
+// while the user is here, the window it shows in comes to the front, and until it is answered nothing
+// here takes a key or a click, so that neither the confirmation nor a picture gets a key meant for
+// the other.
 //
 // The picture fills the window at fit, a small one scaled up (ZoomView's `fills`). The next picture not
 // there yet: the one before stays for a moment, fading (ZoomView's `lingerMs`).

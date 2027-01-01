@@ -1374,12 +1374,12 @@ TestCase {
         const w = world({list: [entry(1, "a.png")]})
         start(core, panel, w)
         const hint = panel.toolbar.viewKeyHint
-        compare(hint.text, "G grid · E large · C compare · N survey")
+        compare(hint.text, "G grid · E large · C compare · N narrow down")
         showInbox(core, panel, w, 1)
         compare(hint.text, "P keep · X dismiss")
         compare(LilShim.accessibleOf(hint).name, "Inbox keys: P keep, X dismiss")
         panel.chooseSource("project:sketchbook")
-        compare(hint.text, "G grid · E large · C compare · N survey")
+        compare(hint.text, "G grid · E large · C compare · N narrow down")
     }
 
     // ---- the dialog's window, an emptied list, an unchanged state -------------------------------

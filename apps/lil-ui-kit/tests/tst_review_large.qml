@@ -181,8 +181,8 @@ ReviewCase {
         const bar = t.panel.viewBar
         verify(bar.visible)
         const tips = ["All takes (G)", "One take large (E)", "Two takes side by side (C)",
-                      "Several takes, to drop the weaker ones (N)"]
-        const words = ["Grid", "Large", "Compare", "Survey"]
+                      "Several takes, to take the weaker ones away (N)"]
+        const words = ["Grid", "Large", "Compare", "Narrow down"]
         views.forEach((view, i) => {
             const b = bar.viewButton(view)
             compare([b.text, b.tip, b.enabled], [words[i], tips[i], true])

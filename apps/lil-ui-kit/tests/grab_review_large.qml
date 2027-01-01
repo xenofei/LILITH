@@ -2,8 +2,9 @@
 // for the reviewer, saved in <grab dir> (LIL_GRAB_DIR, else CMake's build/<preset>/grabs): the bar and the
 // Grid at 256, 512 and 96 px (review-large-256.png, -512.png, -96.png) and in a panel 300 px wide
 // (review-large-narrow.png), the Large view (review-large-view.png) and the picture window with a line
-// that the panel says (review-picture-window.png). The pictures are the ones ReviewCase makes. Each grab
-// must have its window's size and not be one flat colour.
+// that the panel says, laid over Review at 1600 x 1000 where it opens (review-picture-window.png;
+// offscreen has no title bar, so a strip with the title stands in for it). The pictures are the ones
+// ReviewCase makes. Each grab must have its window's size and not be one flat colour.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -47,7 +48,7 @@ ReviewCase {
         const t = review()
         mouseMove(t.host.contentItem, 900, 600)
         keyClick(Qt.Key_Right)
-        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_E)
         tryVerify(() => {
             answerThumbs(t.core)
             return !!t.panel.loupe && t.panel.loupe.zoomView.pictureState === "ready"
@@ -56,14 +57,52 @@ ReviewCase {
         save(t.host.contentItem, "review-large-view", 1280, 800)
     }
 
+    // Review behind, the picture window over it.
+    Component {
+        id: bothComponent
+        Window {
+            id: both
+            required property string behind
+            required property string front
+            required property string caption
+            required property rect at
+            readonly property bool ready: a.status === Image.Ready && b.status === Image.Ready
+            visible: true
+            width: 1600
+            height: 1000
+
+            Image { id: a; source: both.behind }
+            Rectangle {
+                x: both.at.x - 1
+                y: both.at.y - 31
+                width: both.at.width + 2
+                height: both.at.height + 32
+                color: Theme.surfaceRaised
+                Text { x: 10; y: 8; text: both.caption; color: Theme.text; font.pixelSize: 12 }
+            }
+            Image { id: b; x: both.at.x; y: both.at.y; source: both.front }
+        }
+    }
+
+    function picked(item, name) {
+        const file = TestFiles.newDir("grab") + "/" + name + ".png"
+        grabImage(item).save(file)
+        return String(TestFiles.fileUrl(file))
+    }
+
     function test_the_picture_window() {
-        const t = review()
+        const t = review("", {width: 1600, height: 1000})
         keyClick(Qt.Key_End)
         openWindow(t)
         ready(t)
         keyClick(Qt.Key_P)
         t.core.respond(open(t.core, "asset.mark")[0].id, Shapes.refusal("store.io", "The round is locked."))
         wait(50)
-        save(win(t).contentItem, "review-picture-window", Screen.width, Screen.height)
+        const w = win(t)
+        const both = createTemporaryObject(bothComponent, tc, {
+            behind: picked(t.host.contentItem, "review"), front: picked(w.contentItem, "picture"), caption: w.title,
+            at: Qt.rect((1600 - w.width) / 2, (1000 - w.height) / 2, w.width, w.height)})
+        tryVerify(() => both.ready, 3000)
+        save(both.contentItem, "review-picture-window", 1600, 1000)
     }
 }

@@ -1,7 +1,8 @@
 // The Asset browser's large pictures (APP-112, APP-143, APP-156; Appendix J "Large pictures"): a double
-// click opens an asset, a take of an open stack or an Inbox item in the picture window; what isn't a double click (slow, with Ctrl or Shift, on the stack button); a first click
-// scrolls nothing until the second can't come; and BrowserPicture, which follows the grid's current
-// tile or the stack's take. Offscreen only: these windows take the keyboard.
+// click opens an asset, a take of an open stack or an Inbox item in the picture window; what isn't a
+// double click (slow, with Ctrl or Shift, on the stack button); a first click scrolls nothing until
+// the second can't come; and BrowserPicture, which follows the grid's current tile or the stack's
+// take. Offscreen only: these windows take the keyboard.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -156,7 +157,8 @@ LargePictureCase {
         compare(t.panel.shell.opened, [])
         compare(t.panel.grid.selectedRefs(), [ref("plain02")], "the first click chose it")
         compare(t.core.calls.slice(calls).filter(c => c.name !== "app/thumbs.request"), [], "nothing is sent")
-        // One click on another tile shows that one there, and a double click brings the window to the front.
+        // One click on another tile shows that one there, and a double click brings the window to the
+        // front.
         const w = win(t)
         t.host.requestActivate()
         tryVerify(() => t.host.active, 2000)
@@ -291,7 +293,8 @@ LargePictureCase {
         closedOnto(t, () => t.panel.grid)
     }
 
-    // ---- the picture window --------------------------------------------------------------------------------
+    // ---- the picture window
+    // --------------------------------------------------------------------------------
 
     function test_w_shows_the_tile_and_the_arrows_move_the_grid() { // spec: APP-112, APP-143
         const t = browse()
@@ -484,7 +487,8 @@ LargePictureCase {
         compare(argsOf(i.core, "inbox.dismiss"), [])
     }
 
-    // Review's views are asked of the shell, which brings them to the front (tst_picture_window_shell.qml).
+    // Review's views are asked of the shell, which brings them to the front
+    // (tst_picture_window_shell.qml).
     function test_a_views_key_data() {
         return [{tag: "E", key: Qt.Key_E, view: "loupe"}, {tag: "C", key: Qt.Key_C, view: "compare"},
                 {tag: "N", key: Qt.Key_N, view: "survey"}]

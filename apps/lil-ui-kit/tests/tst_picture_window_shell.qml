@@ -1,8 +1,9 @@
 // Large pictures in the whole shell (APP-112, APP-065; Appendix J "Large pictures"): a double click in
 // the Asset browser opens the picture window and leaves the browser in front; the one picture window
 // stays when another tab covers its panel, goes over to another panel that opens a picture, sends the
-// keyboard to the shell's window for a view, a note, another panel and a confirmation, and closes with the
-// shell's window. A panel whose picture has the keyboard counts as the panel that has it (DockedPanel).
+// keyboard to the shell's window for a view, a note, another panel and a confirmation, and closes
+// with the shell's window. A panel whose picture has the keyboard counts as the panel that has it
+// (DockedPanel).
 import QtQuick
 import QtTest
 import Lilith.Core

@@ -45,9 +45,9 @@
 // (`startFresh()`) goes to the top. As the view scrolls or the tile size changes it tells the model
 // `visibleRange(first, last, tier, scalePct)`, so only the tiles in view ask for thumbnails.
 //
-// `currentGone()` says that the current tile's asset, or the open stack's current take, has just gone, not
-// by the user's move, and before another is current. `selectionEdited()` says the user changed the selection or the current tile; the panel writes the
-// shell's Selection then.
+// `currentGone()` says that the current tile's asset, or the open stack's current take, has just
+// gone, not by the user's move, and before another is current. `selectionEdited()` says the user
+// changed the selection or the current tile; the panel writes the shell's Selection then.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.Core

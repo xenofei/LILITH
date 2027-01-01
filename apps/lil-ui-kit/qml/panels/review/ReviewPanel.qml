@@ -53,11 +53,12 @@
 //
 // Large pictures (Appendix J "Large pictures"): the bar over the takes (ReviewBar) has the views, the
 // size of the Grid's pictures (`tilePx`, one setting for every asset, kept in browser.json as
-// `review_tile_px`; a picture is never wider than the panel) and "Own window". E and
-// "Large" show the current take large in the panel; Esc there goes back to the Grid. W, a double click on
-// a take of the Grid, Enter there and the button on the take's picture show it in a window of its own
-// (ReviewPicture, PictureWindow), which stays open while another tab covers the panel. While the keyboard is there the panel has no active focus: the Selection's `scope`
-// stays as it was, the line of QA checks stays, and the keyboard is given back when it closes.
+// `review_tile_px`; a picture is never wider than the panel) and "Own window". E and "Large" show the
+// current take large in the panel; Esc there goes back to the Grid. W, a double click on a take of the
+// Grid or of Survey, Enter in the Grid and the button on a take's picture there show it in a window of
+// its own (ReviewPicture, PictureWindow), which stays open while another tab covers the panel. While the
+// keyboard is there the panel has no active focus: the Selection's `scope` stays as it was, the line
+// of QA checks stays, and the keyboard is given back when it closes.
 //
 // Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
 // through the focus chain and never while text is typed. On the current take (RoundGrid): P, X, U
@@ -324,7 +325,8 @@ ScopeKeys {
     property bool _noteSaving: false
     // A showNote waiting for its asset's read: {key, id, focus, workspace}, or null.
     property var _noteAsk: null
-    // A showView's round waiting for its asset's read: {key, run, workspace, asked}, `asked` how many reads the panel asked for it, or null.
+    // A showView's round waiting for its asset's read: {key, run, workspace, asked}, `asked` how many
+    // reads the panel asked for it, or null.
     property var _runAsk: null
 
     scope: "browser_review"
@@ -1516,6 +1518,7 @@ ScopeKeys {
                 active: root.readable && root.shownView === "survey" && root.hasOpenRound
                 sourceComponent: SurveyView {
                     panel: root
+                    onOpenAsked: pictureWindow.open()
                 }
                 onLoaded: {
                     if (root.activeFocus)

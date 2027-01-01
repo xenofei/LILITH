@@ -1,7 +1,8 @@
 // The button on a take's picture in Review's Grid (Appendix J "Large pictures"): opens the take in
-// the picture window. An icon of two corners drawn apart, on a backing that shows over any picture, 28 px to hit. A button
-// to a screen reader (its press action does it) and to the pointer, but no tab stop: the grid is one,
-// and Enter does the same there. The press is its own: the cell under it takes no click from it.
+// the picture window. An icon of two corners drawn apart, on a backing that shows over any picture,
+// 28 px to hit. A button to a screen reader (its press action does it) and to the pointer, but no tab
+// stop: the grid is one, and Enter does the same there. The press is its own: the cell under it takes
+// no click from it.
 import QtQuick
 import Lilith.UiKit
 

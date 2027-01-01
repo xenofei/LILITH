@@ -203,6 +203,8 @@ TestCase {
             answerOpen(core)
             return pictures().length === 7 && pictures().every(p => p.pictureState === "ready")
         }, 5000, "seven pictures show")
+        // No button's tooltip over the line above the takes.
+        mouseMove(host.contentItem, host.width - 2, host.height - 2)
         for (let i = 0; i < 10; ++i) {
             answerOpen(core)
             wait(60)

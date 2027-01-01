@@ -475,6 +475,28 @@ ReviewCase {
         tryVerify(() => t.host.active, 3000, "the keyboard is back in the panel's window")
     }
 
+    // In Large and Compare a double click stays the zoom's.
+    function test_a_double_click_in_narrow_down_opens_it() { // spec: APP-112, APP-142
+        const t = review()
+        show(t, "survey")
+        // At one place in the window: the cells move a little when another take's facts show under them.
+        const cell = t.panel.survey.list.itemAtIndex(2)
+        const at = cell.mapToItem(null, cell.width / 2, cell.height / 2)
+        mouseClick(t.host.contentItem, at.x, at.y)
+        wait(30)
+        verify(!win(t), "one click chooses")
+        mouseClick(t.host.contentItem, at.x, at.y)
+        isOpen(t)
+        shows(t, r2, 3)
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.survey.list)
+        show(t, "loupe")
+        mouseClick(t.panel.loupe.zoomView)
+        mouseClick(t.panel.loupe.zoomView)
+        wait(30)
+        verify(!win(t))
+    }
+
     // In Narrow down X takes the picture away: the window doesn't go on to the next by itself. Shift+X
     // moves on first.
     function test_x_in_narrow_down_data() {

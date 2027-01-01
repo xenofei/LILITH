@@ -1,7 +1,7 @@
-// Where the picture window opens (APP-112; Appendix J "The picture window", "App state"): in the middle of
-// the panel's screen over three quarters of it, then where it was last, as `picture_window` in
-// browser.json says; what moves it is written a moment after, once. The place itself is worked out in
-// lil_qt's picture_window.rs, with its own tests for screens that are gone, smaller or scaled.
+// Where the picture window opens (APP-112; Appendix J "The picture window", "App state"): in the
+// middle of the panel's screen over three quarters of it, then where it was last, as `picture_window`
+// in browser.json says; what moves it is written a moment after, once. The place itself is worked out
+// in lil_qt's picture_window.rs, with its own tests for screens that are gone, smaller or scaled.
 import QtQuick
 import QtTest
 import Lilith.Core

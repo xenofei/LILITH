@@ -860,8 +860,8 @@ Item {
         color: Theme.surfaceRaised
     }
 
-    // The picture before, for a moment (`lingerMs`): fading from the start, so that nobody takes it for the
-    // one that is on its way.
+    // The picture before, for a moment (`lingerMs`): fading from the start, so that nobody takes it
+    // for the one that is on its way.
     Image {
         id: before
         objectName: "zoomBefore"

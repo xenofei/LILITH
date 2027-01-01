@@ -1,15 +1,16 @@
 //! The Asset browser's own state (APP-157, APP-038; P4c-R27, Appendix J "App state"):
 //! `<local dir>\shell\browser.json`, one for every app that shows the panel
 //! ([`crate::shared_state`]),
-//! `{"version": 1, "sources": {"<source key>": {"filters", "sort", "tile_px"}}, "last_source", "loupe", "review_tile_px", "picture_window"}`.
+//! `{"version": 1, "sources": {"<source key>": {"filters", "sort", "tile_px"}}, "last_source",
+//! "loupe", "review_tile_px", "picture_window"}`.
 //!
 //! Each browser source keeps its own filters, sort and thumbnail size; `last_source` is the one
 //! shown last; `loupe` is the Loupe's Speed / Quality setting, owned by the Settings entry, which
 //! writes it alone through [`save_loupe`] (the browser's own write keeps it); `review_tile_px` is
 //! the size of the pictures in Review's grid, which Review writes alone the same way
 //! ([`save_review_tile_px`]); `picture_window` is where the picture window was last
-//! ([`crate::picture_window`]), written alone too ([`save_picture_window`]). A source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`
-//! ([`is_source_key`]).
+//! ([`crate::picture_window`]), written alone too ([`save_picture_window`]). A source key is
+//! `project:<slug>`, `collection:<id>`, `all` or `inbox` ([`is_source_key`]).
 //!
 //! The file is read key by key: a `sources` entry under a key that isn't a source key, or that isn't
 //! the shape (`tile_px` not a size, `filters` not a map), is left out with one logged line, and so

@@ -1,5 +1,5 @@
-// The Asset browser's picture in the picture window (Appendix J "Large pictures"): what PictureWindow shows
-// of the BrowserPanel, and what its keys do there. It holds no picture of its own.
+// The Asset browser's picture in the picture window (Appendix J "Large pictures"): what PictureWindow
+// shows of the BrowserPanel, and what its keys do there. It holds no picture of its own.
 //
 // It shows the grid's current tile, an asset's picture (the one on its row, as quick look starts with) or
 // an Inbox item; with a stack open and read, the stack's current take. The arrow keys, Home and End move
@@ -7,8 +7,8 @@
 // goes to the panel's culling keys, for the asset or item shown alone: nobody sees here what else is
 // selected, and the selection stays as it is. G brings the grid to the front, and so does P in the Inbox,
 // whose dialog opens there; E, C and N bring Review's views. It closes when what it shows goes
-// (AssetGrid's `currentGone`): another tile or take is current then, which nobody chose. At another source
-// or workspace the panel closes it.
+// (AssetGrid's `currentGone`): another tile or take is current then, which nobody chose. At another
+// source or workspace the panel closes it.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -22,8 +22,8 @@ PictureSource {
 
     readonly property var _grid: browser.grid
     readonly property var _stack: browser.takeStack
-    // The stack's current take, null without one; and whether the rows are already those of a re-read that
-    // the stack hasn't followed yet, so that its row is another take's.
+    // The stack's current take, null without one; and whether the rows are already those of a re-read
+    // that the stack hasn't followed yet, so that its row is another take's.
     readonly property var _at: _stack.ready ? _stack.current : null
     readonly property var _take: {
         const t = _at ? browser.detail.takes.get(_at.row) : null

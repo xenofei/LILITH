@@ -55,7 +55,8 @@
 // `view.quick_look` (Space held: QuickLook shows the active item, follows the selection while
 // held, and closes on `released`), `view.window` (W: BrowserPicture), and the culling keys
 // (below, "the culling keys and the context menu"). The grid's own keys are AssetGrid's. A double click
-// on an asset, a take of an open stack or an Inbox item does as W; E shows the asset in Review's Large view.
+// on an asset, a take of an open stack or an Inbox item does as W; E shows the asset in Review's
+// Large view.
 //
 // Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
 // `source`, then `selectionChanged()`) whenever the grid's selection changes, and when the source
@@ -879,8 +880,8 @@ ScopeKeys {
     }
 
     // `ref`: the one asset or Inbox item the key acts on, for a picture shown outside the grid; without
-    // it, 0 to 9, B and the Inbox's X act on the selection, and E, C and N on the current tile. P, X and U
-    // act on the open stack's take, and the Inbox's P on the current item, either way.
+    // it, 0 to 9, B and the Inbox's X act on the selection, and E, C and N on the current tile. P, X
+    // and U act on the open stack's take, and the Inbox's P on the current item, either way.
     function _cullKey(name, ref) {
         if (source === "")
             return
