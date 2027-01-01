@@ -5,8 +5,7 @@
 //!   by the auto-pause and the notifications' quiet mode. `QUNS_RUNNING_D3D_FULL_SCREEN`,
 //!   `QUNS_BUSY` and `QUNS_PRESENTATION_MODE` are fullscreen at once; leaving counts after
 //!   [`LEAVE_AFTER_POLLS`] polls in a row that aren't (a failed call isn't fullscreen), so an
-//!   alt-tab doesn't flap the queue. With a connected app's window in front a poll isn't
-//!   fullscreen: a picture that LILITH shows over the whole screen is no game. Each change is published on [`TOPIC`] as
+//!   alt-tab doesn't flap the queue. Each change is published on [`TOPIC`] as
 //!   `{kind: "fullscreen", on}`. The same task checks for a sleep every [`SLEEP_CHECK_EVERY`]
 //!   (below).
 //! - [`DesktopSettingsStore`]: the desktop settings, read from `suite.toml` at start (a hand
@@ -96,8 +95,6 @@ pub struct DesktopWatch {
     desktop: Arc<dyn Desktop>,
     clock: Arc<dyn Clock>,
     events: Arc<EventBus>,
-    /// The connected apps, whose own full-screen window is no game.
-    apps: Arc<UiApps>,
     fullscreen: watch::Sender<bool>,
     sleep: Mutex<SleepLog>,
     /// Ends the poll task when the watch is dropped.
@@ -131,14 +128,12 @@ impl DesktopWatch {
         clock: Arc<dyn Clock>,
         every: Duration,
         events: Arc<EventBus>,
-        apps: Arc<UiApps>,
     ) -> Arc<DesktopWatch> {
         let slept_seen = clock.slept();
         let me = Arc::new(DesktopWatch {
             desktop,
             clock,
             events,
-            apps,
             fullscreen: watch::Sender::new(false),
             sleep: Mutex::new(SleepLog {
                 suspended_at: None,
@@ -184,13 +179,12 @@ impl DesktopWatch {
             .is_some_and(|pid| pids.contains(&pid))
     }
 
-    /// One poll; `out` counts the polls in a row that weren't fullscreen. A suite window in front
-    /// isn't, even one that fills the screen.
+    /// One poll; `out` counts the polls in a row that weren't fullscreen.
     fn poll(&self, out: &mut u32) {
         let full = matches!(
             self.desktop.fullscreen(),
             Fullscreen::D3d | Fullscreen::Busy | Fullscreen::Presentation
-        ) && !self.foreground_is_one_of(&self.apps.pids());
+        );
         let was = *self.fullscreen.borrow();
         let on = if full {
             *out = 0;
