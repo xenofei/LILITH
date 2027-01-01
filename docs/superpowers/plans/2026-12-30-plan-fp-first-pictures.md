@@ -68,9 +68,10 @@ Nothing below starts before a yes. The other tasks don't wait for it.
 - **PFP-R21** Qwen's adapter draws the graph that was compared: its own text node, its own schedule as numbers, one guider. It leaves out the cache node, whose settings there are what ComfyUI does without it. The schedule is the profile's data, so the recipe holds it.
 - **PFP-R22** Qwen has no finish. The comparison's finish is Anima's: it loads another model and lost part of the objects that were good as drafts. Its profile offers the large sizes instead. The panel keeps the shape of the picture when the model changes: a size from the old model's list becomes the new model's size of that shape, and a size typed by hand is only corrected.
 - **PFP-R23** (owner decision 2027-01-01: Review shows its pictures larger, and a click opens one) What Review could do with keys alone gets buttons. A click still chooses a take, since the keys act on the chosen one; the double click, Enter and the button on the picture open it.
-- **PFP-R24** Full screen is a window that borrows everything: the picture from the panel's current take, the zoom from `ZoomView`, the keys from the panel's own handler. So a flag set there is the same call as in the panel, and nothing can differ between the two.
+- **PFP-R24** The picture window borrows everything: the picture from the panel's current one, the zoom from `ZoomView`, the keys from the panel's own handler. So a flag set there is the same call as in the panel, and nothing can differ between the two.
 - **PFP-R25** The size of Review's pictures is one setting, not one for each asset: an asset is open for minutes, a screen stays. 256 is the default, since a draft of 832 × 1216 can't be judged at 160.
-- **PFP-R26** (after the last review) In full screen a key acts on the picture shown alone. In the Asset browser's grid the keys act on the selection, which one sees there; under a full-screen window nobody sees it. The selection itself stays as it is until an arrow key moves on.
+- **PFP-R26** (after the last review) In the picture window a key acts on the picture shown alone. In the Asset browser's grid the keys act on the selection, which one sees there; whoever looks at the picture window doesn't see it. The selection itself stays as it is until an arrow key moves on.
+- **PFP-R27** (owner decision 2027-01-01, after trying full screen: not the whole screen, but a window of its own on a double click) An ordinary window instead, and a double click opens it, also in the Asset browser. Full screen goes with its key `F` (now `W`), and with the core's rule that a suite window which fills the screen is no game: a maximised window was never one. One window, which follows the panel, so that going through many pictures leaves no pile of windows.
 
 ## Order of work
 
@@ -427,15 +428,14 @@ pub fn finish_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>, picture:
 
 ### Task 16: Large pictures
 
-(owner decision 2027-01-01, after the first try of the panel) The spec says what is built: APP-112, APP-143, Appendix J "Large pictures", "App state" and "Shortcut map", Appendix G "Fullscreen" (PFP-R23 to PFP-R25).
+(owner decision 2027-01-01, after the first try of the panel) The spec says what is built: APP-112, APP-143, Appendix J "Large pictures" and "App state", the shortcut map (PFP-R23 to PFP-R27).
 
-**Files:** in `apps/lil-ui-kit/qml`: create `panels/review/ReviewBar.qml` and `core/FullScreenPicture.qml`; change `panels/review/{ReviewPanel,RoundGrid,TakeCell,LoupeView}.qml`, `panels/browser/{BrowserPanel,BrowserToolbar,AssetGrid,AssetTile,TakeStack}.qml`, `panels/settings/LoupeQuality.qml`; `crates/lil-qt/src/{browser_state,shortcuts}.rs` and `qt/layout.rs`; `crates/lil-core/src/desktop.rs` and where it is wired; their tests.
+**Files:** in `apps/lil-ui-kit/qml`: create `panels/review/ReviewBar.qml` and `core/PictureWindow.qml`; change `panels/review/{ReviewPanel,RoundGrid,TakeCell,LoupeView}.qml`, `panels/browser/{BrowserPanel,BrowserToolbar,AssetGrid,AssetTile,TakeStack}.qml`, `panels/settings/LoupeQuality.qml`; `crates/lil-qt/src/{browser_state,shortcuts}.rs` and `qt/layout.rs`; their tests.
 
-- [ ] Review's bar with the four views, the size of the pictures (kept) and "Full screen".
-- [ ] A take opens large with a double click, Enter and the button on its picture; Esc goes back.
+- [ ] Review's bar with the four views, the size of the pictures (kept) and "Own window".
+- [ ] A picture opens in a window of its own with a double click, Enter, `W` and the button on it; Large and `E` show it large in the panel.
 - [ ] The Asset browser opens an asset, a take of a stack and an Inbox item with a double click.
-- [ ] Full screen from the grid, the Large view and the Asset browser, with the keys of the panel that opened it.
-- [ ] A suite window that fills the screen doesn't count as a game: neither the auto-pause nor the quiet mode starts.
+- [ ] The window keeps its place and size, follows the panel, and has the keys of the panel that opened it, which act on the picture shown.
 
 ### Task 15: The whole way, once for real
 
