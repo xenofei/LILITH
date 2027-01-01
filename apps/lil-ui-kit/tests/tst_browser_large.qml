@@ -1,8 +1,7 @@
 // The Asset browser's large pictures (APP-112, APP-143, APP-156; Appendix J "Large pictures"): a double
-// click opens an asset, or a take of an open stack, in Review's Large view, and an Inbox item full
-// screen; what isn't a double click (slow, with Ctrl or Shift, on the stack button); a first click
+// click opens an asset, a take of an open stack or an Inbox item in the picture window; what isn't a double click (slow, with Ctrl or Shift, on the stack button); a first click
 // scrolls nothing until the second can't come; and BrowserPicture, which follows the grid's current
-// tile or the stack's take. Offscreen only: these windows fill a screen.
+// tile or the stack's take. Offscreen only: these windows take the keyboard.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -147,16 +146,27 @@ LargePictureCase {
 
     // ---- the double click -------------------------------------------------------------------------
 
-    function test_a_double_click_opens_the_asset_large() { // spec: APP-112, APP-147
+    // The browser stays in front: no other panel is asked for.
+    function test_a_double_click_opens_the_asset_in_its_window() { // spec: APP-112, APP-147
         const t = browse()
         const calls = t.core.calls.length
         doubleClick(tile(t, 2))
-        compare(t.panel.shell.opened, [{id: "review", method: "showView", arg: {ref: ref("plain02"), view: "loupe"}, focus: true}])
+        isOpen(t)
+        shows(t, assetPath("plain02"), "plain02")
+        compare(t.panel.shell.opened, [])
         compare(t.panel.grid.selectedRefs(), [ref("plain02")], "the first click chose it")
         compare(t.core.calls.slice(calls).filter(c => c.name !== "app/thumbs.request"), [], "nothing is sent")
-        // A third click is a first one again.
-        click(tile(t, 2))
-        compare(t.panel.shell.opened.length, 1)
+        // One click on another tile shows that one there, and a double click brings the window to the front.
+        const w = win(t)
+        t.host.requestActivate()
+        tryVerify(() => t.host.active, 2000)
+        click(tile(t, 4))
+        shows(t, assetPath("plain04"), "plain04")
+        wait(50)
+        verify(!w.active, "a click takes no keyboard")
+        click(tile(t, 4))
+        isOpen(t)
+        compare(win(t), w)
     }
 
     function test_what_is_no_double_click_data() {
@@ -173,7 +183,8 @@ LargePictureCase {
     function test_what_is_no_double_click(row) { // spec: APP-147
         const t = browse()
         row.by(t)
-        compare(t.panel.shell.opened, [])
+        wait(30)
+        verify(!win(t))
         compare(t.panel.grid.selectedRefs(), row.selected.map(ref))
     }
 
@@ -185,7 +196,7 @@ LargePictureCase {
         click(hero)
         mouseClick(hero, b.x + b.width / 2, b.y + b.height / 2)
         compare(t.panel.grid.expandedRef, ref("hero"), "the stack opened")
-        compare(t.panel.shell.opened, [])
+        verify(!win(t))
     }
 
     // The tile under the pointer stays there for the second click; then it is scrolled into view.
@@ -200,7 +211,10 @@ LargePictureCase {
         wait(50)
         compare(g.contentY, 0, "it hasn't moved")
         mouseClick(cut, 60, 20)
-        compare(t.panel.shell.opened.map(o => o.arg.ref), [g.refAt(row)])
+        isOpen(t)
+        compare(g.currentRef, g.refAt(row))
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => g)
         // One click alone: in view once no second one can come.
         slowly()
         g.contentY = 0
@@ -252,14 +266,17 @@ LargePictureCase {
         openStack(t)
         const calls = t.core.calls.length
         doubleClick(t.panel.takeStack.itemForTake(3))
-        compare(t.panel.shell.opened, [{id: "review", method: "showView", focus: true,
-                                        arg: {ref: ref("hero"), view: "loupe", run: run, take: 3}}])
+        isOpen(t)
+        compare(part(t, "pictureLine").text, "hero · Round 1, take 3 of 3 · not flagged · not rated")
         compare(t.panel.takeStack.currentTake, 3)
         compare(t.core.calls.slice(calls).filter(c => c.name !== "app/thumbs.request"), [], "nothing is sent")
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.grid)
         doubleClick(t.panel.takeStack.itemForTake(1), Qt.ControlModifier)
         click(t.panel.takeStack.itemForTake(1))
         click(t.panel.takeStack.itemForTake(2))
-        compare(t.panel.shell.opened.length, 1, "with Ctrl, and on two takes, it is two clicks")
+        wait(30)
+        verify(!win(t), "with Ctrl, and on two takes, it is two clicks")
     }
 
     function test_a_double_click_opens_an_inbox_item_in_its_window() { // spec: APP-112, CORE-179

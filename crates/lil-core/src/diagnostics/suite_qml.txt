@@ -168,7 +168,6 @@ apps/lil-ui-kit/qml/panels/review/AutoPickBanner.qml
 apps/lil-ui-kit/qml/panels/review/CompareView.qml
 apps/lil-ui-kit/qml/panels/review/Filmstrip.qml
 apps/lil-ui-kit/qml/panels/review/FinishButton.qml
-apps/lil-ui-kit/qml/panels/review/LargeButton.qml
 apps/lil-ui-kit/qml/panels/review/LoupeView.qml
 apps/lil-ui-kit/qml/panels/review/NoteEditor.qml
 apps/lil-ui-kit/qml/panels/review/PlainToolTip.qml
@@ -184,6 +183,7 @@ apps/lil-ui-kit/qml/panels/review/SignoffBar.qml
 apps/lil-ui-kit/qml/panels/review/SurveyView.qml
 apps/lil-ui-kit/qml/panels/review/TakeCell.qml
 apps/lil-ui-kit/qml/panels/review/TakeRoles.js
+apps/lil-ui-kit/qml/panels/review/WindowButton.qml
 apps/lil-ui-kit/qml/panels/settings/DesktopToggles.qml
 apps/lil-ui-kit/qml/panels/settings/LoupeQuality.qml
 apps/lil-ui-kit/qml/panels/settings/NotificationSetup.qml

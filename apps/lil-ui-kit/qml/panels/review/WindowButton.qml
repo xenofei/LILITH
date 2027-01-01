@@ -1,5 +1,5 @@
-// The button on a take's picture in Review's Grid (Appendix J "Large pictures"): opens the take large.
-// An icon of two corners drawn apart, on a backing that shows over any picture, 28 px to hit. A button
+// The button on a take's picture in Review's Grid (Appendix J "Large pictures"): opens the take in
+// the picture window. An icon of two corners drawn apart, on a backing that shows over any picture, 28 px to hit. A button
 // to a screen reader (its press action does it) and to the pointer, but no tab stop: the grid is one,
 // and Enter does the same there. The press is its own: the cell under it takes no click from it.
 import QtQuick
@@ -12,7 +12,7 @@ Rectangle {
 
     signal clicked()
 
-    objectName: "showLarge"
+    objectName: "openInWindow"
     width: 28
     height: 28
     radius: Theme.radius
@@ -21,7 +21,7 @@ Rectangle {
     border.color: area.containsMouse ? Theme.accent : Theme.textMuted
 
     Accessible.role: Accessible.Button
-    Accessible.name: "Show large"
+    Accessible.name: "Open in its own window"
     Accessible.onPressAction: clicked()
 
     MouseArea {
@@ -36,7 +36,7 @@ Rectangle {
         active: area.containsMouse
         sourceComponent: PlainToolTip {
             visible: true
-            text: "Show large (Enter)"
+            text: "Open in its own window (Enter)"
         }
     }
 

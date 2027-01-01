@@ -19,8 +19,8 @@
 // Mouse: a click selects the tile alone, Ctrl+click adds or removes it, Shift+click selects the
 // range from the anchor; a click on a tile's stack button opens or closes its stack; a click on a
 // take makes it current, and a click elsewhere on the open stack (its round label) or on another
-// tile closes it. A double click (two plain clicks; DoubleClick) on a tile says `openAsked()` and one on
-// a take `takeOpenAsked()`: the first click has made it current, and what it cut off is scrolled into
+// tile closes it. A double click (two plain clicks; DoubleClick) on a tile or a take says
+// `openAsked()`: the first click has made it current, and what it cut off is scrolled into
 // view only when no second click can come (or at the next key), so that it stays under the pointer. A
 // left-button mouse drag on a tile, past the platform's drag distance, drags that
 // tile's asset out (`tileDragged`; the panel's CopyOut does the rest): a tile not selected is
@@ -119,7 +119,6 @@ GridView {
     signal takeDragged()
     // A double click on the current tile, or on the open stack's current take.
     signal openAsked()
-    signal takeOpenAsked()
 
     cellWidth: tilePx + 2 * Theme.spacing
     cellHeight: tilePx + 2 * Theme.spacing + 2 * Theme.fontSize + 10
@@ -433,7 +432,7 @@ GridView {
         const second = _isDouble(at, expandedRef + "#" + index, modifiers)
         stack.currentIndex = index
         if (second)
-            takeOpenAsked()
+            openAsked()
     }
 
     // A tile's right click: `pos` in the tile's coordinates.

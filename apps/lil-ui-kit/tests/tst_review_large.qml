@@ -1,7 +1,8 @@
 // Large pictures in Review (APP-112, APP-143, APP-038; Appendix J "Large pictures"): the bar over the
 // takes (the four views, the size, the picture window), the size of the grid's pictures kept in
-// browser.json, and the ways into the Large view (double click, Enter, the button on the picture,
-// the bar) and out of it (Esc). The picture window itself is in tst_picture_window.qml.
+// browser.json, the ways into the picture window (double click, Enter, the button on the
+// picture) and into the Large view (the bar), and out of that (Esc). The picture window itself is in
+// tst_picture_window.qml.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -13,24 +14,24 @@ ReviewCase {
     id: tc
     name: "ReviewLarge"
 
-    function isLarge(t, runId, take) {
-        tryCompare(t.panel, "shownView", "loupe")
-        tryVerify(() => !!t.panel.loupe && t.panel.loupe.zoomView.activeFocus, 2000, "the large picture has the keyboard")
+    function inItsWindow(t, runId, take) {
+        isOpen(t)
+        compare(t.panel.shownView, "grid", "the panel keeps its view")
         compare(current(t), [runId, take])
-        tryCompare(t.panel.loupe.zoomView, "path", takePath(runId, take))
+        tryCompare(part(t, "pictureView"), "path", takePath(runId, take))
         compare(argsOf(t.core, "asset.mark").length, 0, "nothing is sent")
     }
 
-    // ---- into the Large view --------------------------------------------------------------------
+    // ---- into the picture window ----------------------------------------------------------------
 
-    function test_a_double_click_opens_the_take_large() { // spec: APP-112
+    function test_a_double_click_opens_the_take_in_its_window() { // spec: APP-112
         const t = review()
         const p = picture(t, r2, 3)
         mouseClick(p)
         compare(current(t), [r2, 3])
-        compare(t.panel.shownView, "grid", "one click chooses")
+        verify(!win(t), "one click chooses")
         mouseClick(p)
-        isLarge(t, r2, 3)
+        inItsWindow(t, r2, 3)
     }
 
     function test_a_slow_second_click_is_two_clicks() { // spec: APP-112
@@ -40,13 +41,13 @@ ReviewCase {
         wait(Qt.styleHints.mouseDoubleClickInterval + 100)
         mouseClick(p)
         wait(50)
-        compare(t.panel.shownView, "grid")
+        verify(!win(t))
         compare(current(t), [r2, 3])
         // Nor are two quick clicks on two takes.
         mouseClick(picture(t, r2, 1))
         mouseClick(picture(t, r2, 2))
         wait(50)
-        compare(t.panel.shownView, "grid")
+        verify(!win(t))
         compare(current(t), [r2, 2])
     }
 
@@ -59,7 +60,7 @@ ReviewCase {
         verify(y < t.panel.grid.height - 12 && y + p.height > t.panel.grid.height, "take 3 is cut off at the bottom")
         mouseClick(p, 20, 6)
         mouseClick(p, 20, 6)
-        isLarge(t, r2, 3)
+        inItsWindow(t, r2, 3)
     }
 
     // Scrolled away from in the time a second click has: it isn't scrolled back.
@@ -87,13 +88,13 @@ ReviewCase {
         const t = review()
         keyClick(Qt.Key_Right)
         keyClick(row.key)
-        isLarge(t, r2, 2)
+        inItsWindow(t, r2, 2)
     }
 
     function test_the_button_on_the_picture() { // spec: APP-112, APP-156
         const t = review()
         mouseMove(t.host.contentItem, 1, 1)
-        const button = (run, take) => find(picture(t, run, take), "showLarge")
+        const button = (run, take) => find(picture(t, run, take), "openInWindow")
         tryVerify(() => button(r2, 1).visible, 2000, "on the chosen take")
         verify(!button(r2, 3).visible, "on no other take")
         mouseMove(picture(t, r2, 3), 100, 100)
@@ -104,15 +105,16 @@ ReviewCase {
         const flag = find(picture(t, r2, 3), "takeFlag")
         verify(flag.visible && at.x >= flag.x + flag.width, "beside the Pick badge")
         const a = LilShim.accessibleOf(b)
-        compare([a.role, a.name], [Accessible.Button, "Show large"])
+        compare([a.role, a.name], [Accessible.Button, "Open in its own window"])
         verify(!b.activeFocusOnTab, "the grid stays one tab stop")
         mouseClick(b)
-        isLarge(t, r2, 3)
-        // A screen reader's press does the same.
+        inItsWindow(t, r2, 3)
+        // A screen reader's press does the same, on a take that wasn't the chosen one.
         keyClick(Qt.Key_Escape)
-        tryVerify(() => t.panel.grid.activeFocus, 2000)
+        closedOnto(t, () => t.panel.grid)
         verify(TestInput.accessiblePress(button(r3, 1)))
-        isLarge(t, r3, 1)
+        compare(win(t).title, "t1.png — LILITH")
+        inItsWindow(t, r3, 1)
     }
 
     // ---- and back -------------------------------------------------------------------------------
@@ -192,7 +194,7 @@ ReviewCase {
             tryVerify(() => shown.activeFocus, 2000, view + " has the keyboard")
         })
         compare([bar.windowButton.text, bar.windowButton.tip], ["Own window", "The picture in a window of its own (W)"])
-        compare(walk.report(t.panel, item => item.objectName === "showLarge"), [])
+        compare(walk.report(t.panel, item => item.objectName === "openInWindow"), [])
         // The size is the grid's.
         verify(!bar.sizeSlider.visible)
         show(t, "grid")
@@ -292,26 +294,5 @@ ReviewCase {
         // The setting stays; a wider panel shows it.
         t.host.width = 900
         tryCompare(t.panel.grid, "picturePx", 512)
-    }
-
-    // ---- opened at a take -----------------------------------------------------------------------
-
-    function test_showView_opens_at_a_take() { // spec: APP-112, APP-147
-        const t = makePanel()
-        t.panel.showView({ref: ref("img_dock"), view: "loupe", run: r3, take: 2}, true)
-        answerRead(t, twoRounds("img_dock"))
-        tryCompare(t.panel.grid, "currentRunId", r3)
-        settle(t)
-        isLarge(t, r3, 2)
-        // The asset shown already: at once, in the view asked.
-        t.panel.showView({ref: ref("img_dock"), view: "grid", run: r2, take: 4}, true)
-        tryVerify(() => String(current(t)) === String([r2, 4]), 2000)
-        compare(t.panel.shownView, "grid")
-        // One the round doesn't hold is read for twice more, then said.
-        t.panel.showView({ref: ref("img_dock"), view: "grid", run: r2, take: 9}, true)
-        answerRead(t, twoRounds("img_dock"))
-        answerRead(t, twoRounds("img_dock"))
-        tryCompare(t.panel.message, "text", "That take isn't open any more.")
-        compare(current(t), [r2, 4])
     }
 }

@@ -1,5 +1,5 @@
 // Large pictures in the whole shell (APP-112, APP-065; Appendix J "Large pictures"): a double click in
-// the Asset browser brings Review forward with the keyboard in its Large view; the one picture window
+// the Asset browser opens the picture window and leaves the browser in front; the one picture window
 // stays when another tab covers its panel, goes over to another panel that opens a picture, sends the
 // keyboard to the shell's window for a view, a note, another panel and a confirmation, and closes with the
 // shell's window. A panel whose picture has the keyboard counts as the panel that has it (DockedPanel).
@@ -69,17 +69,16 @@ LargePictureCase {
         return {core: core, host: shell, panel: panel}
     }
 
-    function test_a_double_click_brings_review_forward() { // spec: APP-112, APP-147
+    function test_a_double_click_leaves_the_browser_in_front() { // spec: APP-112, APP-147
         const t = browse()
         const tile = t.panel.grid.itemAtIndex(0)
         mouseClick(tile, 60, 90)
         mouseClick(tile, 60, 90)
-        const review = t.host.docks.review.content
-        tryVerify(() => {
-            answerAll()
-            return review.visible && review.loupe && review.loupe.activeFocus
-        }, 5000, "Review's Large view has the keyboard")
-        compare(review.detail.assetRef, ref("img_dock"))
+        isOpen(t)
+        wait(50)
+        verify(t.panel.visible && !t.host.docks.review.content.visible)
+        keyClick(Qt.Key_Escape)
+        closedOnto(t, () => t.panel.grid)
     }
 
     function test_nothing_without_the_focus_covers_it() { // spec: APP-065, APP-112

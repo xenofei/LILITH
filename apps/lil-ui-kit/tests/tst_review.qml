@@ -2177,7 +2177,7 @@ TestCase {
         core.emit("asset:" + ref("img_dock"), "snapshot", JSON.parse(JSON.stringify(answer.structured)))
         tryVerify(() => headings(panel).length === 2, 2000, "two open rounds: " + headings(panel))
         // The button on a take's picture is no tab stop (the grid is one, and Enter does the same).
-        compare(walk.report(panel, item => item.objectName === "showLarge"), [])
+        compare(walk.report(panel, item => item.objectName === "openInWindow"), [])
         verify(walk.interactiveCount(panel) >= 6, "the walk saw the controls")
         compare(panel.grid.Accessible.name.indexOf("Takes"), 0)
     }

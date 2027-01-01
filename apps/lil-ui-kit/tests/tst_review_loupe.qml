@@ -993,7 +993,7 @@ TestCase {
             answerThumbs(core)
             return pic.pictureState === "ready"
         }, 5000, "its picture shows")
-        compare(walk.report(panel, item => item.objectName === "showLarge"
+        compare(walk.report(panel, item => item.objectName === "openInWindow"
                                             || (item.objectName === "zoomPointer" && !item.parent.activeFocusOnTab)), [])
         compare(LilShim.accessibleOf(pic).name, "t1.png, fit")
         keyRelease(Qt.Key_Space)

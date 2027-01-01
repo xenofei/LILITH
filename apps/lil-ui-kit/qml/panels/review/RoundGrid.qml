@@ -27,8 +27,8 @@
 // when the user scrolls before that.
 //
 // `currentGone()`: a re-read no longer has the current take (it says so before another is current).
-// `openAsked()`: the current take should open large: a double click on its cell, Enter, or the button on
-// its picture (LargeButton).
+// `openAsked()`: the current take should open in the picture window: a double click on its cell, Enter,
+// or the button on its picture (WindowButton).
 // `currentQaText` is the current take's QA checks ("seams: fail; size: pass", plain; the first 50,
 // then "and N more"), for the panel's QA line.
 //

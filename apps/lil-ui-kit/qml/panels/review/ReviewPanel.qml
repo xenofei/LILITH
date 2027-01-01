@@ -15,7 +15,7 @@
 // "loupe", "compare", "survey"]; each view but the grid is a Loader in the middle Item, made only
 // while `shownView` names it and there is something to show, and `_takeKeyboard()` gives it the
 // keyboard (also after Sign off or Override, pressed from the keyboard, turns off).
-//   showView({ref, view, run?, take?}, focus) sets the asset (when `ref` names one) and stores `view`;
+//   showView({ref, view, run?}, focus) sets the asset (when `ref` names one) and stores `view`;
 //                                  any other `view` changes nothing (a warning says so). With `focus` the
 //                                  panel takes the keyboard (the view's own item, once it shows).
 //                                  As the Asset browser's setFilter. It ends versions mode. With
@@ -23,9 +23,7 @@
 //                                  its heading, its first take current, once the asset's read holds
 //                                  it. A round recorded a moment ago may come with a later read, so
 //                                  the panel reads twice more; then it says that the round isn't
-//                                  open. With `take` (a number) too, that take of the round is the
-//                                  current one, in whichever view, waited for alike. The request is
-//                                  dropped as a compareVersions one is.
+//                                  open. The request is dropped as a compareVersions one is.
 //   compareVersions(arg, focus)    the Inspector's Compare of two sealed versions: `arg` is {ref:
 //                                  the asset's ref, versions: [first, second]}. It shows that asset
 //                                  when another is shown (compared without `@version` and `#…`),
@@ -55,10 +53,10 @@
 //
 // Large pictures (Appendix J "Large pictures"): the bar over the takes (ReviewBar) has the views, the
 // size of the Grid's pictures (`tilePx`, one setting for every asset, kept in browser.json as
-// `review_tile_px`; a picture is never wider than the panel) and "Own window". A double click on a
-// take, Enter, or the button on its picture shows it large; Esc there goes back to the Grid. W shows
-// the picture in a window of its own (ReviewPicture, PictureWindow), which stays open while another tab
-// covers the panel. While the keyboard is there the panel has no active focus: the Selection's `scope`
+// `review_tile_px`; a picture is never wider than the panel) and "Own window". E and
+// "Large" show the current take large in the panel; Esc there goes back to the Grid. W, a double click on
+// a take of the Grid, Enter there and the button on the take's picture show it in a window of its own
+// (ReviewPicture, PictureWindow), which stays open while another tab covers the panel. While the keyboard is there the panel has no active focus: the Selection's `scope`
 // stays as it was, the line of QA checks stays, and the keyboard is given back when it closes.
 //
 // Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
@@ -326,8 +324,7 @@ ScopeKeys {
     property bool _noteSaving: false
     // A showNote waiting for its asset's read: {key, id, focus, workspace}, or null.
     property var _noteAsk: null
-    // A showView's round (and take, else 0) waiting for its asset's read: {key, run, take, workspace,
-    // asked}, `asked` how many reads the panel asked for it, or null.
+    // A showView's round waiting for its asset's read: {key, run, workspace, asked}, `asked` how many reads the panel asked for it, or null.
     property var _runAsk: null
 
     scope: "browser_review"
@@ -385,8 +382,7 @@ ScopeKeys {
         root.view = view
         // After the asset changed, so its change doesn't drop the ask.
         if (Rules.isAssetRef(ref) && typeof arg.run === "string" && arg.run !== "") {
-            _runAsk = {key: Rules.assetKey(ref), run: arg.run, take: Number.isInteger(arg.take) ? arg.take : 0,
-                       workspace: _workspaceId(), asked: 0}
+            _runAsk = {key: Rules.assetKey(ref), run: arg.run, workspace: _workspaceId(), asked: 0}
             runAskLater.restart()
         }
         if (focus)
@@ -398,17 +394,14 @@ ScopeKeys {
         const ask = _runAsk
         if (!ask || ask.key !== _shownAsset || !detail.loaded || detail.gone || detail.error)
             return
-        if (ask.take > 0 ? grid.flatOf(ask.run, ask.take) >= 0 : grid.rounds.some(r => r.run_id === ask.run)) {
+        if (grid.showRun(ask.run)) {
             _runAsk = null
-            grid.showRun(ask.run)
-            if (ask.take > 0)
-                grid.choose(ask.run, ask.take, false)
         } else if (ask.asked < 2) {
             ask.asked++
             detail.reload()
         } else {
             _runAsk = null
-            _say(ask.take > 0 ? "That take isn't open any more." : "That round isn't open any more.")
+            _say("That round isn't open any more.")
         }
     }
 
@@ -1466,7 +1459,7 @@ ScopeKeys {
                 detail: root.detail
                 // Never wider than the panel (with no width yet, as asked).
                 picturePx: width > 2 * Theme.spacing ? Math.min(root.tilePx, width - 2 * Theme.spacing) : root.tilePx
-                onOpenAsked: root._openView("loupe")
+                onOpenAsked: pictureWindow.open()
                 visible: root.hasOpenRound && root.shownView === "grid"
                 onVisibleChanged: {
                     if (visible && root.activeFocus && !activeFocus)

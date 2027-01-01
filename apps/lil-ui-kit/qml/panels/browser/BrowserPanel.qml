@@ -55,8 +55,7 @@
 // `view.quick_look` (Space held: QuickLook shows the active item, follows the selection while
 // held, and closes on `released`), `view.window` (W: BrowserPicture), and the culling keys
 // (below, "the culling keys and the context menu"). The grid's own keys are AssetGrid's. A double click
-// on an asset opens it in Review's Large view, as E does, and one on a take of an open stack opens that
-// take there; one on an Inbox item, which Review can't show, opens it in the picture window.
+// on an asset, a take of an open stack or an Inbox item does as W; E shows the asset in Review's Large view.
 //
 // Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
 // `source`, then `selectionChanged()`) whenever the grid's selection changes, and when the source
@@ -958,10 +957,9 @@ ScopeKeys {
         _send("asset.mark", items, mark)
     }
 
-    // `take`: {run, take}, or none.
-    function _openReview(ref, view, take) {
+    function _openReview(ref, view) {
         if (ref !== "" && shell && typeof shell.openPanelOn === "function")
-            shell.openPanelOn("review", "showView", Object.assign({ref: ref, view: view}, take || {}), true)
+            shell.openPanelOn("review", "showView", {ref: ref, view: view}, true)
     }
 
     // `<project>/<asset_id>` of each of `rows` (row maps), as collections hold them; a row of
@@ -2304,8 +2302,7 @@ ScopeKeys {
         onMenuRequested: (row, x, y) => root.openAssetMenu(row, x, y)
         onTileDragged: (row, tile) => root._dragTile(row, tile)
         onTakeDragged: root._say(Exports.whyNot("take"))
-        onOpenAsked: root.source === "inbox" ? pictureWindow.open() : root._openReview(currentRef, "loupe")
-        onTakeOpenAsked: root._openReview(expandedRef, "loupe", {run: takeStack.currentRunId, take: takeStack.currentTake})
+        onOpenAsked: pictureWindow.open()
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
         // the act at once replaces an asset shown the unlisted way (nothing is written otherwise).
         onUserActed: {
