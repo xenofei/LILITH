@@ -94,7 +94,7 @@ const PLAN_4C: [(&str, &str, Scope); 27] = [
 /// Plan 4e's keys, after plan 4c's: Ctrl+Shift+N starts pointing (QA-091, APP-143).
 const PLAN_4E: [(&str, &str, Scope); 1] = [("Ctrl+Shift+N", "notes.pick", Scope::Global)];
 
-/// Plan FP's keys, after plan 4e's: `F` shows the picture over the whole screen (APP-143).
+/// Plan FP's key, after plan 4e's: `W` shows the picture in a window of its own (APP-143).
 const PLAN_FP: [(&str, &str, Scope); 1] = [("W", "view.window", Scope::BrowserReview)];
 
 impl ShortcutMap {

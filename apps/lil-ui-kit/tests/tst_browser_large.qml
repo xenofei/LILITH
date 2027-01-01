@@ -293,8 +293,7 @@ LargePictureCase {
         closedOnto(t, () => t.panel.grid)
     }
 
-    // ---- the picture window
-    // --------------------------------------------------------------------------------
+    // ---- the picture window ---------------------------------------------------------------------
 
     function test_w_shows_the_tile_and_the_arrows_move_the_grid() { // spec: APP-112, APP-143
         const t = browse()

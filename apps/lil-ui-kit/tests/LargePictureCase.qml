@@ -145,8 +145,7 @@ TestCase {
         return null
     }
 
-    // ---- the picture window
-    // ----------------------------------------------------------------------------
+    // ---- the picture window ---------------------------------------------------------------------
 
     function win(t) {
         return t.panel.pictureWindow.window
