@@ -321,3 +321,21 @@ pub(super) fn register(reg: &mut Registry, resources: &Arc<Resources>, engines: 
     );
     reg.register(with_estimate_key(tool, call_estimate_key));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The free space asked for before a job starts is enough for pictures that can't be
+    /// compressed, however many and large they are.
+    #[test] // spec: CORE-128
+    fn the_space_asked_for_holds_every_picture() {
+        for (width, height, count) in [(1, 1, 1), (512, 768, 3), (4096, 4096, MAX_PICTURES)] {
+            let points = u64::from(width) * u64::from(height);
+            let bytes = most_bytes(width, height, count);
+            assert!(bytes >= points * 4 * u64::from(count), "{bytes}");
+        }
+        let largest = most_bytes(u32::MAX, u32::MAX, MAX_PICTURES);
+        assert!(largest >= most_bytes(u32::MAX, u32::MAX, 1), "{largest}");
+    }
+}

@@ -1,5 +1,6 @@
 //! From a take to the finished picture beside it.
 
+use lil_core::diagnostics::STORE_FILE;
 use lil_core::image::Installed;
 use lil_core::image::adapters::{Draft as Request, finish_graph};
 use lil_schema::model_profile::{FileRole, ModelProfile};
@@ -155,17 +156,26 @@ fn a_take_becomes_a_finished_picture() {
     assert!(recipe["environment"].is_object(), "{recipe}");
 }
 
+/// The add-on of [`with_an_add_on`].
+const INK: (&str, &[u8]) = ("ink.safetensors", b"an add-on");
+
+/// A core whose profile has an add-on.
+fn with_an_add_on() -> Rig {
+    let rig = Rig::new();
+    let (name, ink) = INK;
+    let mut data = profile();
+    data["add_ons"] = json!([{"name": name, "size": ink.len(),
+                              "sha256": sha256_bytes(ink), "strength": 0.8}]);
+    save_profile(&rig.ws, PROFILE, &data);
+    write_file(&rig.fake.root().join("models/loras").join(name), ink);
+    rig.fake.set_object_info(object_info(&[name]));
+    rig
+}
+
 /// An add-on of the profile is in the draft's graph and in the finish's.
 #[test] // spec: IMG-187, IMG-099, PFP-R13
 fn an_add_on_is_in_both_graphs() {
-    let mut rig = Rig::new();
-    let ink = b"an add-on";
-    let mut data = profile();
-    data["add_ons"] = json!([{"name": "ink.safetensors", "size": ink.len(),
-                              "sha256": sha256_bytes(ink), "strength": 0.8}]);
-    save_profile(&rig.ws, PROFILE, &data);
-    write_file(&rig.fake.root().join("models/loras/ink.safetensors"), ink);
-    rig.fake.set_object_info(object_info(&["ink.safetensors"]));
+    let mut rig = with_an_add_on();
     let draft = draft(&mut rig);
     let called = rig.finish(&draft.r#ref);
     let job = rig.done(&called);
@@ -183,6 +193,51 @@ fn an_add_on_is_in_both_graphs() {
         unnamed(&rig.graph_of(&called)),
         unnamed(&rebuilt(&run["recipe"]))
     );
+}
+
+/// The model files in the environment record of the job that `called` named, as (name, SHA-256).
+fn recorded_models(rig: &Rig, called: &Value) -> Vec<(String, String)> {
+    let diagnostics = rig.core.core().diagnostics().unwrap();
+    diagnostics.store().flush();
+    let file = rig.env.env.local_dir().join(STORE_FILE);
+    let of_job = "SELECT record FROM env_records WHERE hash = \
+                  (SELECT env_hash FROM runs WHERE key = ?1)";
+    let id = called["job_id"].as_str().unwrap();
+    let record: String = rusqlite::Connection::open(file)
+        .unwrap()
+        .query_row(of_job, [id], |row| row.get(0))
+        .unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let models = record["models"].as_array().unwrap().iter();
+    models
+        .map(|m| (text(&m["id"]), text(&m["sha256"])))
+        .collect()
+}
+
+/// The environment record of each job names the files it loads, the add-on among them: a finish has
+/// its own model and the upscaler, and not the draft's model.
+#[test] // spec: CORE-130, QA-110
+fn each_job_records_the_files_it_loads() {
+    let mut rig = with_an_add_on();
+    // The hashes are the inventory's.
+    until("the models are read", || {
+        let status = rig.pipe.tool_ok("engines.status", json!({}), None);
+        status["engines"][0]["inventory"].is_object()
+    });
+    let draft = draft(&mut rig);
+    let called = rig.finish(&draft.r#ref);
+    rig.done(&called);
+    let [model, words, pixels] = FILES.map(|(_, _, name, content)| (name, content));
+    let [fine, larger] = FINISH_FILES.map(|(_, _, name, content)| (name, content));
+    for (called, files) in [
+        (&draft.called, vec![model, INK, pixels, words]),
+        (&called, vec![fine, INK, larger, pixels, words]),
+    ] {
+        let of = |(name, content): (&str, &[u8])| (name.to_string(), sha256_bytes(content));
+        let files: Vec<_> = files.into_iter().map(of).collect();
+        assert_eq!(recorded_models(&rig, called), files);
+    }
 }
 
 /// The profile was changed after the draft was drawn: the picture is finished with the present one,

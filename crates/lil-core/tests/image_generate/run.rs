@@ -197,6 +197,23 @@ fn an_output_that_is_no_picture_ends_the_job() {
     assert_eq!(rig.staged().len(), 2, "{:?}", rig.staged());
 }
 
+/// A job of more pictures may take longer before it counts as slow, and even one picture has a
+/// limit.
+#[test] // spec: ARCH-072
+fn more_pictures_may_take_more_time() {
+    let mut rig = Rig::new();
+    let mut time = |count: u32| -> u32 {
+        let (called, _) = rig.ran(request(count));
+        let dir = rig.env.env.workspace_local_dir(&rig.ws).unwrap();
+        let db = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+        let of_job = "SELECT expected_secs FROM jobs WHERE job_id = ?1";
+        let id = called["job_id"].as_str().unwrap();
+        db.query_row(of_job, [id], |row| row.get(0)).unwrap()
+    };
+    let (one, eight) = (time(1), time(8));
+    assert!(0 < one && one < eight, "{one} and {eight}");
+}
+
 /// The models a job used are in its environment record by the names its arguments list.
 #[test] // spec: CORE-130, QA-110
 fn the_job_names_its_model_files() {
