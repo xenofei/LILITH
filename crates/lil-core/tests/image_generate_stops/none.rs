@@ -27,6 +27,15 @@ fn cancelled(rig: &mut Rig, called: &Value) {
     assert_eq!(retried(rig, called)["status"], "succeeded");
 }
 
+/// Waits until the core has read ComfyUI's model files by itself, as it does once when it finds
+/// ComfyUI. What is written into a file afterwards stays unread until a job needs it.
+fn files_read(rig: &mut Rig) {
+    until("the inventory of ComfyUI's files", || {
+        let status = rig.pipe.tool_ok("engines.status", json!({}), None);
+        status["engines"][0]["inventory"].is_object()
+    });
+}
+
 /// Cancelled while the models load: nothing is drawn, and no asset comes to be.
 #[test] // spec: IMG-142, CORE-130
 fn a_cancel_before_the_first_picture_leaves_nothing() {
@@ -106,18 +115,21 @@ fn a_cancel_does_not_wait_for_a_silent_check() {
 /// and the next job reads it whole and draws.
 #[test] // spec: PFP-R7
 fn a_cancel_while_a_file_is_read_leaves_it_unread() {
-    let setup = Setup::new();
+    let mut rig = Rig::new();
+    files_read(&mut rig);
     // It takes a moment to read.
     let content = vec![7; 64 << 20];
-    let file = setup.fake.root().join("models/vae/pixels.safetensors");
+    let file = rig.fake.root().join("models/vae/pixels.safetensors");
     write_file(&file, &content);
     let mut data = profile();
     data["files"][2]["size"] = json!(content.len());
     data["files"][2]["sha256"] = json!(sha256_bytes(&content));
-    save_profile(&setup.ws, PROFILE, &data);
-    let mut rig = setup.core();
+    save_profile(&rig.ws, PROFILE, &data);
+    let asked = rig.asked("/system_stats");
     let called = rig.generate(request(3));
-    until("ComfyUI is asked", || rig.asked("/system_stats") > 0);
+    until("the job asks ComfyUI", || {
+        rig.asked("/system_stats") > asked
+    });
     rig.cancel(&called);
     let job = rig.done(&called);
     nothing_kept(&rig, &called, &job, "cancelled");
@@ -196,6 +208,7 @@ fn a_job_without_its_model_files_sends_nothing() {
             running
         });
         if case == "another" {
+            files_read(&mut rig);
             write_file(&file, b"not vae");
         }
         let called = rig.generate(with(request(3), json!({"seed": 20})));

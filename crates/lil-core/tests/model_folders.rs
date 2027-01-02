@@ -11,25 +11,30 @@ use lil_core::engines::comfyui::inventory::{self, ModelFile};
 use lil_core::engines::comfyui::{ModelFolders, Unread, UnreadKind, model_folders};
 use lil_core::state::StateRegistry;
 use lil_platform::fs::{DriveKind, FileIdentity, Probe, SystemProbe, VolumeInfo, drive_kind};
+use lil_platform::paths::strip_verbatim;
 use lil_testkit::TestEnv;
 use lil_testkit::files::{sha256_bytes, write_file};
 
 /// A test's folder, with a ComfyUI root in it (`comfy`).
 struct Place {
     env: TestEnv,
+    /// The folder by its real name, as what is found below it is named: a PC may give its
+    /// temporary folder by a short one (`RUNNER~1`).
+    dir: PathBuf,
     root: PathBuf,
 }
 
 impl Place {
     fn new() -> Place {
         let env = TestEnv::new();
-        let root = env.root().join("comfy");
+        let dir = strip_verbatim(&std::fs::canonicalize(env.root()).unwrap());
+        let root = dir.join("comfy");
         write_file(&root.join("main.py"), b"");
-        Place { env, root }
+        Place { env, dir, root }
     }
 
     fn at(&self, path: &str) -> PathBuf {
-        self.env.root().join(path)
+        self.dir.join(path)
     }
 
     /// Makes the folders at `paths`.
@@ -55,7 +60,7 @@ impl Place {
             .iter()
             .filter(|f| f.kind == kind)
             .map(|f| {
-                let dir = f.dir.strip_prefix(self.env.root()).unwrap_or(&f.dir);
+                let dir = f.dir.strip_prefix(&self.dir).unwrap_or(&f.dir);
                 dir.to_str().unwrap().to_string()
             })
             .collect()
@@ -409,7 +414,7 @@ fn listed<'a>(place: &Place, files: &'a [ModelFile]) -> Vec<(&'a str, Option<Str
         .iter()
         .map(|f| {
             let dir = f.dir.as_ref().map(|d| {
-                let dir = d.strip_prefix(place.env.root()).unwrap();
+                let dir = d.strip_prefix(&place.dir).unwrap();
                 dir.to_str().unwrap().to_string()
             });
             (f.path.as_str(), dir, f.hidden)
