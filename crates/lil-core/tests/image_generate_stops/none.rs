@@ -111,10 +111,11 @@ fn a_cancel_does_not_wait_for_a_silent_check() {
     }
 }
 
-/// Cancelled while a model file is read for the first time: the file counts as unread afterwards,
-/// and the next job reads it whole and draws.
+/// Cancelled once the job looks at its model files, one of which nobody has read: that file counts
+/// as unread afterwards, and the next job reads it whole and draws. Whether the reading had begun
+/// is left open here; that a cancel ends it is a test beside `hash_file`.
 #[test] // spec: PFP-R7
-fn a_cancel_while_a_file_is_read_leaves_it_unread() {
+fn a_cancel_while_the_files_are_checked_leaves_one_unread() {
     let mut rig = Rig::new();
     files_read(&mut rig);
     // It takes a moment to read.

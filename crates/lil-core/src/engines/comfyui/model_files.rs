@@ -164,3 +164,44 @@ pub async fn hash_file(
         .map_err(HashError::State)?;
     Ok(sha256)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use lil_testkit::files::{sha256_bytes, write_file};
+
+    use super::*;
+    use crate::state::StateScope;
+
+    /// The only VAE below `root`, with its hash when `db` knows it.
+    async fn vae(root: &Path, db: &StateDb) -> ShelfFile {
+        let shelf = shelf(root, Vec::new(), &["vae"], db).await.unwrap();
+        shelf.of_kind("vae")[0].clone()
+    }
+
+    /// A cancel ends the reading of a file at its next chunk, not at its end, and the file counts
+    /// as unread; the next reading reads it whole.
+    #[tokio::test] // spec: PFP-R7
+    async fn a_cancel_ends_the_reading_of_a_file_and_leaves_it_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, content) = (dir.path(), vec![7; 8 << 20]);
+        write_file(&root.join("models/vae/pixels.safetensors"), &content);
+        let db = root.join("state.db");
+        let db = StateDb::open(&db, StateScope::Suite, Arc::new(|_: &str| {})).unwrap();
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let cancelled = Arc::new(move || count.fetch_add(1, Ordering::SeqCst) >= 2);
+        let read = hash_file(&vae(root, &db).await, &db, cancelled).await;
+        assert!(matches!(read, Err(HashError::Cancelled)), "{read:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "it read on");
+        assert_eq!(vae(root, &db).await.sha256, None);
+
+        let read = hash_file(&vae(root, &db).await, &db, Arc::new(|| false)).await;
+        assert_eq!(read.unwrap(), sha256_bytes(&content));
+        assert_eq!(vae(root, &db).await.sha256, Some(sha256_bytes(&content)));
+        db.close();
+    }
+}
