@@ -23,7 +23,7 @@
             // No view restore, no model/media scans, warnings deferred: nothing is shown in a hidden page.
             const ok = await app.loadGraphData(graph, true, false, null,
                 { openSource: 'worldwright-convert', skipAssetScans: true, silentAssetErrors: true, deferWarnings: true });
-            if (ok === false) { flags[requestId] = 'error:loadGraphData returned false'; return; }
+            if (!ok) { flags[requestId] = 'error:loadGraphData returned ' + ok; return; }
             results[requestId] = JSON.stringify((await app.graphToPrompt()).output);
             flags[requestId] = 'ok';
         } catch (e) {

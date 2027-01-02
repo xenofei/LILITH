@@ -1,0 +1,19 @@
+# The ComfyUI that the suite is tested against (ARCH-065), and what it ran with. Nothing is
+# downloaded or installed by this file: it is a record. A test in crates/lil-testkit compares
+# `version` with the newest recording under crates/lil-testkit/fixtures/comfyui/, so one can't move
+# without the other. The checks behind it, and what is known to be open, are in
+# docs/research/2026-12-comfyui-0.49.md. ComfyUI is GPL-3.0.
+#
+# `version` and `commit`: the tag v0.49.3 of https://github.com/Comfy-Org/ComfyUI (2026-12-18).
+# There is a tag only, no release page and no Windows package.
+version = "0.49.3"
+commit = "a75193d3fb7218b5bc53d8be6f2542a6cbcc5def"
+# The version of comfyui-frontend-package that requirements.txt names at that tag.
+frontend = "1.61.21"
+# From https://download.pytorch.org/whl/cu130/torch/: the last PyTorch with a cu130 build.
+# requirements.txt names no version.
+pytorch = "2.14.1+cu130"
+# The Python of the checks. ComfyUI's installation guide recommends 3.13.
+python = "3.13.13"
+# The day the checks ran and the shapes were recorded.
+checked = "2026-12-30"

@@ -4,8 +4,12 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use lil_platform::fs::{Share, open_shared};
+use lil_platform::fs::{RetryClass, Share, classify, open_shared};
+
+/// How long [`HandleHolder::hold`] waits for a file that somebody else has open.
+const BUSY: Duration = Duration::from_secs(10);
 
 /// An open read handle on a file, with exactly the sharing given to [`HandleHolder::hold`].
 /// The handle closes on [`HandleHolder::release`] or on drop.
@@ -17,13 +21,24 @@ pub struct HandleHolder {
 }
 
 impl HandleHolder {
-    /// Opens the existing file `path` for reading, allowing others only `share`.
+    /// Opens the existing file `path` for reading, allowing others only `share`. A file that is
+    /// still being written or scanned is waited for.
     ///
     /// # Panics
     /// If the file cannot be opened that way.
     pub fn hold(path: &Path, share: Share) -> HandleHolder {
-        let file = open_shared(path, share)
-            .unwrap_or_else(|e| panic!("cannot hold {} ({share:?}): {e}", path.display()));
+        let until = Instant::now() + BUSY;
+        let file = loop {
+            match open_shared(path, share) {
+                Ok(file) => break file,
+                Err(e)
+                    if classify(&e) == RetryClass::SharingViolation && Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("cannot hold {} ({share:?}): {e}", path.display()),
+            }
+        };
         HandleHolder {
             _file: file,
             path: path.to_path_buf(),
@@ -50,7 +65,7 @@ impl HandleHolder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lil_platform::fs::{RetryClass, classify, replace_file};
+    use lil_platform::fs::replace_file;
 
     #[test] // spec: QA-066
     fn handle_holder_blocks_replace_until_released() {

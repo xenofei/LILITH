@@ -11,6 +11,9 @@
 //! real workspace); the only real things are the ComfyUI and, for the telemetry test, the
 //! GPU's NVML counters. Durations are failure deadlines only (QA-031).
 
+#[path = "common/real.rs"]
+mod real;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,21 +33,6 @@ use serde_json::{Value, json};
 const DEADLINE: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(250);
 
-/// `LIL_REAL_COMFYUI`, the ComfyUI these tests attach to.
-fn real_url() -> String {
-    std::env::var("LIL_REAL_COMFYUI").unwrap_or_else(|_| {
-        panic!("LIL_REAL_COMFYUI is not set: run the real tests with `lil test --real`")
-    })
-}
-
-/// The port of [`real_url`].
-fn real_port() -> u16 {
-    real_url()
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.trim_end_matches('/').parse().ok())
-        .unwrap_or_else(|| panic!("LIL_REAL_COMFYUI = {} has no port", real_url()))
-}
-
 /// The real ComfyUI's behaviours that key sets and JSON types can't show (Task 6's drift
 /// list) match the fake's: `/api/jobs` with a bad parameter answers 400, the `feature_flags`
 /// reply has the same keys, and both cancels are answered alike. With `LIL_REAL_RECORD` the
@@ -55,7 +43,7 @@ fn real_port() -> u16 {
 #[ignore = "real engine: the ComfyUI on LIL_REAL_COMFYUI (lil test --real)"]
 fn real_comfyui_behaviours_match_the_fake() {
     let real =
-        capture(&real_url()).unwrap_or_else(|e| panic!("the probe of the real ComfyUI: {e}"));
+        capture(&real::url()).unwrap_or_else(|e| panic!("the probe of the real ComfyUI: {e}"));
     if let Ok(dir) = std::env::var("LIL_REAL_RECORD") {
         let dir = PathBuf::from(dir);
         if let Some((version, folder)) = newest_recorded(&dir) {
@@ -103,7 +91,7 @@ fn real_tiny_workflow_runs_and_matches_the_contract() {
     env.register_workspace(&ws, true);
     env.suite_toml_set(&format!(
         "[engines.comfyui]\nport = {}\nautostart = false\n",
-        real_port()
+        real::port()
     ));
     let _core = CoreFixture::start(&env);
     let mut pipe = RawPipe::connect(&env);
@@ -170,7 +158,7 @@ fn real_tiny_workflow_runs_and_matches_the_contract() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-063, ARCH-021, CORE-130
 #[ignore = "real engine: the ComfyUI on LIL_REAL_COMFYUI (lil test --real)"]
 async fn real_cancel_uses_the_per_job_endpoint() {
-    let client = ComfyClient::new(&real_url())
+    let client = ComfyClient::new(&real::url())
         .unwrap()
         .with_client_id(uuid_v4().replace('-', ""));
     let preview = |width: u32, batch: u32| {
@@ -257,11 +245,12 @@ async fn real_telemetry_snapshot_has_measured_gpu_energy() {
     telemetry.shutdown().await.expect("telemetry.db closes");
 }
 
-/// `job.wait` (90 s at a time) until the job is done, at most [`DEADLINE`].
+/// `job.wait` until the job is done, at most [`DEADLINE`]: 20 s at a time, since the pipe gives up
+/// on an answer after 30 s.
 fn wait_done(pipe: &mut RawPipe, id: &str) -> Value {
     let started = Instant::now();
     loop {
-        let waited = pipe.tool_ok("job.wait", json!({"job_id": id, "timeout_s": 90}), None);
+        let waited = pipe.tool_ok("job.wait", json!({"job_id": id, "timeout_s": 20}), None);
         if waited["done"] == true {
             return waited["job"].clone();
         }

@@ -8,9 +8,11 @@
 // its verdict is in the cell's tooltip and accessible description ("QA size: pass; seams: fail";
 // the first 50, then "and N more"), as plain text. The tooltip is made only while the pointer is on
 // the cell; with the keyboard, the panel's QA line shows the current take's checks. A click makes
-// it the current take (RoundGrid.choose) and gives the grid the keyboard. It is a row of the
-// grid for a screen reader: role Row, named "Round 2, take 3, picked, rated 4 of 5". It is no tab
-// stop: the grid is.
+// it the current take and gives the grid the keyboard; a double click opens it in the
+// picture window (RoundGrid.cellTapped), and so does the button on its picture (WindowButton), which
+// shows while the pointer is on the picture and on the current take. It is a row of the grid for a
+// screen reader: role Row, named "Round 2, take 3, picked, rated 4 of 5". It is no tab stop: the grid
+// is.
 import QtQuick
 import Lilith.UiKit
 
@@ -53,7 +55,7 @@ Item {
     Loader {
         objectName: "takeTipLoader"
         anchors.fill: parent
-        active: cellHover.hovered && root.toolTipText !== ""
+        active: cellHover.hovered && !openButton.hovered && root.toolTipText !== ""
         sourceComponent: PlainToolTip {
             visible: true
             text: root.toolTipText
@@ -62,9 +64,9 @@ Item {
 
     TapHandler {
         gesturePolicy: TapHandler.WithinBounds
-        onTapped: {
+        onTapped: eventPoint => {
             if (root.grid)
-                root.grid.choose(root.run_id, root.take, true)
+                root.grid.cellTapped(root.run_id, root.take, eventPoint.scenePosition)
         }
     }
 
@@ -75,6 +77,8 @@ Item {
         height: root.picturePx
         radius: Theme.radius
         color: Theme.surfaceRaised
+
+        HoverHandler { id: pictureHover }
 
         ThumbImage {
             anchors.fill: parent
@@ -92,6 +96,18 @@ Item {
             visible: root.flag === "pick" || root.flag === "reject"
             text: root.flag === "pick" ? "Pick" : "Reject"
             kind: root.flag === "pick" ? "ok" : "danger"
+        }
+
+        WindowButton {
+            id: openButton
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.margins: 4
+            visible: pictureHover.hovered || root.isCurrent
+            onClicked: {
+                if (root.grid)
+                    root.grid.openTake(root.run_id, root.take)
+            }
         }
     }
 

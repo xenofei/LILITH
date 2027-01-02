@@ -1,8 +1,8 @@
 //! `ShellState`, a QML singleton of module `Lilith.Core`: the shell's layout file and shortcut
 //! map for QML (APP-002, APP-003, APP-011; P4a-R16). Every call names the folder it works in
 //! (`dir`): the app's state folder, which `main.cpp` hands the shell (`app_state_dir`), the shared
-//! panels' state folder for `browser.json` and `jobs.json` (`shared_state_dir`), or a test's own
-//! temporary folder, so a QML test never touches real state.
+//! panels' state folder for `browser.json`, `jobs.json` and `generate.json` (`shared_state_dir`), or
+//! a test's own temporary folder, so a QML test never touches real state.
 //!
 //! - `loadLayout(dir)`: `{"status": "ok", "layout": {...}}`, `{"status": "missing"}` (no
 //!   `layout.json`; its `.bak` is only `replace_file`'s backup and is never read), for a file
@@ -15,7 +15,7 @@
 //!   couldn't.
 //! - `clamp(windowJson, savedScreen, screensJson, marginsJson)`: `clamp_client` over JSON (the
 //!   window's client area and its frame margins).
-//! - `shortcuts()`: the plan 4e map ([`ShortcutMap::plan_4e`]) as `[{"keys", "action", "scope"}]`,
+//! - `shortcuts()`: the plan FP map ([`ShortcutMap::plan_fp`]) as `[{"keys", "action", "scope"}]`,
 //!   every scope's bindings: the shell makes the `global` ones shortcuts, and `ScopeKeys` takes a
 //!   panel's scope from it.
 //! - `lastSeen(dir, workspace)`: when Home was last seen in that workspace (RFC 3339), empty when
@@ -41,13 +41,27 @@
 //!   `setClearedBefore(dir, workspace, utc)`: writes it to `jobs.json`; empty, or why it couldn't.
 //! - `browserState(dir)`: the Asset browser's `browser.json` as `{"sources", "last_source",
 //!   "loupe"}` ([`crate::browser_state::load`]); nothing kept with no `dir`.
-//!   `setBrowserState(dir, json)`: writes `{"sources", "last_source"}` to it, keeping `loupe` and
-//!   every key this build doesn't know ([`crate::browser_state::save_sources`]); empty, or why it
-//!   couldn't.
+//!   `setBrowserState(dir, json)`: writes `{"sources", "last_source"}` to it, keeping `loupe`,
+//!   `review_tile_px`, `picture_window` and every key this build doesn't know
+//!   ([`crate::browser_state::save_sources`]); empty, or why it couldn't.
 //! - `loupeQuality(dir)`: the Loupe's Speed / Quality setting in `browser.json` (P4c-R27),
 //!   `"quality"` or `"speed"`; `"quality"` for any other text kept, no file, or no `dir`.
 //!   `setLoupeQuality(dir, value)`: writes that key alone ([`crate::browser_state::save_loupe`]);
 //!   empty, or why it couldn't.
+//! - `reviewTilePx(dir)`: the size of the pictures in Review's grid in `browser.json`, in pixels;
+//!   256 with none kept, no file, or no `dir`. `setReviewTilePx(dir, px)`: writes that key alone
+//!   ([`crate::browser_state::save_review_tile_px`]); empty, or why it couldn't.
+//! - `pictureWindow(dir)`: where the picture window was last, from `browser.json`, as `{"x", "y",
+//!   "width", "height", "screen", "maximized"}`; `null` with none kept, no file, or no `dir`.
+//!   `setPictureWindow(dir, json)`: writes that key alone
+//!   ([`crate::browser_state::save_picture_window`]); empty, or why it couldn't.
+//! - `picturePlace(keptJson, here, screensJson, marginsJson)`: the client area `{"x", "y", "w", "h"}`
+//!   it opens at ([`crate::picture_window::place`]), `keptJson` as `pictureWindow` gives it and
+//!   `here` the name of the screen that the panel is on.
+//! - `generateState(dir)`: the fields kept in the Generate panel's `generate.json`, as a JSON object
+//!   ([`crate::generate_state::load`]); an empty one with no `dir`. `setGenerateState(dir, json)`:
+//!   writes them ([`crate::generate_state::save`]); empty, or why it couldn't, which never says what
+//!   they hold: one is your prompt.
 
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
@@ -61,6 +75,7 @@ use crate::away::away_items_json;
 use crate::diagnostics::{self, At};
 use crate::format::parse_utc_ms;
 use crate::layout_file::{LayoutError, LayoutFile, Margins, Rect, Screen, clamp_client, set_aside};
+use crate::picture_window::PictureWindow;
 use crate::shortcuts::ShortcutMap;
 
 #[cxx_qt::bridge]
@@ -158,6 +173,33 @@ pub mod qobject {
 
         #[qinvokable]
         fn set_loupe_quality(self: &ShellState, dir: &QString, value: &QString) -> QString;
+
+        #[qinvokable]
+        fn review_tile_px(self: &ShellState, dir: &QString) -> i32;
+
+        #[qinvokable]
+        fn set_review_tile_px(self: &ShellState, dir: &QString, px: i32) -> QString;
+
+        #[qinvokable]
+        fn picture_window(self: &ShellState, dir: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_picture_window(self: &ShellState, dir: &QString, window_json: &QString) -> QString;
+
+        #[qinvokable]
+        fn picture_place(
+            self: &ShellState,
+            kept_json: &QString,
+            here: &QString,
+            screens_json: &QString,
+            margins_json: &QString,
+        ) -> QString;
+
+        #[qinvokable]
+        fn generate_state(self: &ShellState, dir: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_generate_state(self: &ShellState, dir: &QString, state_json: &QString) -> QString;
     }
 
     #[namespace = "lil_qt"]
@@ -289,7 +331,7 @@ impl qobject::ShellState {
     }
 
     fn shortcuts(&self) -> QString {
-        qs(json!(ShortcutMap::plan_4e().bindings()))
+        qs(json!(ShortcutMap::plan_fp().bindings()))
     }
 
     fn last_seen(self: Pin<&mut Self>, dir: &QString, workspace: &QString) -> QString {
@@ -457,16 +499,105 @@ impl qobject::ShellState {
     }
 
     fn set_loupe_quality(&self, dir: &QString, value: &QString) -> QString {
+        set_browser_key(dir, "loupe", |dir| {
+            crate::browser_state::save_loupe(dir, &value.to_string())
+        })
+    }
+
+    fn review_tile_px(&self, dir: &QString) -> i32 {
+        let dir = dir.to_string();
+        let state = if dir.is_empty() {
+            crate::browser_state::BrowserState::default()
+        } else {
+            crate::browser_state::load(Path::new(&dir))
+        };
+        state.review_tile_px().cast_signed()
+    }
+
+    fn set_review_tile_px(&self, dir: &QString, px: i32) -> QString {
+        // A negative size is as little one as 0 is.
+        let px = u32::try_from(px).unwrap_or(0);
+        set_browser_key(dir, "review_tile_px", |dir| {
+            crate::browser_state::save_review_tile_px(dir, px)
+        })
+    }
+
+    fn picture_window(&self, dir: &QString) -> QString {
+        let dir = dir.to_string();
+        let kept = if dir.is_empty() {
+            None
+        } else {
+            crate::browser_state::load(Path::new(&dir)).picture_window
+        };
+        qs(json!(kept))
+    }
+
+    fn set_picture_window(&self, dir: &QString, window_json: &QString) -> QString {
+        // What doesn't parse is as little a place as null is.
+        let window = serde_json::from_str(&window_json.to_string()).unwrap_or_default();
+        set_browser_key(dir, "picture_window", |dir| {
+            crate::browser_state::save_picture_window(dir, &window)
+        })
+    }
+
+    fn picture_place(
+        &self,
+        kept_json: &QString,
+        here: &QString,
+        screens_json: &QString,
+        margins_json: &QString,
+    ) -> QString {
+        let kept: serde_json::Value =
+            serde_json::from_str(&kept_json.to_string()).unwrap_or_default();
+        let screens: Vec<Screen> =
+            serde_json::from_str(&screens_json.to_string()).unwrap_or_default();
+        let margins: Margins = serde_json::from_str(&margins_json.to_string()).unwrap_or_default();
+        qs(json!(crate::picture_window::place(
+            PictureWindow::read(&kept).as_ref(),
+            &here.to_string(),
+            &screens,
+            margins
+        )))
+    }
+
+    fn generate_state(&self, dir: &QString) -> QString {
+        let dir = dir.to_string();
+        let kept = if dir.is_empty() {
+            serde_json::Map::new()
+        } else {
+            crate::generate_state::load(Path::new(&dir))
+        };
+        qs(kept.into())
+    }
+
+    fn set_generate_state(&self, dir: &QString, state_json: &QString) -> QString {
         let dir = dir.to_string();
         if dir.is_empty() {
             return QString::from("no state folder");
         }
-        match crate::browser_state::save_loupe(Path::new(&dir), &value.to_string()) {
+        match crate::generate_state::save(Path::new(&dir), &state_json.to_string()) {
             Ok(()) => QString::default(),
-            Err(e) => {
-                tracing::warn!(error = %e, "the loupe setting wasn't saved");
-                QString::from(&e.to_string())
-            }
+            Err(e) => QString::from(&e.to_string()),
+        }
+    }
+}
+
+/// Writes one setting of `browser.json` in `dir` with `write`: "", or why it wasn't written (logged
+/// too, with the setting's `key`).
+fn set_browser_key(
+    dir: &QString,
+    key: &str,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> QString {
+    let dir = dir.to_string();
+    if dir.is_empty() {
+        return QString::from("no state folder");
+    }
+    match write(Path::new(&dir)) {
+        Ok(()) => QString::default(),
+        Err(e) => {
+            tracing::warn!(key, error = %e, "a setting of the browser's state wasn't saved");
+            QString::from(&e.to_string())
         }
     }
 }

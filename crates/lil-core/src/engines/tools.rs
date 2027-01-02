@@ -102,7 +102,10 @@ const INSTALL_DESCRIPTION: &str = "Installs a custom-node pack from the ComfyUI 
     in it.";
 
 /// The engines, from the slot.
-fn engines_of(slot: &EnginesSlot, ctx: &CallCtx) -> Result<Arc<Engines>, ErrorBody> {
+///
+/// # Errors
+/// `core.bug` before the core has filled it.
+pub(crate) fn engines_of(slot: &EnginesSlot, ctx: &CallCtx) -> Result<Arc<Engines>, ErrorBody> {
     slot.get().cloned().ok_or_else(|| {
         ErrorBody::new(
             &codes::CORE_BUG,

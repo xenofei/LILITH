@@ -38,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use super::estimate::{self, Estimator};
+use super::kept;
 use super::pause::{PauseReason, RESTART_REASON};
 use super::queue::{self, Candidate};
 use super::record::{self, Change, Inserted, JobRow, LiveView, RunReport};
@@ -48,9 +49,9 @@ use super::{
     JobCaller, JobCompletion, JobCtx, JobDone, JobEndHook, JobFailure, JobFilter, JobFuture,
     JobHandler, JobId, JobOrigin, JobResult, JobSpec, JobStatus, JobSummary, Lane, ListOrder,
     MAX_ATTEMPTS, MAX_CANCEL_IDS, MAX_WAIT, MoveTo, NOTHING_CHANGED, NoReservations, Priority,
-    Progress, RefusedJob, Reservations, RestartHoldSink, RetriedJob, RetryBatch, RetryPlan,
-    STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw, WithdrawOutcome,
-    backoff,
+    Progress, RecoveredSink, RefusedJob, Reservations, RestartHoldSink, RetriedJob, RetryBatch,
+    RetryPlan, STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw,
+    WithdrawOutcome, backoff,
 };
 use crate::events::{
     CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, SnapshotProvider, span as event_span,
@@ -416,6 +417,8 @@ pub(crate) struct Shared {
     completions: RwLock<Vec<Arc<dyn JobCompletion>>>,
     /// Told the jobs each recovery held, when it held any (P4a-R41: the restart hold's toast).
     restart_sink: RwLock<Option<RestartHoldSink>>,
+    /// Told each workspace once its jobs were recovered.
+    recovered_sink: RwLock<Option<RecoveredSink>>,
     /// Told of each job's end before its final row is written (the notifier's foreground
     /// check, P4a-R7).
     end_hook: RwLock<Option<JobEndHook>>,
@@ -1182,11 +1185,19 @@ impl Shared {
             .or_default()
             .clone();
         let mut marked = Vec::new();
+        let mut now = false;
         cell.get_or_try_init(|| async {
             marked = self.recover_rows(scope).await?;
+            now = true;
             Ok::<(), StateError>(())
         })
         .await?;
+        if now && let Scope::Workspace(open) = scope {
+            let sink = read(&self.recovered_sink);
+            if let Some(sink) = sink {
+                sink(open);
+            }
+        }
         Ok(marked)
     }
 
@@ -1848,7 +1859,7 @@ impl Shared {
     }
 
     /// `(cancelling, preempted, withdrawn)` of a job this core runs.
-    fn flags(&self, id: &str) -> (bool, bool, bool) {
+    pub(super) fn flags(&self, id: &str) -> (bool, bool, bool) {
         self.queue().jobs.get(id).map_or((true, false, false), |a| {
             (
                 a.cancelling,
@@ -2234,7 +2245,7 @@ impl Shared {
         }
         let now = self.now();
         let c = match end {
-            End::Succeeded(done) => match self.recorded(info, done, now).await {
+            End::Succeeded(done) => match self.recorded(info, &ctx, done, now).await {
                 Some(c) => c,
                 None => {
                     tracing::info!(
@@ -2321,9 +2332,16 @@ impl Shared {
 
     /// The final change of a job that worked: its Record step first (CORE-015 step 9), whose
     /// hand-off block and warnings go into the result, as the inline Record stage does. A
-    /// Record step that fails before the manifest edit fails the job. `None`: the shutdown
+    /// Record step that fails before the manifest edit fails the job, and the completions, which
+    /// ran for a job that worked, are told ([`JobCompletion::record_failed`]). `None`: the shutdown
     /// step gave up on the job before its Record step began, so nothing is recorded.
-    async fn recorded(&self, info: &Info, mut done: JobDone, now: i64) -> Option<Change> {
+    async fn recorded(
+        &self,
+        info: &Info,
+        ctx: &JobCtx,
+        mut done: JobDone,
+        now: i64,
+    ) -> Option<Change> {
         let mut structured = std::mem::take(&mut done.structured);
         if let Some(mut plan) = done.record.take() {
             // The job's writer, whatever the handler put in the plan: a handler never writes
@@ -2372,8 +2390,25 @@ impl Shared {
                         crate::pipeline::merge_warnings(map, recorded.warnings);
                     }
                 }
-                Err(error) => {
+                Err(mut error) => {
                     tracing::warn!(job_id = %info.id, code = %error.code, "a job's Record step failed");
+                    if let Some(open) = info.scope.workspace() {
+                        kept::say_where(&open.store, done.folders, &mut error).await;
+                    }
+                    if let Some(run) =
+                        event_span::current().filter(|s| s.kind() == SpanKind::Consumer)
+                    {
+                        run.set_status(SpanStatus::Error);
+                    }
+                    let how = retry_of_end(
+                        info.origin.is_some(),
+                        info.spec.external_side_effects,
+                        false,
+                    );
+                    let error = job_error(error, info.id.as_str(), how);
+                    for c in read(&self.completions) {
+                        c.record_failed(ctx, &error).await;
+                    }
                     let mut c = Change::finished(JobStatus::Failed);
                     c.error = Some(Some(error));
                     c.finished_utc = Some(now);
@@ -3253,6 +3288,7 @@ impl Jobs {
             admission: RwLock::new(Arc::new(AlwaysAdmit)),
             completions: RwLock::new(Vec::new()),
             restart_sink: RwLock::new(None),
+            recovered_sink: RwLock::new(None),
             end_hook: RwLock::new(None),
             unknown_windows: Mutex::new(HashMap::new()),
             reservations: RwLock::new(Arc::new(NoReservations)),
@@ -3297,6 +3333,16 @@ impl Jobs {
         *self
             .shared
             .restart_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Tells `sink` each workspace right after its jobs were recovered, once per core run: the
+    /// default one at start, another when it is first used. A read-only one isn't recovered.
+    pub fn set_recovered_sink(&self, sink: RecoveredSink) {
+        *self
+            .shared
+            .recovered_sink
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }

@@ -516,7 +516,7 @@ async fn read_manifest(store: &Store, project: &str, asset_id: &str) -> Option<M
         .map(|(m, _)| m)
 }
 
-fn manifest_rel(project: &str, asset_id: &str) -> Result<WsPath, StoreError> {
+pub(super) fn manifest_rel(project: &str, asset_id: &str) -> Result<WsPath, StoreError> {
     WsPath::parse(&format!(
         "projects/{project}/assets/{asset_id}/{asset_id}.manifest.json"
     ))

@@ -36,7 +36,7 @@
 //!   step (the mark's manifest edit, the sign-off's Record stage) and never undoes it: a failed
 //!   append is logged and reported to Diagnostics as `pick_log.append_failed`, a finding at the
 //!   workspace (QA-106; never a call's outcome), in every case, and the call's result is
-//!   unchanged.
+//!   unchanged. Where an append was tried, the report's data has its budget, `budget_ms`.
 //! - **When a line is written.** A mark's line is appended before the mark answers, while
 //!   `asset.mark` still holds the asset's version lock, so marks of one asset are logged in the
 //!   order the manifest took them. Under contention a mark waits at most about 1 s
@@ -321,7 +321,12 @@ pub async fn log_pick(
     };
     let diagnostics = open.store.diagnostics().clone();
     let Some(local) = open.local_dir.clone() else {
-        report(ctx, &diagnostics, "the workspace has no local data folder");
+        report(
+            ctx,
+            &diagnostics,
+            "the workspace has no local data folder",
+            None,
+        );
         return;
     };
     if let (Some(r), Some(body)) = (line.recipe.as_deref(), line.recipe_body.as_ref())
@@ -338,6 +343,7 @@ pub async fn log_pick(
                 ctx,
                 &diagnostics,
                 &format!("the line can't be written as JSON: {e}"),
+                None,
             );
             return;
         }
@@ -348,6 +354,7 @@ pub async fn log_pick(
             ctx,
             &diagnostics,
             &format!("A Review decision couldn't be added to {PICKS_FILE}: {e}"),
+            Some(budget),
         );
         return;
     }
@@ -364,14 +371,19 @@ pub async fn log_pick(
     );
 }
 
-/// Reports a failed append to Diagnostics, at the workspace (`pick_log.append_failed`).
-fn report(ctx: &CallCtx, diagnostics: &PlacedSink, message: &str) {
+/// Reports a failed append to Diagnostics, at the workspace (`pick_log.append_failed`); `tried`
+/// is the budget of the append, `None` when it never came to one.
+fn report(ctx: &CallCtx, diagnostics: &PlacedSink, message: &str, tried: Option<Duration>) {
     tracing::warn!(tool = %ctx.tool, trace_id = %ctx.trace_id, why = %message, "the pick log couldn't take a line");
+    let mut data = json!({"tool": ctx.tool});
+    if let Some(budget) = tried {
+        data["budget_ms"] = json!(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+    }
     diagnostics.report(
         &codes::PICK_LOG_APPEND_FAILED,
         Op::of("pick_log.append"),
         message,
-        json!({"tool": ctx.tool}),
+        data,
     );
 }
 

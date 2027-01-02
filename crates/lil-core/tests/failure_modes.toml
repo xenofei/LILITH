@@ -125,6 +125,11 @@ fixture = "owned_engine_exits"
 detector = "engine_exited"
 
 [[mode]]
+code = "model.unreadable"
+place = "engine:comfyui"
+fixture = "extra_model_paths_broken"
+
+[[mode]]
 code = "telemetry.memory_only"
 place = "process:lil-core"
 fixture = "telemetry_db_held"

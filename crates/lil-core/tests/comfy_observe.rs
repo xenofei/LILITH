@@ -24,7 +24,7 @@ use lil_core::diagnostics::{
     Component, Diagnostics, DiagnosticsSources, Place, STORE_FILE, Store, finding_id,
 };
 use lil_core::engines::comfyui::inventory::{self, ModelFile};
-use lil_core::engines::comfyui::{INVENTORY_KIND, environment, prompt_spec};
+use lil_core::engines::comfyui::{INVENTORY_KIND, ModelFolders, environment, prompt_spec};
 use lil_core::engines::{EngineState, EngineStatus, Engines};
 use lil_core::events::EventBus;
 use lil_core::jobs::scheduler::GpuScheduler;
@@ -44,10 +44,18 @@ use lil_protocol::{CallerKind, codes};
 use lil_testkit::{FakeClock, FakeComfy, SeqIds, TestEnv};
 use serde_json::{Value, json};
 
+#[path = "comfy_observe/extra_models.rs"]
+mod extra_models;
+
 /// How long a test waits for something before it fails (never a pass condition).
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Pause between polls of a state that changes on its own.
 const POLL: Duration = Duration::from_millis(20);
+/// No model folder but `<root>\models`.
+static NO_FOLDERS: ModelFolders = ModelFolders {
+    folders: Vec::new(),
+    unread: Vec::new(),
+};
 
 /// Keeps every usage draft.
 #[derive(Default)]
@@ -658,10 +666,16 @@ async fn model_hashes_are_cached_by_path_size_mtime_and_file_id() {
     let probe = Arc::new(CountingProbe::default());
     let scan = |p: &Arc<CountingProbe>| {
         let p: Arc<dyn Probe> = p.clone();
-        inventory::scan(&models, p, states.suite_db(), Arc::new(|| false))
+        inventory::scan(
+            &models,
+            &NO_FOLDERS,
+            p,
+            states.suite_db(),
+            Arc::new(|| false),
+        )
     };
 
-    let first = scan(&probe).await.unwrap();
+    let first = scan(&probe).await.unwrap().files;
     assert_eq!(
         probe.0.load(Ordering::SeqCst),
         2,
@@ -675,7 +689,7 @@ async fn model_hashes_are_cached_by_path_size_mtime_and_file_id() {
     );
 
     let counting = Arc::new(CountingProbe::default());
-    let second = scan(&counting).await.unwrap();
+    let second = scan(&counting).await.unwrap().files;
     assert_eq!(
         counting.0.load(Ordering::SeqCst),
         0,
@@ -685,7 +699,7 @@ async fn model_hashes_are_cached_by_path_size_mtime_and_file_id() {
 
     touch_later(&models.join(r"loras\b.gguf"));
     let counting = Arc::new(CountingProbe::default());
-    let third = scan(&counting).await.unwrap();
+    let third = scan(&counting).await.unwrap().files;
     assert_eq!(
         counting.0.load(Ordering::SeqCst),
         1,
@@ -837,6 +851,8 @@ async fn inventory_matches_registry_by_sha256() {
     // An entry with no name is named by its id.
     let files = vec![ModelFile {
         path: "n.safetensors".into(),
+        dir: None,
+        hidden: false,
         size: 1,
         sha256: Some("0".repeat(64)),
         family: None,
@@ -959,7 +975,7 @@ fn gone_graph() -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-018
-async fn model_check_is_skipped_without_a_refreshed_inventory_or_with_extra_model_paths() {
+async fn model_check_is_skipped_without_a_refreshed_inventory_or_with_an_unread_paths_file() {
     // No inventory refreshed yet.
     let env = TestEnv::new();
     let fake = FakeComfy::start();
@@ -983,17 +999,17 @@ async fn model_check_is_skipped_without_a_refreshed_inventory_or_with_extra_mode
     assert_eq!(posted(&fake).len(), 1, "no root: posted");
     drop(rig);
 
-    // `<root>\extra_model_paths.yaml`: models may live elsewhere.
+    // An `<root>\extra_model_paths.yaml` that can't be read: models may live elsewhere.
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     attach(&env, &fake, true);
-    lil_testkit::files::write_file(&fake.root().join("extra_model_paths.yaml"), b"a: {}\n");
+    lil_testkit::files::write_file(&fake.root().join("extra_model_paths.yaml"), b"- a list\n");
     let rig = Rig::new(&env);
     rig.ready().await;
     rig.observed().await;
     let id = rig.submit(gone_graph()).await;
     assert_eq!(rig.done(&id).await.status, JobStatus::Succeeded);
-    assert_eq!(posted(&fake).len(), 1, "extra model paths: posted");
+    assert_eq!(posted(&fake).len(), 1, "unread paths file: posted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-018
@@ -1197,15 +1213,29 @@ async fn a_model_hash_is_cancelled_between_chunks() {
     let cancelled: inventory::Cancelled =
         Arc::new(move || counter.fetch_add(1, Ordering::SeqCst) >= 2);
     let probe: Arc<dyn Probe> = Arc::new(CountingProbe::default());
-    let got = inventory::scan(&models, probe.clone(), states.suite_db(), cancelled).await;
+    let got = inventory::scan(
+        &models,
+        &NO_FOLDERS,
+        probe.clone(),
+        states.suite_db(),
+        cancelled,
+    )
+    .await;
     assert_eq!(got, Err(inventory::ScanError::Cancelled));
     assert_eq!(asked.load(Ordering::SeqCst), 3, "stopped inside the file");
     // Nothing half-hashed was kept: the next scan hashes it.
     let counting = Arc::new(CountingProbe::default());
     let p: Arc<dyn Probe> = counting.clone();
-    let files = inventory::scan(&models, p, states.suite_db(), Arc::new(|| false))
-        .await
-        .unwrap();
+    let files = inventory::scan(
+        &models,
+        &NO_FOLDERS,
+        p,
+        states.suite_db(),
+        Arc::new(|| false),
+    )
+    .await
+    .unwrap()
+    .files;
     assert_eq!(counting.0.load(Ordering::SeqCst), 1);
     assert!(files[0].sha256.is_some());
 }
@@ -1227,9 +1257,16 @@ async fn a_linked_folder_that_loops_lists_each_model_once() {
     junction(&models.join("loop"), &models);
     let counting = Arc::new(CountingProbe::default());
     let p: Arc<dyn Probe> = counting.clone();
-    let files = inventory::scan(&models, p, states.suite_db(), Arc::new(|| false))
-        .await
-        .unwrap();
+    let files = inventory::scan(
+        &models,
+        &NO_FOLDERS,
+        p,
+        states.suite_db(),
+        Arc::new(|| false),
+    )
+    .await
+    .unwrap()
+    .files;
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, [r"checkpoints\a.safetensors"]);
     assert_eq!(counting.0.load(Ordering::SeqCst), 1, "hashed once");
@@ -1273,7 +1310,7 @@ async fn model_check_is_skipped_when_comfyui_runs_with_other_model_paths() {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     attach(&env, &fake, true);
-    env.suite_toml_set("[engines.comfyui]\nextra_args = ['--extra-model-paths-config=x.yaml']\n");
+    env.suite_toml_set("[engines.comfyui]\nextra_args = ['--models-directory=m']\n");
     let rig = Rig::new(&env);
     rig.ready().await;
     rig.observed().await;
@@ -1608,11 +1645,17 @@ async fn families_are_cached_by_identity_and_read_once() {
     lil_testkit::files::write_file(&models.join(r"text\b.gguf"), &gguf("arch-g"));
     let scan = |p: &Arc<OpenedProbe>| {
         let p: Arc<dyn Probe> = p.clone();
-        inventory::scan(&models, p, states.suite_db(), Arc::new(|| false))
+        inventory::scan(
+            &models,
+            &NO_FOLDERS,
+            p,
+            states.suite_db(),
+            Arc::new(|| false),
+        )
     };
 
     let probe = Arc::new(OpenedProbe::default());
-    let first = scan(&probe).await.unwrap();
+    let first = scan(&probe).await.unwrap().files;
     assert_eq!(
         probe.opened(),
         ["a.safetensors", "b.gguf"],
@@ -1622,7 +1665,7 @@ async fn families_are_cached_by_identity_and_read_once() {
     assert_eq!(families, [Some("arch-x"), Some("arch-g")]);
 
     let probe = Arc::new(OpenedProbe::default());
-    let second = scan(&probe).await.unwrap();
+    let second = scan(&probe).await.unwrap().files;
     assert!(probe.opened().is_empty(), "{:?}", probe.opened());
     assert_eq!(second, first);
 
@@ -1632,7 +1675,7 @@ async fn families_are_cached_by_identity_and_read_once() {
         &models.join(r"linked\a_link.safetensors"),
     );
     let probe = Arc::new(OpenedProbe::default());
-    let third = scan(&probe).await.unwrap();
+    let third = scan(&probe).await.unwrap().files;
     assert!(probe.opened().is_empty(), "{:?}", probe.opened());
     let linked = third
         .iter()
@@ -1644,7 +1687,7 @@ async fn families_are_cached_by_identity_and_read_once() {
     // A changed file is read again, header and all.
     touch_later(&models.join(r"text\b.gguf"));
     let probe = Arc::new(OpenedProbe::default());
-    let fourth = scan(&probe).await.unwrap();
+    let fourth = scan(&probe).await.unwrap().files;
     assert_eq!(probe.opened(), ["b.gguf"]);
     let b = fourth.iter().find(|f| f.path == r"text\b.gguf").unwrap();
     assert_eq!(b.family.as_deref(), Some("arch-g"));
@@ -1673,9 +1716,10 @@ async fn pickle_formats_are_never_parsed() {
     let db = states.suite_db();
     let probe = Arc::new(OpenedProbe::default());
     let p: Arc<dyn Probe> = probe.clone();
-    let first = inventory::scan(&models, p, db.clone(), Arc::new(|| false))
+    let first = inventory::scan(&models, &NO_FOLDERS, p, db.clone(), Arc::new(|| false))
         .await
-        .unwrap();
+        .unwrap()
+        .files;
     assert_eq!(
         probe.opened(),
         ["m.bin", "m.ckpt", "m.pt", "m.pth", "s.sft"],
@@ -1694,9 +1738,10 @@ async fn pickle_formats_are_never_parsed() {
     drop(conn);
     let probe = Arc::new(OpenedProbe::default());
     let p: Arc<dyn Probe> = probe.clone();
-    let second = inventory::scan(&models, p, db, Arc::new(|| false))
+    let second = inventory::scan(&models, &NO_FOLDERS, p, db, Arc::new(|| false))
         .await
-        .unwrap();
+        .unwrap()
+        .files;
     assert_eq!(probe.opened(), ["s.sft"], "no pickle file was opened");
     assert_eq!(second, first);
 }
@@ -2101,20 +2146,21 @@ async fn a_family_read_that_fails_is_read_again() {
     let st = safetensors(&json!({"__metadata__": {"modelspec.architecture": "arch-x"}}));
     lil_testkit::files::write_file(&models.join("a.safetensors"), &st);
     let db = states.suite_db();
-    let scan =
-        |probe: Arc<dyn Probe>| inventory::scan(&models, probe, db.clone(), Arc::new(|| false));
+    let scan = |probe: Arc<dyn Probe>| {
+        inventory::scan(&models, &NO_FOLDERS, probe, db.clone(), Arc::new(|| false))
+    };
     scan(Arc::new(SystemProbe)).await.unwrap();
     let conn = rusqlite::Connection::open(db.path()).unwrap();
     conn.execute("UPDATE model_hashes SET family = NULL, family_read = 0", [])
         .unwrap();
     drop(conn);
 
-    let closed = scan(Arc::new(ClosedProbe)).await.unwrap();
+    let closed = scan(Arc::new(ClosedProbe)).await.unwrap().files;
     assert_eq!(closed[0].family, None);
     assert!(closed[0].sha256.is_some(), "the cached hash stays");
     assert_eq!(family_read(&db, "a.safetensors"), 0, "to be read again");
 
-    let read = scan(Arc::new(SystemProbe)).await.unwrap();
+    let read = scan(Arc::new(SystemProbe)).await.unwrap().files;
     assert_eq!(read[0].family.as_deref(), Some("arch-x"));
     assert_eq!(family_read(&db, "a.safetensors"), 1);
 }
@@ -2155,5 +2201,64 @@ async fn models_report_does_not_guess_from_an_unreadable_registry() {
             assert_eq!(states_of(e), ["duplicate", "unknown_family"], "{e}");
             assert!(e.get("model_id").is_none(), "{e}");
         }
+    }
+}
+
+/// The report lists a file of an extra folder as if it stood below `models`, and says nothing
+/// more of it than of any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-130, CORE-164
+async fn models_report_lists_the_extra_model_folders() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake, true);
+    let shared = env.root().join("shared");
+    lil_testkit::files::write_file(&fake.root().join(r"models\loras\own.safetensors"), b"own");
+    lil_testkit::files::write_file(&shared.join(r"l\extra.safetensors"), b"extra");
+    lil_testkit::files::write_file(&fake.root().join("extra_model_paths.yaml"), b"a: {\n");
+    let yaml = env.root().join("more.yaml");
+    lil_testkit::files::write_file(&yaml, b"a:\n  base_path: shared\n  loras: l\n");
+    let yaml = yaml.to_str().unwrap();
+    fake.set_argv(&["main.py", "--extra-model-paths-config", yaml]);
+    let rig = Rig::new(&env);
+    rig.ready().await;
+    // The root's own file can't be read: the inventory goes on.
+    rig.observed().await;
+    let report = inventory::models_report(&rig.engines).await.unwrap();
+    let paths: Vec<&str> = report.models.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [r"loras\extra.safetensors", r"loras\own.safetensors"]
+    );
+    let text = serde_json::to_string(&report.models).unwrap();
+    assert!(!text.contains("shared"), "{text}");
+}
+
+/// Where ComfyUI looks for models is what the running one was started with, else what the core
+/// would start it with, else what was last known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-130
+async fn model_args_are_the_running_engines_or_the_next_ones() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    let table = |autostart: bool| {
+        env.suite_toml_set(&format!(
+            "[engines.comfyui]\nport = {}\nroot = '{}'\nautostart = {autostart}\n\
+             extra_args = ['--mine']\n",
+            fake.port(),
+            fake.root().to_str().unwrap()
+        ));
+    };
+    fake.set_argv(&["main.py", "--theirs"]);
+    for (autostart, stopped) in [(false, vec!["main.py", "--theirs"]), (true, vec!["--mine"])] {
+        table(autostart);
+        let rig = Rig::new(&env);
+        assert_eq!(rig.engines.model_args(), ["--mine"], "nothing seen yet");
+        rig.ready().await;
+        assert_eq!(rig.engines.model_args(), ["main.py", "--theirs"]);
+        fake.refuse_http(true);
+        rig.engines.tick().await;
+        assert_eq!(rig.comfy().await.state, EngineState::Stopped);
+        assert_eq!(rig.engines.model_args(), stopped);
+        fake.refuse_http(false);
+        rig.close().await;
     }
 }

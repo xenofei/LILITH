@@ -204,6 +204,13 @@ const FIXTURES: &[Fixture] = &[
         knobs: &[],
     },
     Fixture {
+        name: "extra_model_paths_broken",
+        before_start: comfyui_with_a_broken_paths_file,
+        after_fence: Some(start_comfyui),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
         name: "telemetry_db_held",
         before_start: telemetry_db_held,
         after_fence: Some(let_telemetry_db_go),
@@ -327,7 +334,7 @@ fn comfyui_output_is_a_file(env: &TestEnv, _ws: &Path) {
     ));
 }
 
-/// Starts the owned ComfyUI and waits for a report: the inbox's, or the exit's.
+/// Starts the owned ComfyUI and waits for a report: the inbox's, the exit's or the inventory's.
 fn start_comfyui(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
     pipe.tool_ok(
         "engines.start",
@@ -343,6 +350,20 @@ fn comfyui_that_exits(env: &TestEnv, _ws: &Path) {
     let root = comfy_root(env);
     write_file(&root.join("main.py"), b"");
     write_file(&root.join("fake-exit"), b"");
+    let text = |p: &Path| p.to_str().expect("a UTF-8 test path").to_string();
+    env.suite_toml_set(&format!(
+        "[engines.comfyui]\nroot = '{}'\npython = '{}'\nport = {}\nautostart = false\n",
+        text(&root),
+        text(&lil_testkit::ensure_built().fake_comfyui),
+        lil_testkit::free_loopback_port()
+    ));
+}
+
+/// An owned ComfyUI (the kit's fake) whose extra model paths file isn't one.
+fn comfyui_with_a_broken_paths_file(env: &TestEnv, _ws: &Path) {
+    let root = comfy_root(env);
+    write_file(&root.join("main.py"), b"");
+    write_file(&root.join("extra_model_paths.yaml"), b"- a list\n");
     let text = |p: &Path| p.to_str().expect("a UTF-8 test path").to_string();
     env.suite_toml_set(&format!(
         "[engines.comfyui]\nroot = '{}'\npython = '{}'\nport = {}\nautostart = false\n",

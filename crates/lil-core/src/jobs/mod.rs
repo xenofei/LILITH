@@ -97,6 +97,7 @@
 //! the next start's recovery marks it `interrupted` with its result, as after a crash).
 
 pub mod estimate;
+mod kept;
 pub mod pause;
 pub mod queue;
 pub mod record;
@@ -122,7 +123,7 @@ use serde::{Deserialize, Serialize};
 use crate::events::EventBus;
 use crate::pipeline::RecordPlan;
 use crate::state::StateDb;
-use crate::store::Writer;
+use crate::store::{Writer, WsPath};
 use crate::workspace::OpenWorkspace;
 
 pub use runner::{Jobs, RETRY_ACTION, cancelled_error};
@@ -709,6 +710,10 @@ impl JsonSchema for Surface {
 /// Told the jobs a recovery held (P4a-R41), in queue order ([`Jobs::set_restart_hold_sink`]).
 pub type RestartHoldSink = Arc<dyn Fn(Vec<JobId>) + Send + Sync>;
 
+/// Told a workspace whose jobs were just recovered ([`Jobs::set_recovered_sink`]). The call that
+/// used the workspace first waits for it: it starts what it has to do and returns.
+pub type RecoveredSink = Arc<dyn Fn(&Arc<OpenWorkspace>) + Send + Sync>;
+
 /// Told of a job's end before its final row is written ([`Jobs::set_end_hook`]).
 pub type JobEndHook = Arc<dyn Fn(&JobId) + Send + Sync>;
 
@@ -857,7 +862,7 @@ pub struct ExecWindow {
     pub ok: bool,
 }
 
-/// What a handler returns for a job that worked.
+/// What a handler returns for a job that is done.
 #[derive(Debug)]
 pub struct JobDone {
     pub structured: serde_json::Value,
@@ -865,6 +870,13 @@ pub struct JobDone {
     /// Applied through `apply_record` in the job's workspace once the completions ran.
     pub record: Option<RecordPlan>,
     pub windows: Vec<ExecWindow>,
+    /// Why the job ended before all of its work was done, when it is done with a part of it:
+    /// `job.cancelled` for a cancel. The runner ends the job as any other; the completions read
+    /// it (its error is a failure's, and its time measured only a part of the work).
+    pub stopped: Option<Box<ErrorBody>>,
+    /// The folders of the workspace that may hold the job's files when `record` can't be applied:
+    /// the error names the first one that does.
+    pub folders: Vec<WsPath>,
 }
 
 /// Why a job's attempt didn't work.
@@ -1078,6 +1090,13 @@ impl JobCtx {
         self.jobs.report(&self.id, |r| r.indeterminate = false);
     }
 
+    /// Whether the job is being cancelled, so its end is final: `job.cancel` turns `true` as well
+    /// when the job only gives way to another one or its lane's pause withdrew its prompt, and it
+    /// runs again then.
+    pub fn cancelling(&self) -> bool {
+        self.jobs.flags(self.id.as_str()).0
+    }
+
     /// Runs the fail point `name` (`jobs.after_post`, `jobs.after_outputs`): the handler
     /// treats an `Err` as the failure of the step that follows.
     ///
@@ -1260,6 +1279,13 @@ pub trait JobCompletion: Send + Sync {
     /// registration order: never for a job whose Record step failed or that a shutdown marked
     /// `interrupted` (`meter` writes the job's history here, Appendix G). Nothing by default.
     fn succeeded<'a>(&'a self, _job: &'a JobCtx) -> JobFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Runs when a job that worked, so whose [`JobCompletion::completed`] had an `ok` outcome,
+    /// ends as `failed` after all because its Record step failed: just before that end is
+    /// written, in registration order, with the error the job ends with. Nothing by default.
+    fn record_failed<'a>(&'a self, _job: &'a JobCtx, _error: &'a ErrorBody) -> JobFuture<'a, ()> {
         Box::pin(std::future::ready(()))
     }
 }

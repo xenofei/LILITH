@@ -38,6 +38,8 @@ pub fn job_kind_word(kind: &str) -> Option<&'static str> {
         "comfy.install_node" => Some("Node pack install"),
         "test.job" => Some("Test job"),
         "assistant_task" => Some("Director task"),
+        "image.generate" => Some("Pictures"),
+        "image.finish" => Some("Finish a picture"),
         "backup.run" => Some("Backup"),
         "backup.restore" => Some("Restore from backup"),
         "integrity.run" => Some("Integrity check"),

@@ -382,7 +382,7 @@ fn refuse_abbreviated_folders(extra_args: &[String]) -> Result<(), ErrorBody> {
 
 /// `flag` (`--listen`), `flag=…`, or an abbreviation of it (`--lis`): argparse accepts any
 /// unique prefix of a long option.
-fn is_flag(arg: &str, flag: &str) -> bool {
+pub(crate) fn is_flag(arg: &str, flag: &str) -> bool {
     let name = arg.split_once('=').map_or(arg, |(name, _)| name);
     name.len() >= 3 && name.starts_with("--") && flag.starts_with(name)
 }

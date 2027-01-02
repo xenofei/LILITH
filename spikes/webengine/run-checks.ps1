@@ -4,6 +4,10 @@
   spikes/webengine/results/webengine.json.
 
 .DESCRIPTION
+  ComfyUI is the one at -ComfyUrl. The app, its navigation pin and the evaluation follow that address.
+  Loads are queued in the page since frontend 1.58.5, so every load is waited for by its result; the
+  times are only recorded.
+
   Phases (each one is a separate run of webengine.exe):
     hidden   the visible view stays on about:blank; the hidden off-the-record page converts the two
              fixtures 10 times (alternating). ComfyUI's user\default folder is snapshotted before and
@@ -14,42 +18,61 @@
              captured in the page); one plain "Export" too; then off-origin navigation attempts.
     down     ComfyUI stopped: loadGraph must end in error:unreachable or a logged 5 s timeout, and the
              app must stay responsive.
-    firstboot (informational) a scratch ComfyUI on 127.0.0.1:8189 with its own empty
-             --user-directory / --temp-directory under build\scratch-comfy; two app runs with one
+    firstboot (informational) a scratch ComfyUI on the next port (127.0.0.1:8189 by default) with its
+             own empty --user-directory / --temp-directory under build\scratch-comfy; two app runs with one
              hidden conversion each; records what a first frontend boot writes. Stopped afterwards.
   Controls (details.controls): the snapshot diff detects an edit and an added file in a scratch
   folder; the real user\ folder is identical from before any ComfyUI start to the end.
   Criterion evaluation:
-    1  loadGraph: flag "ok" within 3 s; one more workflow tab; every tab open before is still open
+    1  loadGraph: flag "ok"; one more workflow tab; every tab open before is still open
        and the previously active tab's nodes and links are unchanged; PageDriver's load_graph_call
        line shows script_ok/sent and base64_chars == base64 length of the stamped fixture bytes.
        Negative probe: 5 hostile arguments (quote, backslash, '<', raw JSON, trailing newline) are
        each refused ("argument rejected", nothing sent, no flag) and the tabs stay unchanged.
-    2  readGraph: node ids (top level and subgraphs) and links equal the stamped fixture, and
-       extra.worldwright survives.
+    2  readGraph: node ids (top level and subgraphs) and links equal the stamped fixture, each link
+       compared by the names of its output and input, and extra.worldwright survives. Whether the slot
+       numbers are equal too is only recorded.
     3  hidden output == the visible tab's Export (API) for both fixtures (JSON with sorted keys).
     4  user\default snapshot (file list, sha256, comfy.settings.json content) identical before and
        after the hidden phase. Recorded either way (decision input for IMG-124).
     5  every export download is cancelled in downloadRequested, downloadAttempts counts them, no new
        file in the user's Downloads folder, and the profile's own download folder stays empty.
     6  https://example.com refused in the visible view (navigationRequested) and in the hidden page
-       (acceptNavigationRequest override); both stay on 127.0.0.1:8188; window.open refused too.
+       (acceptNavigationRequest override); both stay on ComfyUI's address; window.open refused too.
     7  ComfyUI down: flag error:unreachable, or no flag and a load_graph_timeout log line after 5 s;
        heartbeats keep coming; exit code 0.
 
-  ComfyUI is started on 127.0.0.1:8188 only if it is not already running, and only a process this
-  script started is stopped. If ComfyUI was already running, the down phase is not run
-  (criterion 7: not_verified).
+  ComfyUI is started at -ComfyUrl only if nothing answers there, and only a process this script
+  started is stopped. If ComfyUI was already running, the down phase is not run (criterion 7:
+  not_verified).
+  Each phase opens a window. With `$env:QT_QPA_PLATFORM = 'offscreen'` none opens, and the screenshots
+  are empty.
+
+.PARAMETER ComfyUrl
+  ComfyUI's address, always on 127.0.0.1.
+.PARAMETER ComfyDir
+  The folder with ComfyUI's main.py.
+.PARAMETER ComfyPython
+  The Python that runs it.
+.PARAMETER ComfyUserDir
+  Its user folder, which the snapshots compare. A ComfyUI that this script starts uses it.
+.PARAMETER ExtraModelPaths
+  A file for --extra-model-paths-config, for a ComfyUI that this script starts.
 
 .EXAMPLE
   pwsh -File spikes/webengine/run-checks.ps1
+.EXAMPLE
+  pwsh -File spikes/webengine/run-checks.ps1 -ComfyUrl http://127.0.0.1:8189 -ComfyDir D:\ComfyUI-copy -ComfyPython D:\ComfyUI-copy\.venv\Scripts\python.exe
 #>
 param(
+    [ValidatePattern('^http://127\.0\.0\.1:\d+$')]
+    [string]$ComfyUrl     = 'http://127.0.0.1:8188',
+    [string]$ComfyDir     = (Join-Path $env:USERPROFILE 'ComfyUI\ComfyUI'),
     [string]$ComfyPython  = (Join-Path $env:USERPROFILE 'ComfyUI\.venv\Scripts\python.exe'),
-    [string]$ComfyMain    = (Join-Path $env:USERPROFILE 'ComfyUI\ComfyUI\main.py'),
     # The brief names %USERPROFILE%\ComfyUI\user\default; ComfyUI's root is ComfyUI\ComfyUI, so the
     # real folder is the one below. Both are recorded in the results.
-    [string]$ComfyUserDir = (Join-Path $env:USERPROFILE 'ComfyUI\ComfyUI\user'),
+    [string]$ComfyUserDir = (Join-Path $ComfyDir 'user'),
+    [string]$ExtraModelPaths = '',
     [string]$BriefUserDefault = (Join-Path $env:USERPROFILE 'ComfyUI\user\default'),
     [int]$Conversions = 10,
     [switch]$NoBuild,
@@ -66,7 +89,8 @@ $Results  = Join-Path $Root 'results'
 $Fixtures = Join-Path $Root 'fixtures'
 $ProfileDir  = Join-Path $Build 'profile'
 $ExeName  = 'webengine.exe'
-$ComfyUrl = 'http://127.0.0.1:8188'
+$ComfyMain = Join-Path $ComfyDir 'main.py'
+$ComfyPort = ([uri]$ComfyUrl).Port
 $Downloads = Join-Path $env:USERPROFILE 'Downloads'
 $FixtureNames = @('zimage_t2i', 'subgraph_muted')
 
@@ -115,6 +139,13 @@ function Test-Comfy {
     catch { $false }
 }
 
+# The arguments of a ComfyUI that this script starts.
+function Get-ComfyArgs([int]$port, [string]$userDir) {
+    $a = @("`"$ComfyMain`"", '--listen', '127.0.0.1', '--port', "$port", '--user-directory', "`"$userDir`"")
+    if ($ExtraModelPaths) { $a += @('--extra-model-paths-config', "`"$ExtraModelPaths`"") }
+    $a
+}
+
 # Starts the app, polls Process.Responding once a second, kills it after $TimeoutSec.
 function Invoke-App([string]$exe, [string[]]$appArgs, [int]$TimeoutSec = 240) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
@@ -149,14 +180,14 @@ function Remove-BuildDir([string]$path) {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
 }
 
-function Invoke-Phase([string]$phase, [string[]]$more = @(), [string]$tag = $phase) {
+function Invoke-Phase([string]$phase, [string[]]$more = @(), [string]$tag = $phase, [string]$origin = $ComfyUrl) {
     $log = Join-Path $Runs "$tag.jsonl"
     $out = Join-Path $Runs $tag
     Remove-Item $log -ErrorAction SilentlyContinue
     Remove-BuildDir $out
     New-Item -ItemType Directory -Force $out | Out-Null
     $shot = Join-Path $Runs "$tag.png"
-    $appArgs = @('--log', $log, '--phase', $phase, '--fixtures', $Fixtures, '--out', $out,
+    $appArgs = @('--log', $log, '--phase', $phase, '--origin', $origin, '--fixtures', $Fixtures, '--out', $out,
                  '--profile-dir', $ProfileDir, '--screenshot', $shot, '--heartbeat', '250') + $more
     $run = Invoke-App (Join-Path $BinDir $ExeName) $appArgs
     [ordered]@{ log = $log; out = $out; screenshot = $shot; run = $run; events = (Read-Log $log) }
@@ -222,20 +253,37 @@ function Get-TextSha([string]$text) {
 }
 
 # --- graph structure (criterion 2) ------------------------------------------------------------
-function Get-GraphShape($g) {
-    $linkKey = { param($l)
-        if ($l -is [System.Collections.IList]) { ($l[0..5] | ForEach-Object { "$_" }) -join ',' }
-        else { (@($l.id, $l.origin_id, $l.origin_slot, $l.target_id, $l.target_slot, $l.type) | ForEach-Object { "$_" }) -join ',' } }
-    $shape = [ordered]@{
-        nodes = @($g.nodes | ForEach-Object { [string]$_.id } | Sort-Object)
-        links = @($g.links | ForEach-Object { & $linkKey $_ } | Sort-Object)
-        subgraphs = [ordered]@{}
+function Get-LinkFields($l) {
+    if ($l -is [System.Collections.IList]) { return @($l[0..5]) }
+    @($l.id, $l.origin_id, $l.origin_slot, $l.target_id, $l.target_slot, $l.type)
+}
+# A slot by its name, as the frontend numbers a node's inputs anew when it loads a graph (1.61.21 also
+# lists the inputs that are widgets). -10 and -20 are a subgraph's own inputs and outputs.
+function Get-SlotName($part, $byId, $node, $slot, [string]$side) {
+    if ($byId.ContainsKey("$node")) { return $byId["$node"].$side[$slot].name }
+    if ("$node" -eq '-10') { return $part.inputs[$slot].name }
+    $part.outputs[$slot].name
+}
+function Get-PartShape($part, [bool]$slotNumbers) {
+    $byId = @{}
+    foreach ($n in $part.nodes) { $byId["$($n.id)"] = $n }
+    [ordered]@{
+        nodes = @($part.nodes | ForEach-Object { [string]$_.id } | Sort-Object)
+        links = @(foreach ($l in $part.links) {
+            $id, $from, $out, $to, $in, $type = Get-LinkFields $l
+            if (-not $slotNumbers) {
+                $out = Get-SlotName $part $byId $from $out 'outputs'
+                $in = Get-SlotName $part $byId $to $in 'inputs'
+            }
+            "$id,$from,$out,$to,$in,$type"
+        }) | Sort-Object
     }
+}
+function Get-GraphShape($g, [bool]$slotNumbers = $false) {
+    $shape = Get-PartShape $g $slotNumbers
+    $shape.subgraphs = [ordered]@{}
     foreach ($s in @($g.definitions.subgraphs)) {
-        if (-not $s) { continue }
-        $shape.subgraphs[[string]$s.id] = [ordered]@{
-            nodes = @($s.nodes | ForEach-Object { [string]$_.id } | Sort-Object)
-            links = @($s.links | ForEach-Object { & $linkKey $_ } | Sort-Object) }
+        if ($s) { $shape.subgraphs[[string]$s.id] = Get-PartShape $s $slotNumbers }
     }
     $shape
 }
@@ -282,18 +330,19 @@ $snapRealStart = Get-DirSnapshot $ComfyUserDir
 $started = $null
 $comfyWasUp = Test-Comfy
 if (-not $comfyWasUp) {
-    Write-Host 'starting ComfyUI on 127.0.0.1:8188 ...'
-    $started = Start-Process -FilePath $ComfyPython -ArgumentList @($ComfyMain, '--listen', '127.0.0.1', '--port', '8188') `
+    Write-Host "starting ComfyUI at $ComfyUrl ..."
+    New-Item -ItemType Directory -Force $ComfyUserDir | Out-Null
+    $started = Start-Process -FilePath $ComfyPython -ArgumentList (Get-ComfyArgs $ComfyPort $ComfyUserDir) `
         -WorkingDirectory (Split-Path $ComfyMain) -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $Runs 'comfy.out.log') -RedirectStandardError (Join-Path $Runs 'comfy.err.log')
     $deadline = (Get-Date).AddSeconds(240)
     while (-not (Test-Comfy) -and (Get-Date) -lt $deadline -and -not $started.HasExited) { Start-Sleep -Seconds 2 }
 }
-$extra.comfy = [ordered]@{ was_running = $comfyWasUp; started_by_script = [bool]$started }
+$extra.comfy = [ordered]@{ url = $ComfyUrl; was_running = $comfyWasUp; started_by_script = [bool]$started }
 $hidden = $null; $visible = $null
 $userDefault = Join-Path $ComfyUserDir 'default'
 try {
-    if (-not (Test-Comfy)) { throw 'ComfyUI did not answer /system_stats on 127.0.0.1:8188' }
+    if (-not (Test-Comfy)) { throw "ComfyUI did not answer /system_stats at $ComfyUrl" }
     $extra.comfy.system_stats = (Invoke-RestMethod "$ComfyUrl/system_stats" -TimeoutSec 5).system | Select-Object comfyui_version, python_version, pytorch_version
 
     $snap0 = Get-DirSnapshot $userDefault
@@ -333,6 +382,7 @@ if ($comfyWasUp) {
 # Evaluation.
 # ==============================================================================================
 $hev = $hidden.events; $vev = $visible.events
+$extra.comfy.frontend_version = (Get-Events $vev 'tabs_initial' | Select-Object -First 1).tabs.frontend
 $extra.runs = [ordered]@{
     hidden = [ordered]@{ log = $hidden.log; exit_code = $hidden.run.exit_code; timed_out = $hidden.run.timed_out; wall_ms = $hidden.run.wall_ms }
     visible = [ordered]@{ log = $visible.log; exit_code = $visible.run.exit_code; timed_out = $visible.run.timed_out; wall_ms = $visible.run.wall_ms }
@@ -365,7 +415,7 @@ foreach ($name in $FixtureNames) {
     $stampedFile = Join-Path $visible.out "$name.stamped.json"
     $expectedB64 = if (Test-Path $stampedFile) { [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($stampedFile)).Length } else { -1 }
     $sentAsB64 = [bool]($call -and $call.script_ok -and $call.sent -and ($call.base64_chars -eq $ev.base64_chars) -and ($call.base64_chars -eq $expectedB64))
-    $ok1 = ($ev.flag -eq 'ok') -and ($ev.flag_ms -le 3000) -and $kept -and $newTab -and $prevIntact -and $sentAsB64
+    $ok1 = ($ev.flag -eq 'ok') -and $kept -and $newTab -and $prevIntact -and $sentAsB64
     $c1rows += [ordered]@{ fixture = $name; pass = [bool]$ok1; request_id = $ev.request_id; flag = $ev.flag; flag_ms = $ev.flag_ms
                            tabs_before = $beforePaths; tabs_after = $afterPaths; active_before = $prevActive; active_after = $a.active
                            previous_tab_kept = $kept; new_tab = $newTab; previous_tab_shape_unchanged = [bool]$prevIntact
@@ -380,9 +430,10 @@ foreach ($name in $FixtureNames) {
     $rg = Get-Content -Raw -Encoding utf8 $readPath | ConvertFrom-Json -Depth 100
     $sf = Get-GraphShape $fx; $sr = Get-GraphShape $rg
     $jf = $sf | ConvertTo-Json -Depth 10 -Compress; $jr = $sr | ConvertTo-Json -Depth 10 -Compress
+    $sameNumbers = ((Get-GraphShape $fx $true) | ConvertTo-Json -Depth 10 -Compress) -eq ((Get-GraphShape $rg $true) | ConvertTo-Json -Depth 10 -Compress)
     $stampF = $fx.extra.worldwright | ConvertTo-Json -Compress; $stampR = $rg.extra.worldwright | ConvertTo-Json -Compress
     $ok2 = ($jf -eq $jr) -and ($null -ne $rg.extra.worldwright) -and ($stampF -eq $stampR)
-    $c2rows += [ordered]@{ fixture = $name; pass = [bool]$ok2; shape_equal = ($jf -eq $jr); stamp_equal = ($stampF -eq $stampR)
+    $c2rows += [ordered]@{ fixture = $name; pass = [bool]$ok2; shape_equal = ($jf -eq $jr); slot_numbers_equal = $sameNumbers; stamp_equal = ($stampF -eq $stampR)
                            stamp_sent = $fx.extra.worldwright; stamp_read = $rg.extra.worldwright
                            fixture_shape = $sf; readgraph_shape = if ($jf -eq $jr) { 'same as fixture_shape' } else { $sr }
                            readgraph_bytes = (Get-Item $readPath).Length }
@@ -512,11 +563,12 @@ if ($down) {
 
 # ==============================================================================================
 # First boot against a scratch ComfyUI (informational, the basis of the IMG-124 caveat): its own
-# --user-directory and --temp-directory under build\scratch-comfy, port 8189 on loopback. Two app
+# --user-directory and --temp-directory under build\scratch-comfy, the next port on loopback. Two app
 # runs, one hidden conversion each; the scratch user folder is snapshotted before ComfyUI starts,
 # once it is up, and after each run. The real user folder is not involved; the process is stopped.
 # ==============================================================================================
-$ScratchUrl = 'http://127.0.0.1:8189'
+$ScratchPort = $ComfyPort + 1
+$ScratchUrl = "http://127.0.0.1:$ScratchPort"
 $scratchRoot = Join-Path $Build 'scratch-comfy'
 $scratchUser = Join-Path $scratchRoot 'user'
 $scratchTemp = Join-Path $scratchRoot 'temp'
@@ -527,21 +579,21 @@ function Get-SettingsText([string]$userDir) {
 }
 function Get-FileList($snap) { @($snap.files | ForEach-Object { "$($_.path) ($($_.size) B)" }) }
 $firstBoot = [ordered]@{ scratch_user_dir = $scratchUser; origin = $ScratchUrl }
-if ((Test-Scratch) -or (Get-NetTCPConnection -LocalPort 8189 -State Listen -ErrorAction SilentlyContinue)) {
-    $firstBoot.not_run = 'port 8189 is in use'
+if ((Test-Scratch) -or (Get-NetTCPConnection -LocalPort $ScratchPort -State Listen -ErrorAction SilentlyContinue)) {
+    $firstBoot.not_run = "port $ScratchPort is in use"
 } else {
     Remove-BuildDir $scratchRoot
     New-Item -ItemType Directory -Force $scratchUser, $scratchTemp | Out-Null
     $fbPre = Get-DirSnapshot $scratchUser
-    Write-Host 'starting a scratch ComfyUI on 127.0.0.1:8189 (own user and temp directories) ...'
-    $sp = Start-Process -FilePath $ComfyPython -ArgumentList @($ComfyMain, '--listen', '127.0.0.1', '--port', '8189',
-            '--user-directory', $scratchUser, '--temp-directory', $scratchTemp) `
+    Write-Host "starting a scratch ComfyUI at $ScratchUrl (own user and temp directories) ..."
+    $sp = Start-Process -FilePath $ComfyPython `
+        -ArgumentList ((Get-ComfyArgs $ScratchPort $scratchUser) + @('--temp-directory', "`"$scratchTemp`"")) `
         -WorkingDirectory (Split-Path $ComfyMain) -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $Runs 'scratch-comfy.out.log') -RedirectStandardError (Join-Path $Runs 'scratch-comfy.err.log')
     try {
         $deadline = (Get-Date).AddSeconds(240)
         while (-not (Test-Scratch) -and (Get-Date) -lt $deadline -and -not $sp.HasExited) { Start-Sleep -Seconds 2 }
-        if (-not (Test-Scratch)) { $firstBoot.not_run = 'scratch ComfyUI did not answer on 127.0.0.1:8189' }
+        if (-not (Test-Scratch)) { $firstBoot.not_run = "scratch ComfyUI did not answer at $ScratchUrl" }
         else {
             Start-Sleep -Seconds 2
             $fbUp = Get-DirSnapshot $scratchUser
@@ -552,7 +604,7 @@ if ((Test-Scratch) -or (Get-NetTCPConnection -LocalPort 8189 -State Listen -Erro
             $prevSnap = $fbUp
             foreach ($k in 1, 2) {
                 Write-Host "phase firstboot (run $k) ..."
-                $r = Invoke-Phase 'firstboot' @('--origin', $ScratchUrl) "firstboot-$k"
+                $r = Invoke-Phase 'firstboot' @() "firstboot-$k" $ScratchUrl
                 Start-Sleep -Seconds 1
                 $snapK = Get-DirSnapshot $scratchUser
                 $conv = Get-Events $r.events 'firstboot_convert' | Select-Object -Last 1

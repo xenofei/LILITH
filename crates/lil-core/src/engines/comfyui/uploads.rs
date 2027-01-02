@@ -65,19 +65,22 @@ impl Uploads {
     /// Takes a reference to the file `src` in ComfyUI and returns its upload name. It is read
     /// once (at most [`MAX_UPLOAD_BYTES`]); the bytes hashed are the bytes sent. It is
     /// uploaded only when no row has it yet, or (with `root` known) when it is missing from
-    /// `<root>\input`. `src` is checked by the caller (the handler confines it).
+    /// `<root>\input`. `src` is checked by the caller (the handler confines it); with `sha256`, the
+    /// bytes have to have that hash.
     ///
     /// # Errors
     /// [`ComfyError`] of the read or the upload ([`ComfyError::Io`] for a file that can't be
-    /// read or is too large); no reference is taken then.
+    /// read or is too large, [`ComfyError::OtherSource`] for one with another hash); no reference
+    /// is taken then.
     pub async fn acquire(
         &self,
         client: &ComfyClient,
         src: &Path,
+        sha256: Option<&str>,
         root: Option<&Path>,
     ) -> Result<String, ComfyError> {
         let path = src.to_path_buf();
-        let (bytes, sha256) = tokio::task::spawn_blocking(move || {
+        let (bytes, found) = tokio::task::spawn_blocking(move || {
             use std::io::Read as _;
             let file = std::fs::File::open(lil_platform::fs::long_path(&path))
                 .map_err(|e| ComfyError::Io(format!("the input can't be read: {e}")))?;
@@ -90,12 +93,15 @@ impl Uploads {
                     "the input is larger than {MAX_UPLOAD_BYTES} bytes"
                 )));
             }
-            let sha256 = hex(&Sha256::digest(&bytes));
-            Ok((bytes, sha256))
+            let found = hex(&Sha256::digest(&bytes));
+            Ok((bytes, found))
         })
         .await
         .map_err(|e| ComfyError::Io(e.to_string()))??;
-        let name = upload_name(&sha256, src);
+        if sha256.is_some_and(|expected| expected != found) {
+            return Err(ComfyError::OtherSource);
+        }
+        let name = upload_name(&found, src);
         let now = self.now();
         let key = name.clone();
         let taken = self
@@ -121,7 +127,7 @@ impl Uploads {
             return Err(e);
         }
         if !taken {
-            let (key, hash) = (name.clone(), sha256);
+            let (key, hash) = (name.clone(), found);
             self.db
                 .call(move |conn| {
                     conn.execute(
@@ -246,5 +252,51 @@ impl Uploads {
                 Vec::new()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lil_testkit::files::{sha256_bytes, write_file};
+    use lil_testkit::{FakeClock, FakeComfy};
+
+    use super::*;
+    use crate::state::StateScope;
+
+    /// A file that became another one after it was checked: nothing is sent and no reference is
+    /// taken, also when ComfyUI has that other one already.
+    #[tokio::test] // spec: CORE-130, IMG-187
+    async fn a_file_that_became_another_one_is_not_sent() {
+        let fake = FakeComfy::start();
+        let client = ComfyClient::new(&fake.url()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (db, src) = (dir.path().join("state.db"), dir.path().join("draft.png"));
+        let db = StateDb::open(&db, StateScope::Suite, Arc::new(|_: &str| {})).unwrap();
+        let db = Arc::new(db);
+        let uploads = Uploads::new(db.clone(), FakeClock::new());
+        let sent = || {
+            let requests = fake.requests();
+            let uploads = requests.iter().filter(|r| r.path.contains("/upload/image"));
+            uploads.count()
+        };
+        let checked = sha256_bytes(b"as it was checked");
+        let other = upload_name(&sha256_bytes(b"another one"), &src);
+
+        write_file(&src, b"another one");
+        let taken = uploads.acquire(&client, &src, Some(&checked), None).await;
+        assert_eq!(taken, Err(ComfyError::OtherSource));
+        assert_eq!((sent(), uploads.refs(&other).await), (0, None));
+
+        let taken = uploads.acquire(&client, &src, None, None).await;
+        assert_eq!(taken.as_ref(), Ok(&other));
+        let taken = uploads.acquire(&client, &src, Some(&checked), None).await;
+        assert_eq!(taken, Err(ComfyError::OtherSource));
+        assert_eq!((sent(), uploads.refs(&other).await), (1, Some(1)));
+
+        write_file(&src, b"as it was checked");
+        let taken = uploads.acquire(&client, &src, Some(&checked), None).await;
+        assert_eq!(taken, Ok(upload_name(&checked, &src)));
+        assert_eq!(sent(), 2);
+        db.close();
     }
 }

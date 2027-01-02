@@ -168,7 +168,7 @@ impl StoreError {
         StoreError::NeedsRepair(rel.clone())
     }
 
-    pub(super) fn io(path: &WsPath, e: &io::Error) -> StoreError {
+    pub(crate) fn io(path: &WsPath, e: &io::Error) -> StoreError {
         match classify(e) {
             RetryClass::DiskFull => StoreError::DiskFull(path.clone()),
             RetryClass::SharingViolation => StoreError::Busy(path.clone()),
@@ -1197,6 +1197,8 @@ pub struct Store {
     machine: String,
     /// The staging handles this store issued and hasn't released: never swept or listed.
     pub(super) live_handles: Mutex<HashSet<String>>,
+    /// Orders the lists of the orphans that are told ([`Store::list_orphans`]).
+    pub(super) orphan_lists: super::orphan_list::Lists,
     /// One async lock per asset (`<project>/<asset_id>`, case-folded), held from a sign-off's
     /// seal to the end of its Record stage ([`Store::version_lock`]).
     pub(super) version_locks: Mutex<HashMap<String, Weak<PathLock>>>,
@@ -1244,6 +1246,7 @@ impl Store {
             access: Access::ReadWrite,
             machine: "unknown".to_string(),
             live_handles: Mutex::new(HashSet::new()),
+            orphan_lists: super::orphan_list::Lists::default(),
             version_locks: Mutex::new(HashMap::new()),
             git_gate: Arc::new(GitGate::new(&root)),
             diagnostics: PlacedSink::default(),

@@ -1,7 +1,8 @@
 //! The fake ComfyUI (QA-066): the queue, recorded requests, restarts, preview frames, outside
 //! prompts, a dropped connection after accepting a prompt, and the `lil-fake-comfyui`
 //! binary's child mode. Everything runs on `127.0.0.1`; waits poll the fake's own state, with
-//! deadlines that only bound a failure (QA-031).
+//! deadlines that only bound a failure (QA-031). Prompts with several branches are in
+//! `fake_comfy/branches.rs`.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -13,6 +14,9 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use lil_testkit::{FakeComfy, free_loopback_port};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
+
+#[path = "fake_comfy/branches.rs"]
+mod branches;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -346,6 +350,15 @@ fn fake_comfy_outside_prompts_carry_their_graph() {
     assert_eq!(done["workflow"]["prompt"], g, "{done}");
     assert_eq!(done["outputs"], json!({}), "{done}");
     assert_eq!(done["execution_status"]["status_str"], "success", "{done}");
+    assert_eq!(done["execution_meta"], json!({}), "{done}");
+
+    // A test changes the detail: a key of its own, and one left out, as a ComfyUI before 0.44.0
+    // has no `execution_meta`.
+    fake.add_to_job_details("a_new_key", json!(1));
+    fake.add_to_job_details("execution_meta", Value::Null);
+    let changed = get(&fake, &format!("/api/jobs/{id}"));
+    assert_eq!(changed["a_new_key"], 1, "{changed}");
+    assert!(changed.get("execution_meta").is_none(), "{changed}");
 }
 
 #[test] // spec: QA-066, ARCH-021

@@ -16,7 +16,7 @@
 //! | `test.trash` | write | `{path}` | `{entry_id}`, through `Store::trash` |
 //! | `test.watch_fence` | read | `{name}` | `{}` once the workspace's first reconcile has finished and the watcher has handled `<ws>\.lilith\fence\<name>` |
 //! | `test.settings` | read | `{project?, settings?}` | the call's resolved `Settings`, `{values, sources}` |
-//! | `test.job` | write | `{lane, priority?, gated?, fail?: "transient_2" \| "final" \| "disk_full", vram_need_mib?, expected_secs?, engine?: "comfyui", external_side_effects?, phases?, silent_secs?, batch?, estimate_key?, fail_message?, asset?: {project, asset_id}}` | `{job}`: a job of kind `test.job`; with `batch: n`, `{jobs}`: `n` of them sharing one `batch_id` |
+//! | `test.job` | write | `{lane, priority?, gated?, fail?: "transient_2" \| "final" \| "disk_full" \| "stopped", vram_need_mib?, expected_secs?, engine?: "comfyui", external_side_effects?, phases?, silent_secs?, batch?, estimate_key?, fail_message?, asset?: {project, asset_id}}` | `{job}`: a job of kind `test.job`; with `batch: n`, `{jobs}`: `n` of them sharing one `batch_id` |
 //! | `test.job_release` | write | `{job_id}` | `{}`: a gated `test.job` goes on |
 //! | `test.hw_tick` | write | `{samples}` (1-3600) | the `Snapshot` after `samples` samples of the fake hardware (`LIL_TEST_FAKE_HW`); the core samples only when called |
 //! | `test.desktop` | write | `{fullscreen?: "no" \| "d3d" \| "busy" \| "presentation", foreground?: "suite" \| "other", shortcut?: bool, handlers?: bool, toasts?: "ready" \| "not_yet_shown" \| "disabled_for_app" \| "disabled_for_user" \| "disabled_by_policy" \| "elevated" \| "no_platform", post_fails?: bool, clear?: bool}` | `{toasts: [{op: "post" \| "remove", tag, group, title?, body?, launch?, silent?, xml?}], power_held, polls}`: sets the test channel's `FakeDesktop` and reads what it recorded (plan 4a's test contract); the server registers it |
@@ -24,8 +24,9 @@
 //! `test.job` submits a job that [`TestJobHandler`] runs (the core registers it on test
 //! channels): a gated one waits until `test.job_release` (or a cancel), `transient_2` fails
 //! its first two attempts with a retryable `store.io`, `final` fails once with
-//! `params.invalid`, `disk_full` once with `store.disk_full`. Its priority is the argument,
-//! else the caller's class (CORE-124). A job with `engine` passes through `submitting` and the
+//! `params.invalid`, `disk_full` once with `store.disk_full`; `stopped` ends it as done with a
+//! part of its work, stopped by a `store.io`, or by its cancel when it is gated. Its priority is
+//! the argument, else the caller's class (CORE-124). A job with `engine` passes through `submitting` and the
 //! fail points `jobs.after_post` and `jobs.after_outputs`, as an engine job would;
 //! `external_side_effects` marks it as hosted or paid work would be (CORE-128). Plan 4a's
 //! test contract (Global Constraints, "Test-channel tools"): `phases` are set in order once it
@@ -180,6 +181,14 @@ impl TestJobHandler {
                 job.trace_id.clone(),
             ))
         };
+        let done = |stopped: Option<ErrorBody>| JobDone {
+            structured: json!({"attempt": job.attempt}),
+            artifacts: Vec::new(),
+            record: None,
+            windows: Vec::new(),
+            stopped: stopped.map(Box::new),
+            folders: Vec::new(),
+        };
         if args.engine.is_some() {
             job.failpoint("jobs.after_post").map_err(io)?;
             job.set_substatus(Substatus::Executing).await;
@@ -202,7 +211,11 @@ impl TestJobHandler {
             tokio::select! {
                 () = self.gates.wait(&gate) => {}
                 _ = cancel.wait_for(|c| *c) => {
-                    return Err(JobFailure::Final(cancelled_error(&job.trace_id)));
+                    let error = cancelled_error(&job.trace_id);
+                    return match args.fail {
+                        Some(TestJobFail::Stopped) => Ok(done(Some(error))),
+                        _ => Err(JobFailure::Final(error)),
+                    };
                 }
             }
         }
@@ -230,17 +243,18 @@ impl TestJobHandler {
                     "test.job was asked to fail as if the disk were full",
                 )));
             }
+            Some(TestJobFail::Stopped) => {
+                return Ok(done(Some(fail(
+                    &codes::STORE_IO,
+                    "test.job was asked to stop early",
+                ))));
+            }
             _ => {}
         }
         if args.engine.is_some() {
             job.failpoint("jobs.after_outputs").map_err(io)?;
         }
-        Ok(JobDone {
-            structured: json!({"attempt": job.attempt}),
-            artifacts: Vec::new(),
-            record: None,
-            windows: Vec::new(),
-        })
+        Ok(done(None))
     }
 }
 
@@ -269,6 +283,8 @@ enum TestJobFail {
     Transient2,
     Final,
     DiskFull,
+    /// Done with a part of its work, stopped by an error or, when it is `gated`, by its cancel.
+    Stopped,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1276,7 +1292,7 @@ pub fn register_test_tools(reg: &mut Registry, gates: Arc<TestGates>, states: Ar
     reg.register(with_estimate_key(
         typed_tool(
             "test.job",
-            "Test channels only: submits a test.job job in `lane`. `gated` holds it until test.job_release; `fail` makes it fail (transient_2, final or disk_full); `estimate_key` (default test) is its jobs' estimate key.",
+            "Test channels only: submits a test.job job in `lane`. `gated` holds it until test.job_release; `fail` makes it fail (transient_2, final or disk_full) or end as done with a part of its work (stopped); `estimate_key` (default test) is its jobs' estimate key.",
             EffectClass::Write,
             TEST_MODULE,
             |ctx, args: TestJobArgs| Box::pin(test_job(ctx, args)),

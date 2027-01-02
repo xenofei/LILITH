@@ -116,6 +116,30 @@ async fn execution_windows_feed_telemetry_and_the_watchdog_starts_at_execution_s
     assert_eq!(w.engine_pids, want, "the engine's processes");
 }
 
+/// ComfyUI misses one of the core's looks while the prompt runs, so its processes are unknown when
+/// the prompt ends: the time it took is still reported, for the process that was asked to run it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-065
+async fn a_missed_look_at_comfyui_loses_no_execution_window() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake);
+    fake.hold_prompts(true);
+    let rig = Rig::new(&env);
+    let id = rig.submit(tiny_args(1), Priority::Agent).await;
+    rig.executing(&id).await;
+    fake.refuse_http(true);
+    rig.engines.tick().await;
+    fake.refuse_http(false);
+    let pids = rig.engines.engine_pids(EngineKind::ComfyUi);
+    assert!(pids.is_empty(), "{pids:?}");
+    fake.hold_prompts(false);
+    assert_eq!(rig.done(&id).await.status, JobStatus::Succeeded);
+    let windows = job_windows(&rig, &id);
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    // The fake listens in this process.
+    assert_eq!(windows[0].engine_pids, [std::process::id()]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-033
 async fn previews_before_the_jobs_own_execution_are_dropped() {
     let env = TestEnv::new();

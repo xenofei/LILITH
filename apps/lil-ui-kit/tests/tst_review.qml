@@ -120,6 +120,8 @@ TestCase {
         Thumbs.core = core
         const host = createTemporaryObject(hostComponent, tc, {core: core})
         verify(host, "the panel's window")
+        // The size these tests count columns, chips and thumbnails at.
+        host.panel.tilePx = 160
         host.panel.selection = selectionComponent.createObject(host)
         host.panel.shell = shellComponent.createObject(host)
         host.requestActivate()
@@ -1198,7 +1200,7 @@ TestCase {
         const row = 1 // round 2's take 1 (round 1's file is row 0)
         const g = m.get(row)
         compare(Object.keys(g).sort(), TakeRoles.names.slice().sort())
-        compare(TakeRoles.names.length, 11)
+        compare(TakeRoles.names.length, 14)
         for (const name of TakeRoles.names) {
             if (name === "thumb")
                 continue
@@ -2174,7 +2176,8 @@ TestCase {
         answer.structured.candidate_runs.push(takesRun("r_20261205_0900", "2026-12-05T09:00:00Z", 3, {1: "pick"}))
         core.emit("asset:" + ref("img_dock"), "snapshot", JSON.parse(JSON.stringify(answer.structured)))
         tryVerify(() => headings(panel).length === 2, 2000, "two open rounds: " + headings(panel))
-        compare(walk.report(panel), [])
+        // The button on a take's picture is no tab stop (the grid is one, and Enter does the same).
+        compare(walk.report(panel, item => item.objectName === "openInWindow"), [])
         verify(walk.interactiveCount(panel) >= 6, "the walk saw the controls")
         compare(panel.grid.Accessible.name.indexOf("Takes"), 0)
     }

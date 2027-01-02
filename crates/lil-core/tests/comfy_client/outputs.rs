@@ -164,7 +164,7 @@ async fn uploads_are_hash_named_once_and_reference_counted() {
     for _ in 0..2 {
         assert_eq!(
             uploads
-                .acquire(&client, &input, Some(&fake.root()))
+                .acquire(&client, &input, None, Some(&fake.root()))
                 .await
                 .unwrap(),
             name
@@ -177,7 +177,7 @@ async fn uploads_are_hash_named_once_and_reference_counted() {
     assert_eq!(uploads.refs(&name).await, Some(0));
     // A reference a dead core never gave back is dropped at the next start.
     uploads
-        .acquire(&client, &input, Some(&fake.root()))
+        .acquire(&client, &input, None, Some(&fake.root()))
         .await
         .unwrap();
     assert_eq!(uploads.refs(&name).await, Some(1));
@@ -247,6 +247,56 @@ async fn only_prefixed_engine_copies_are_removed_and_unsafe_names_are_never_stag
         std::fs::read_dir(&cache).unwrap().count(),
         2,
         "nothing else was staged"
+    );
+}
+
+/// One bad part is enough: an output whose subfolder leads out of ComfyUI's output folder, or whose
+/// name is more than a plain file name, isn't even asked for, and the others arrive. An output in a
+/// subfolder is taken like any other, and ComfyUI's copy of it is removed there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-060, CORE-130
+async fn a_bad_subfolder_or_a_bad_name_alone_keeps_an_output_out() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake);
+    fake.hold_prompts(true);
+    let rig = Rig::new(&env);
+    let id = rig.submit(tiny_args(1), Priority::Agent).await;
+    rig.executing(&id).await;
+    let prefix = format!("lil_{}_", &id[2..]);
+    let deep = format!("{prefix}deep.png");
+    fake.report_extra_output_in("..", "outside.png", true);
+    fake.report_extra_output("plain.png:stream", false);
+    fake.report_extra_output_in("a/b", &deep, true);
+    fake.hold_prompts(false);
+    let done = rig.done(&id).await;
+    let asked: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| bare(&r.path) == "/view")
+        .map(|r| r.query)
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(done.status, JobStatus::Succeeded, "{done:?}");
+    let names: Vec<String> = done
+        .result
+        .unwrap()
+        .artifacts
+        .iter()
+        .map(|a| a.path.rsplit('\\').next().unwrap().to_string())
+        .collect();
+    assert_eq!(names, [format!("{prefix}_00001_.png"), deep.clone()]);
+    let cache = env.env.local_dir().join("cache").join("jobs").join(&id);
+    assert_eq!(files_with_prefix(&cache, "").len(), 2, "nothing else");
+
+    let output = fake.output_dir();
+    assert!(files_with_prefix(&output, &prefix).is_empty());
+    assert!(
+        !output.join("a").join("b").join(&deep).exists(),
+        "the copy in the subfolder is removed"
+    );
+    assert!(
+        fake.root().join("outside.png").is_file(),
+        "a file outside the output folder is left alone"
     );
 }
 

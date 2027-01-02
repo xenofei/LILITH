@@ -407,6 +407,13 @@ impl Engines {
         self.comfy.config_unread()
     }
 
+    /// The arguments that say where ComfyUI looks for models, for [`comfyui::model_folders()`]: a
+    /// running ComfyUI's own; before the core starts one, those it will start it with; else the
+    /// last known ones of the one that ran.
+    pub fn model_args(&self) -> Vec<String> {
+        self.comfy.model_args()
+    }
+
     pub(crate) fn comfy(&self) -> &Arc<comfyui::supervisor::Comfy> {
         &self.comfy
     }

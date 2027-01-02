@@ -44,9 +44,10 @@ ListView {
     onSelectedKeyChanged: place()
     Component.onCompleted: place()
 
-    // "Workspace" or "Personal".
+    // "Workspace", "Personal" or "Comes with LILITH".
     function scopeWord(scope) {
-        return scope === "workspace" ? "Workspace" : scope === "personal" ? "Personal" : Words.shown(core, scope, 40)
+        return scope === "workspace" ? "Workspace" : scope === "personal" ? "Personal"
+               : scope === "shipped" ? "Comes with LILITH" : Words.shown(core, scope, 40)
     }
 
     activeFocusOnTab: true

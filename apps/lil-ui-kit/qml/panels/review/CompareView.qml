@@ -41,12 +41,13 @@ import QtQuick
 import QtQuick.Layouts
 import Lilith.Core
 import Lilith.UiKit
+import "ReviewRules.js" as Rules
 import "TakeRoles.js" as TakeRoles
 
 FocusScope {
     id: root
 
-    // The ReviewPanel: its detail, grid, readTake(), takeLine() and the session's layout and link.
+    // The ReviewPanel: its detail, grid, readTake() and the session's layout and link.
     property var panel: null
     // Two version strings (versions mode), or null for takes.
     property var versions: null
@@ -130,7 +131,7 @@ FocusScope {
         const t = panel.readTake(s.run_id, s.take)
         if (!t)
             return none
-        return {line: panel.takeLine(t), words: "", path: t.path, name: Core.shownText(t.file, 200), kind: t.media_kind}
+        return {line: Rules.takeLine(t), words: "", path: t.path, name: Core.shownText(t.file, 200), kind: t.media_kind}
     }
 
     // The notes on a side's picture: none while it shows a sentence.
@@ -274,8 +275,8 @@ FocusScope {
         _syncGrid()
     }
 
-    // The side whose picture took the keyboard is the active side.
-    function _activate(side) {
+    // `side` is the active side: its picture took the keyboard, or the picture window moved to it.
+    function activate(side) {
         activeSide = side
         _syncGrid()
     }
@@ -522,7 +523,7 @@ FocusScope {
                 path: root.infoA.path
                 name: root.infoA.name
                 mediaKind: root.infoA.kind
-                onActiveFocusChanged: if (activeFocus) root._activate("a")
+                onActiveFocusChanged: if (activeFocus) root.activate("a")
 
                 NotePins {
                     notes: root.notesA
@@ -553,7 +554,7 @@ FocusScope {
                 path: root.infoB.path
                 name: root.infoB.name
                 mediaKind: root.infoB.kind
-                onActiveFocusChanged: if (activeFocus) root._activate("b")
+                onActiveFocusChanged: if (activeFocus) root.activate("b")
 
                 NotePins {
                     notes: root.notesB

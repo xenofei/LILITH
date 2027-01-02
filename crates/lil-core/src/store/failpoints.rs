@@ -40,6 +40,9 @@ pub const NAMES: &[&str] = &[
     "jobs.after_submitting",
     "jobs.after_post",
     "jobs.after_outputs",
+    // Plan FP: after a picture that a dead core left in ComfyUI's folder was copied into staging,
+    // before ComfyUI's copy is removed.
+    "jobs.after_rescue_copy",
     // After `Confirm::answer` commits the answer, before the `answered` event (Task 14).
     "confirm.after_answer",
     // After a write-ahead usage row commits, before the call is sent; after a usage line is

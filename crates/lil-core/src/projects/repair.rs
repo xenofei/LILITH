@@ -1,7 +1,7 @@
 //! Accepting a move and making a copy independent (CORE-154; Appendix H "Moved and copied
 //! folders"; P4b-R32, P4b-R34): the two repairs of an asset folder moved or copied outside the
 //! suite, which run only when you choose them or an agent calls them. What needs which repair
-//! is the index's ([`crate::index::repair`]); the tools in `tools/asset_tools.rs` hold the
+//! is the index's ([`crate::index::repair`]); the tools in `tools/asset_tools/links.rs` hold the
 //! asset's version lock around these calls, compute the redirect's `by` and `actor`, and
 //! publish the events.
 //!

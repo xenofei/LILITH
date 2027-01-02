@@ -39,8 +39,7 @@ use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Clock, Env, IdSource, check_workspace};
 use lil_protocol::codes::{
     CORE_BUG, CORE_DRAINING, CORE_UPKEEP_FAILED, INDEX_UNAVAILABLE, STATE_UNAVAILABLE,
-    STORE_FILE_UNUSABLE, STORE_IO, STORE_ORPHAN, WORKSPACE_READ_ONLY, WORKSPACE_UNKNOWN,
-    WORKSPACE_UNSUPPORTED,
+    STORE_FILE_UNUSABLE, STORE_IO, WORKSPACE_READ_ONLY, WORKSPACE_UNKNOWN, WORKSPACE_UNSUPPORTED,
 };
 use lil_protocol::{AgentHint, ErrorBody, Fix, NO_WORKSPACE, UiAction};
 use lil_schema::SuiteToml;
@@ -55,7 +54,7 @@ pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
 pub use crate::store::Access;
 use crate::store::{
-    FailPoints, OrphanWalk, PurgedAsset, PutBack, Store, Writer, WsPath, fsops, record_workspace_id,
+    FailPoints, PurgedAsset, PutBack, Store, Writer, WsPath, fsops, record_workspace_id,
 };
 use crate::watch::{WatchConfig, Watcher};
 
@@ -929,19 +928,13 @@ impl WorkspaceHub {
             }
             None => store.orphan_walk().await,
         };
-        let orphans = match orphans {
-            Ok(OrphanWalk { orphans, skipped }) => {
+        let nothing_put_back = put_back.is_empty();
+        let walk = match orphans {
+            Ok(walk) => {
                 store
                     .diagnostics()
                     .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.list_orphans"));
-                // Everything was looked at (never so in a read-only open), and nothing is left to
-                // review. What recovery put back just now is claimed below.
-                if orphans.is_empty() && skipped.is_empty() && put_back.is_empty() {
-                    store
-                        .diagnostics()
-                        .passed(&STORE_ORPHAN, Op::of("workspace.list_orphans"));
-                }
-                orphans
+                Some(walk)
             }
             Err(e) => {
                 tracing::warn!(workspace = %ws.path.display(), error = %e, "the orphans can't be listed");
@@ -952,7 +945,7 @@ impl WorkspaceHub {
                     &format!("The workspace's orphans can't be listed at this open: {e}"),
                     Value::Null,
                 );
-                Vec::new()
+                None
             }
         };
         // What recovery put back is a fix run you can undo (PDF-R19), recorded before the
@@ -967,22 +960,18 @@ impl WorkspaceHub {
                 }
             }
         }
+        // Recovery's orphans that weren't put back are listed in the workspace's `store.orphan`
+        // finding (CORE-038; Appendix M "Orphans"). With none left, that finding passes, but for
+        // what recovery put back just now, which the hook claimed.
+        if let Some(walk) = &walk
+            && access == Access::ReadWrite
+            && (nothing_put_back || !walk.orphans.is_empty())
+        {
+            store.tell_orphans(walk, Op::of("workspace.list_orphans"));
+        }
+        let orphans = walk.map(|walk| walk.orphans).unwrap_or_default();
         if !orphans.is_empty() {
             let paths: Vec<Value> = orphans.iter().map(|p| Value::from(p.as_str())).collect();
-            // Recovery's orphans that weren't put back are listed in the workspace's
-            // `store.orphan` finding (CORE-038; Appendix M "Orphans").
-            if access == Access::ReadWrite {
-                store.diagnostics().report(
-                    &STORE_ORPHAN,
-                    Op::of("workspace.list_orphans"),
-                    &format!(
-                        "{} {} listed for review",
-                        lil_protocol::words::counted(paths.len(), "orphan", "orphans"),
-                        lil_protocol::words::is_are(paths.len())
-                    ),
-                    json!({ "orphans": paths }),
-                );
-            }
             self.events
                 .publish("workspace", json!({"kind": "orphans", "paths": paths}));
         }

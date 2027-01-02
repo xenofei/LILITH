@@ -283,6 +283,24 @@ TestCase {
         verify(!panel.view.noneLine.visible, "nothing to choose: the list's words are enough")
     }
 
+    // What comes with LILITH says so, is read like the others, and offers nothing that needs a file.
+    function test_what_comes_with_lilith_is_only_read() { // spec: APP-078, CORE-110
+        const core = makeCore()
+        const shipped = row("swatch", "ink", "Ink", "shipped")
+        const host = shownWith(core, [shipped, swatchSand])
+        const panel = host.panel
+        tryVerify(() => panel.resourceList.count === 2, 5000)
+        compare(rowNames(panel)[0].indexOf("Ink, Comes with LILITH, updated "), 0, rowNames(panel)[0])
+        selectRow(core, host, 0)
+        compare(panel.view.scopeText, "Comes with LILITH")
+        verify(panel.view.dataView.text.indexOf("#4fa3a5") >= 0, "its data is shown")
+        for (const button of [panel.view.renameButton, panel.view.deleteButton, panel.view.explorerButton])
+            verify(!button.visible, button.text + " isn't offered")
+        selectRow(core, host, 1)
+        for (const button of [panel.view.renameButton, panel.view.deleteButton, panel.view.explorerButton])
+            verify(button.visible, button.text + " is back")
+    }
+
     // ARCH-025's backstop: a resource too large to list comes as a stub of its scope, kind and id.
     // Its row names it by its id and says it is too large to list in place of a time it doesn't
     // have; chosen, resource.get reads it whole.

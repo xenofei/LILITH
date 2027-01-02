@@ -89,7 +89,7 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
 
 impl Store {
     /// `<root>\.lilith\staging`.
-    pub(super) fn staging_root(&self) -> PathBuf {
+    pub(crate) fn staging_root(&self) -> PathBuf {
         self.root().join(WORKSPACE_DIR).join("staging")
     }
 

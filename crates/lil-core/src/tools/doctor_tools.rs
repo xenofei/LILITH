@@ -123,12 +123,11 @@ use std::time::Duration;
 use lil_platform::fs::Probe;
 use lil_platform::timing;
 use lil_protocol::lowering::mcp_name;
-use lil_protocol::words::{counted, is_are};
+use lil_protocol::words::counted;
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, ToolDescriptor, codes};
 use lil_schema::{Manifest, Version, bare_sha256};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use super::backup_tools::{Backups, DRIVE_CHECK, DoctorLine};
 use super::registry::{CallCtx, Registry, typed_tool};
@@ -1264,7 +1263,10 @@ fn watcher_check(open: &OpenWorkspace) -> DoctorCheck {
 /// `workspace.orphans` (CORE-038): listed, never fixed.
 async fn orphans_check(open: &OpenWorkspace) -> DoctorCheck {
     const ID: &str = "workspace.orphans";
-    let OrphanWalk { orphans, skipped } = match open.store.orphan_walk().await {
+    // Each orphan is listed in the workspace's `store.orphan` finding, whose fixes put it back
+    // or move it to the trash (CORE-038; Appendix M "Orphans").
+    let listed_now = open.store.list_orphans(Op::of("doctor.list_orphans"));
+    let OrphanWalk { orphans, skipped } = match listed_now.await {
         Ok(walk) => walk,
         Err(e) => {
             return DoctorCheck::new(
@@ -1274,27 +1276,6 @@ async fn orphans_check(open: &OpenWorkspace) -> DoctorCheck {
             );
         }
     };
-    // None is left, as far as the finding goes, only when everything was looked at.
-    if orphans.is_empty() && skipped.is_empty() {
-        open.store
-            .diagnostics()
-            .passed(&codes::STORE_ORPHAN, Op::of("doctor.list_orphans"));
-    }
-    // Each orphan is listed in the workspace's `store.orphan` finding, whose fixes put it back
-    // or move it to the trash (CORE-038; Appendix M "Orphans").
-    if !orphans.is_empty() {
-        let paths: Vec<&str> = orphans.iter().map(WsPath::as_str).collect();
-        open.store.diagnostics().report(
-            &codes::STORE_ORPHAN,
-            Op::of("doctor.list_orphans"),
-            &format!(
-                "{} {} listed for review",
-                counted(orphans.len(), "orphan", "orphans"),
-                is_are(orphans.len())
-            ),
-            json!({ "orphans": paths }),
-        );
-    }
     let text = |paths: Vec<WsPath>| -> Vec<String> {
         paths.iter().map(|p| p.as_str().to_string()).collect()
     };

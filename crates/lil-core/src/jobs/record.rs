@@ -624,32 +624,22 @@ pub async fn insert_batch(
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if let Some(first) = rows.first()
                 && let (Some(scope), Some(key)) = (&first.idem_scope, &first.idem_key)
+                && let Some(existing) = of_key_in(&tx, scope, key)?
             {
-                let existing = tx
-                    .query_row(
-                        &format!(
-                            "SELECT {COLUMNS} FROM jobs WHERE idem_scope = ?1 AND idem_key = ?2"
-                        ),
-                        params![scope, key],
-                        row,
-                    )
-                    .optional()?;
-                if let Some(existing) = existing {
-                    // One job for one: the key's own (a retry's key names its job alone, in
-                    // the batch of the job it retried). A batch: the jobs its submit made.
-                    if rows.len() == 1 {
-                        return Ok(Inserted::Existing(vec![existing]));
-                    }
-                    let batch: Vec<JobRow> = batch_in(&tx, &existing.batch_id)?
-                        .into_iter()
-                        .filter(|r| r.retry_of.is_none())
-                        .collect();
-                    return Ok(Inserted::Existing(if batch.is_empty() {
-                        vec![existing]
-                    } else {
-                        batch
-                    }));
+                // One job for one: the key's own (a retry's key names its job alone, in
+                // the batch of the job it retried). A batch: the jobs its submit made.
+                if rows.len() == 1 {
+                    return Ok(Inserted::Existing(vec![existing]));
                 }
+                let batch: Vec<JobRow> = batch_in(&tx, &existing.batch_id)?
+                    .into_iter()
+                    .filter(|r| r.retry_of.is_none())
+                    .collect();
+                return Ok(Inserted::Existing(if batch.is_empty() {
+                    vec![existing]
+                } else {
+                    batch
+                }));
             }
             for r in &rows {
                 if let Some(of) = &r.retry_of {
@@ -691,6 +681,23 @@ pub async fn insert(db: &StateDb, r: JobRow) -> Result<Inserted<JobRow>, StateEr
 pub async fn get(db: &StateDb, job_id: &str) -> Result<Option<JobRow>, StateError> {
     let job_id = job_id.to_string();
     db.call(move |conn| get_in(conn, &job_id).map_err(|e| sql(&e)))
+        .await
+}
+
+fn of_key_in(conn: &Connection, scope: &str, key: &str) -> rusqlite::Result<Option<JobRow>> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM jobs WHERE idem_scope = ?1 AND idem_key = ?2"),
+        params![scope, key],
+        row,
+    )
+    .optional()
+}
+
+/// The job that holds the idempotency key `key` in `scope`, which a submit with them gives back
+/// ([`insert_batch`]).
+pub async fn of_key(db: &StateDb, scope: &str, key: &str) -> Result<Option<JobRow>, StateError> {
+    let (scope, key) = (scope.to_string(), key.to_string());
+    db.call(move |conn| of_key_in(conn, &scope, &key).map_err(|e| sql(&e)))
         .await
 }
 

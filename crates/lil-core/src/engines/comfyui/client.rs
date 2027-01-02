@@ -17,6 +17,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use lil_platform::fs::{RetryClass, classify};
 use lil_protocol::{ErrorBody, codes};
 use lil_schema::hex;
 use reqwest::Url;
@@ -58,6 +59,10 @@ pub enum ComfyError {
     Protocol(String),
     /// A local file could not be read or written (a `/view` download, an upload's source).
     Io(String),
+    /// The disk has no room left for a `/view` download.
+    DiskFull(String),
+    /// An upload's source isn't the file that was expected: nothing was sent.
+    OtherSource,
 }
 
 impl std::fmt::Display for ComfyError {
@@ -70,6 +75,8 @@ impl std::fmt::Display for ComfyError {
             ComfyError::Http(status, _) => write!(f, "ComfyUI answered HTTP {status}"),
             ComfyError::Protocol(why) => write!(f, "ComfyUI's answer was not understood: {why}"),
             ComfyError::Io(why) => write!(f, "a local file for ComfyUI failed: {why}"),
+            ComfyError::DiskFull(why) => write!(f, "the disk is full: {why}"),
+            ComfyError::OtherSource => f.write_str("the file for ComfyUI is another one now"),
         }
     }
 }
@@ -354,6 +361,16 @@ impl ComfyClient {
         Ok(stats)
     }
 
+    /// `GET /object_info/{class}`: what ComfyUI says of the node class `class` now; `null`
+    /// when it has none of that name.
+    ///
+    /// # Errors
+    /// [`ComfyError`].
+    pub async fn object_info_of(&self, class: &str) -> Result<Value, ComfyError> {
+        let info = self.get_json(&format!("object_info/{class}")).await?;
+        Ok(info.get(class).cloned().unwrap_or(Value::Null))
+    }
+
     /// The PyTorch build ComfyUI runs, read now from `GET /system_stats` (IMG-116).
     ///
     /// # Errors
@@ -529,7 +546,14 @@ impl ComfyClient {
             .await
             .map_err(unreachable)?;
         let mut response = checked(response).await?;
-        let io = |e: std::io::Error| ComfyError::Io(format!("{e}: {}", dest.display()));
+        let io = |e: std::io::Error| {
+            let why = format!("{e}: {}", dest.display());
+            if classify(&e) == RetryClass::DiskFull {
+                ComfyError::DiskFull(why)
+            } else {
+                ComfyError::Io(why)
+            }
+        };
         // The file calls run on blocking threads, never a runtime worker; the bytes are written
         // in batches of up to WRITE_BATCH. A file dropped unfinished is removed.
         let path = dest.to_path_buf();

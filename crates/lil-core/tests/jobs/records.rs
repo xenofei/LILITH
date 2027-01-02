@@ -2,6 +2,9 @@
 
 use super::*;
 
+use lil_core::diagnostics::Diagnostics;
+use lil_core::diagnostics::store::Store;
+
 #[tokio::test(start_paused = true)] // spec: ARCH-034, CORE-117
 async fn submit_returns_queued_and_persists_before_running() {
     let fx = Fx::suite().await;
@@ -208,6 +211,49 @@ async fn trace_id_reaches_the_job_record() {
     assert_eq!(fx.row(&job.job_id).await.trace_id, "trace-from-the-app_1");
     assert_eq!(fx.handler.runs()[0].trace_id, "trace-from-the-app_1");
     fx.shutdown().await;
+}
+
+/// A job that worked and whose Record step then fails ended as `failed`: its error is a recent
+/// error like any failed job's, its run is one that didn't work, and `job.retry` is offered.
+#[tokio::test] // spec: ARCH-121, QA-083, QA-110
+async fn a_failed_record_step_is_a_recent_error_and_no_good_run() {
+    let fx = Fx::workspace().await;
+    let clock: Arc<dyn Clock> = fx.clock.clone();
+    let d = Diagnostics::new(
+        fx.env.env.clone(),
+        clock.clone(),
+        fx.events.clone(),
+        Default::default(),
+        Store::open(&fx.env.env.local_dir().join("diagnostics.db"), clock),
+    );
+    fx.jobs.add_completion(d.clone());
+    let args = json!({"record": true});
+    let good = fx
+        .submit(spec(Lane::Cpu, Priority::Agent, args.clone()))
+        .await;
+    assert_eq!(fx.finished(&good.job_id).await.status, JobStatus::Succeeded);
+    // The same run again: the manifest has it.
+    let bad = fx.submit(spec(Lane::Cpu, Priority::Agent, args)).await;
+    let ended = fx.finished(&bad.job_id).await;
+    assert_eq!(ended.status, JobStatus::Failed);
+    let error = ended.error.unwrap();
+    assert_eq!(error.code, "store.hash_conflict");
+    let hint = error.fix.and_then(|fix| fix.agent_hint).unwrap();
+    assert_eq!(hint.tool, "job.retry");
+    assert_eq!(hint.arguments, json!({"job_id": bad.job_id}));
+    fx.shutdown().await;
+
+    d.store().flush();
+    let recent = d.recent(10);
+    assert_eq!(recent.len(), 1, "{recent:?}");
+    assert_eq!(recent[0].code, "store.hash_conflict");
+    assert_eq!(recent[0].last_job_id.as_deref(), Some(bad.job_id.as_str()));
+    let runs: Vec<(String, Option<bool>)> = (d.store().runs().into_iter())
+        .map(|r| (r.key, r.ok))
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs.contains(&(good.job_id, Some(true))), "{runs:?}");
+    assert!(runs.contains(&(bad.job_id, Some(false))), "{runs:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

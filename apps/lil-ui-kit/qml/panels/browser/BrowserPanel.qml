@@ -39,7 +39,8 @@
 // Reads start when the panel is first shown (P4c-R18: `shown` latches then), never before: until
 // then its AssetListModel has no core, so nothing is asked and no topic is followed; its AssetDetail
 // is active only while a stack is open or quick look shows, and the panel is visible, so a panel
-// not in use holds no `asset:` subscription. Hidden, it lets quick look go and closes the stack.
+// not in use holds no `asset:` subscription. Hidden, it lets quick look go and closes the stack; with
+// its picture in the picture window the stack stays, and is read on, until that closes.
 // The list follows the core's events itself (P4c-R15).
 //
 // States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
@@ -52,8 +53,10 @@
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
 // scope's keys reach it only through the focus chain, never while the search field has the focus.
 // `view.quick_look` (Space held: QuickLook shows the active item, follows the selection while
-// held, and closes on `released`), and the culling keys (below, "the culling keys and the context
-// menu"). The grid's own keys are AssetGrid's.
+// held, and closes on `released`), `view.window` (W: BrowserPicture), and the culling keys
+// (below, "the culling keys and the context menu"). The grid's own keys are AssetGrid's. A double click
+// on an asset, a take of an open stack or an Inbox item does as W; E shows the asset in Review's
+// Large view.
 //
 // Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
 // `source`, then `selectionChanged()`) whenever the grid's selection changes, and when the source
@@ -175,6 +178,7 @@ ScopeKeys {
     readonly property alias toolbar: toolbar
     readonly property alias grid: grid
     readonly property alias quickLook: quickLook
+    readonly property alias pictureWindow: pictureWindow
     readonly property Item takeStack: grid.takeStack
     readonly property alias assets: assets
     readonly property alias detail: detail
@@ -283,6 +287,9 @@ ScopeKeys {
         if (name === "view.quick_look") {
             _endSeek()
             showQuickLook()
+        } else if (name === "view.window") {
+            _endSeek()
+            pictureWindow.open()
         } else {
             _cullKey(name)
         }
@@ -295,7 +302,8 @@ ScopeKeys {
         if (!visible) {
             _endSeek()
             quickLookRef = ""
-            grid.closeStack()
+            if (!pictureWindow.window)
+                grid.closeStack()
             if (_menu)
                 _menu.close()
             if (writeWait.running)
@@ -756,9 +764,15 @@ ScopeKeys {
                   : grid.currentRef !== "" ? grid.currentRef : grid.selectedRefs()[0] || ""
         if (ref === "" || assets.rowOf(ref) < 0)
             return
+        _readLoupe()
+        quickLookRef = ref
+    }
+
+    // The Large view's setting, which Settings may have changed.
+    function _readLoupe() {
         if (stateDir !== "")
             loupe = ShellState.loupeQuality(stateDir)
-        quickLookRef = ref
+        return loupe
     }
 
     // ---- the culling keys and the context menu (APP-143) ---------------------------------------
@@ -865,7 +879,10 @@ ScopeKeys {
         onTriggered: sourceList.message = text
     }
 
-    function _cullKey(name) {
+    // `ref`: the one asset or Inbox item the key acts on, for a picture shown outside the grid; without
+    // it, 0 to 9, B and the Inbox's X act on the selection, and E, C and N on the current tile. P, X
+    // and U act on the open stack's take, and the Inbox's P on the current item, either way.
+    function _cullKey(name, ref) {
         if (source === "")
             return
         // The Inbox takes X and P (and their "and next" forms, as X and P), nothing else.
@@ -873,38 +890,47 @@ ScopeKeys {
             switch (name) {
             case "flag.reject":
             case "flag.reject_next":
-                return dismissSelected()
+                return dismissSelected(ref)
             case "flag.pick":
             case "flag.pick_next":
                 return keepCurrent()
             }
             return
         }
+        const view = /^view\.(loupe|compare|survey)$/.exec(name)
+        if (view)
+            return _openReview(ref === undefined ? grid.currentRef : ref, view[1])
         switch (name) {
         case "flag.pick": return _flag("pick", false)
         case "flag.reject": return _flag("reject", false)
         case "flag.clear": return _flag(null, false)
         case "flag.pick_next": return _flag("pick", true)
         case "flag.reject_next": return _flag("reject", true)
-        case "quick.toggle": return _quickToggle()
-        case "view.loupe": return _openReview(grid.currentRef, "loupe")
-        case "view.compare": return _openReview(grid.currentRef, "compare")
-        case "view.survey": return _openReview(grid.currentRef, "survey")
+        case "quick.toggle": return _quickToggle(ref)
         }
         const rate = /^rate\.([0-5])$/.exec(name)
         if (rate)
-            return _markSelection({rating: Number(rate[1])})
+            return _mark({rating: Number(rate[1])}, ref)
         const label = /^label\.(red|yellow|green|blue)$/.exec(name)
         if (label)
-            return _markSelection({label: label[1]})
+            return _mark({label: label[1]}, ref)
+    }
+
+    // `ref`'s row map, read now; null when it isn't listed.
+    function _rowOf(ref) {
+        const row = assets.rowOf(ref)
+        return row >= 0 ? assets.get(row) : null
+    }
+
+    // What a mark, B or the Inbox's X acts on: what is selected, or with `only` (the picture a window
+    // shows) that alone, and nothing when it is "" or not listed any more.
+    function _refsFor(only) {
+        return only === undefined ? grid.selectedRefs() : assets.rowOf(only) >= 0 ? [only] : []
     }
 
     // `ref`'s {project, asset_id}, from its row; null when it isn't listed.
     function _target(ref) {
-        const row = assets.rowOf(ref)
-        if (row < 0)
-            return null
-        const m = assets.get(row)
+        const m = _rowOf(ref)
         return m && m.asset_id ? {project: String(m.project), asset_id: String(m.asset_id)} : null
     }
 
@@ -921,11 +947,11 @@ ScopeKeys {
             s.move(1)
     }
 
-    // `mark` ({rating} or {label}) on each selected asset.
-    function _markSelection(mark) {
+    // `mark` ({rating} or {label}) on the asset `only`, else on each selected one.
+    function _mark(mark, only) {
         const items = []
-        for (const ref of grid.selectedRefs()) {
-            const m = grid.rowMap(ref)
+        for (const ref of _refsFor(only)) {
+            const m = only === undefined ? grid.rowMap(ref) : _rowOf(ref)
             if (m && m.asset_id)
                 items.push({ref: ref, args: Object.assign({project: String(m.project), asset_id: String(m.asset_id)}, mark)})
         }
@@ -967,8 +993,9 @@ ScopeKeys {
         return stored
     }
 
-    function _quickToggle() {
-        const names = _names(grid.selectedRows())
+    // The asset `only`, else the selected ones, into the quick collection, or out of it when all are in.
+    function _quickToggle(only) {
+        const names = _names(only === undefined ? grid.selectedRows() : _refsFor(only).map(_rowOf))
         if (names.length === 0)
             return
         const quick = sourceList.collectionsRead ? sourceList.collections.find(c => c.builtin === "quick") : undefined
@@ -1604,14 +1631,15 @@ ScopeKeys {
     property int _dismissSerial: 0
     readonly property int dismissAtOnce: 500
 
-    function dismissSelected() {
+    // Dismisses the selected items, or `only` the one named.
+    function dismissSelected(only) {
         if (source !== "inbox")
             return
         if (_dismissOut) {
             _say("Still dismissing.")
             return
         }
-        const refs = grid.selectedRefs()
+        const refs = _refsFor(only)
         if (refs.length === 0)
             return
         if (!connected) {
@@ -1933,7 +1961,7 @@ ScopeKeys {
         core: root.shown ? root.core : null
         assetRef: grid.expandedRef !== "" ? grid.expandedRef
                 : root.quickLookRef !== "" && root.source !== "inbox" ? root.quickLookRef : ""
-        active: assetRef !== "" && root.visible
+        active: assetRef !== "" && (root.visible || !!pictureWindow.window)
     }
 
     Rectangle {
@@ -2273,6 +2301,7 @@ ScopeKeys {
         onMenuRequested: (row, x, y) => root.openAssetMenu(row, x, y)
         onTileDragged: (row, tile) => root._dragTile(row, tile)
         onTakeDragged: root._say(Exports.whyNot("take"))
+        onOpenAsked: pictureWindow.open()
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
         // the act at once replaces an asset shown the unlisted way (nothing is written otherwise).
         onUserActed: {
@@ -2336,5 +2365,14 @@ ScopeKeys {
         detail: root.source !== "inbox" ? detail : null
         loupe: root.loupe
         row: root.quickLookRef !== "" && assets.rowOf(root.quickLookRef) >= 0 ? assets.get(assets.rowOf(root.quickLookRef)) : null
+    }
+
+    BrowserPicture {
+        id: pictureWindow
+        browser: root
+        onWindowChanged: {
+            if (!window && !root.visible)
+                grid.closeStack()
+        }
     }
 }

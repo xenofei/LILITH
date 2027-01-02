@@ -78,7 +78,7 @@ tools: {}                         # local install locations (not secrets)
 
 `id` is the workspace id: 16 lowercase hex characters, which the suite writes when it creates the workspace, or the first time it opens or registers an existing one without it (spec QA-038). It names the workspace in `lil://<id>/…` refs and keys its local data folder, so a moved workspace keeps both. A missing or malformed `id` stands for the hash of the folder's path. A copy of a registered workspace, registered beside it, is given its own `id`.
 
-`defaults.models` keys are task names from the routing matrix (Appendix A7) or module IDs; values are `registry/models.yaml` IDs. An empty map means "use the routing matrix".
+`defaults.models` keys are task names from the routing matrix (Appendix A7) or module IDs; values are `registry/models.yaml` IDs. An empty map means "use the routing matrix". The value of `image_generate` is the id of a model profile (spec IMG-102).
 
 ## I3. Project layout
 
@@ -243,6 +243,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - Run status: `open` (still in play), `selected` (a file from it was signed off) or `rejected`. A run with no `status` is read as open.
 - Runs are never edited after sign-off, apart from their status and `trashed_utc`, which the suite sets when it moves a rejected run's folder to trash (plan 2b clarification: spec Appendix E).
 - From plan 6a (design review 2026-12, spec CORE-023), a run's heavy parts, its `recipe`, `qa` and `usage`, go in one tracked file per run beside the manifest, `runs/<run_id>.json`, and the manifest keeps `run_id`, `status`, `signed_off` and `files[]` with their marks. A manifest that still holds them inline is read as before.
+- (plan FP, 2026-12-30) A run the suite generates holds its recipe inline in the manifest until then. Its keys, and those of its `files[]`, are in spec Appendix H ("Picture recipes", "Picture jobs"). An asset it creates for such a run is named `img_<yyyymmdd>_<hhmm>_<xxxx>`: the moment in UTC and four random hex digits.
 
 **Takes** (plan 4b clarification: spec Appendix H)
 - A take is one output of a run: its primary file plus optional companions. A file's `take` (1-based) groups it, and `primary: true` marks one file per take.
@@ -365,19 +366,25 @@ Jobs that run without a workspace write no line.
 ```yaml
 - id: qwen-image-2512
   kind: image
+  status: current                 # current | preview | deprecated | shut_down
   source: hf:Qwen/Qwen-Image-2512
   files:
     - {path: ComfyUI/models/diffusion_models/qwen_image_2512.safetensors, sha256: "…", source: {hub: huggingface, repo: Qwen/Qwen-Image-2512, revision: main}}
   base_family: qwen-image
   license: Apache-2.0             # for reference only
+  licence: {name: Apache-2.0, url: "https://www.apache.org/licenses/LICENSE-2.0", note: "…", read: 2026-10-11}
   recommended: {steps: "…", cfg: "…", sampler: "…"}
   trigger_words: []
   vram_gb_min: "…"
   price: null                     # hosted models: e.g. {per_image: 0.03, currency: USD} or {input_per_mtok: 1, output_per_mtok: 4}
   last_verified: 2026-10-11
+  shutdown_date: null             # hosted models: the day the model stops, YYYY-MM-DD
+  replacement: null               # the id of the model that takes its place
   fallbacks: [z-image, flux2-klein-4b]
 ```
 
+- An entry's `source` is a text that says where the model came from. A file's `source` is a mapping, as described below.
+- `status`, `source`, `last_verified`, `shutdown_date`, `replacement` and `licence` are optional. `licence` is the licence note (spec CORE-174): `{name, url?, note, flags?, read}`, where `flags` is a list of words such as `non_commercial` and `read` is the day the licence was read; or the word `unknown` in place of the note. An unknown `status`, a date the calendar doesn't have, or a `licence` not of this shape is left out with a warning, and the entry stays.
 - A file's optional `source` records the hub it came from: `{hub: civitai, version_id: <the model version's id>}` or `{hub: huggingface, repo: <owner>/<name>, revision?: <a branch, tag or commit>}`. Any other, or one not of these shapes, counts as none. The shareable diagnostics bundle keeps a model file's name in its records only when its SHA-256 matches a file with a hub `source`, and in free text only a name that is wholly such a file's name (spec Appendix M); the suite never looks a hash up on a hub.
 
 `registry/providers.yaml`:

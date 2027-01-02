@@ -108,6 +108,8 @@ function outcome(core, c, s) {
         return Shapes.confirmations(c.args.state === "history" ? s.history : s.pending)
     case "app/set_context":
         return Shapes.context(s.workspace, c.args.project || "sketchbook", c.args.project || "sketchbook")
+    case "image.profiles":
+        return Shapes.imageProfiles([Shapes.imageProfile()])
     case "caps.get":
         return tool(Shapes.capsView([]))
     case "desktop.get":

@@ -3,7 +3,8 @@
 // (CompareView) and Survey (SurveyView) are built, and region notes (below).
 //
 // The asset: the panel's one AssetDetail (`detail`), active only while the panel is shown and
-// visible, so a panel that isn't shown holds no `asset:` subscription. Its `assetRef` is the last
+// visible, or its picture is in the picture window, so a panel that isn't shown holds no `asset:`
+// subscription. Its `assetRef` is the last
 // of: the shell Selection's `active` when it changes to an asset's ref (an Inbox item or nothing
 // leaves the asset as it is), and the `ref` of a `showView` call. With no asset it says, in one
 // sentence, to select one in the Asset browser. What it reads of the detail more than one thing at
@@ -14,10 +15,15 @@
 // "loupe", "compare", "survey"]; each view but the grid is a Loader in the middle Item, made only
 // while `shownView` names it and there is something to show, and `_takeKeyboard()` gives it the
 // keyboard (also after Sign off or Override, pressed from the keyboard, turns off).
-//   showView({ref, view}, focus)   sets the asset (when `ref` names one) and stores `view`; any other
-//                                  `view` changes nothing (a warning says so). With `focus` the
+//   showView({ref, view, run?}, focus) sets the asset (when `ref` names one) and stores `view`;
+//                                  any other `view` changes nothing (a warning says so). With `focus` the
 //                                  panel takes the keyboard (the view's own item, once it shows).
-//                                  As the Asset browser's setFilter. It ends versions mode.
+//                                  As the Asset browser's setFilter. It ends versions mode. With
+//                                  `ref` and a round's id as `run`, the grid shows that round from
+//                                  its heading, its first take current, once the asset's read holds
+//                                  it. A round recorded a moment ago may come with a later read, so
+//                                  the panel reads twice more; then it says that the round isn't
+//                                  open. The request is dropped as a compareVersions one is.
 //   compareVersions(arg, focus)    the Inspector's Compare of two sealed versions: `arg` is {ref:
 //                                  the asset's ref, versions: [first, second]}. It shows that asset
 //                                  when another is shown (compared without `@version` and `#…`),
@@ -44,6 +50,15 @@
 // no open round and an approved version, it shows the version's display file ("Version 1.1.0").
 // The Speed / Quality setting (P4c-R27, ShellState.loupeQuality) is read each time Loupe or Grid's
 // quick look opens.
+//
+// Large pictures (Appendix J "Large pictures"): the bar over the takes (ReviewBar) has the views, the
+// size of the Grid's pictures (`tilePx`, one setting for every asset, kept in browser.json as
+// `review_tile_px`; a picture is never wider than the panel) and "Own window". E and "Large" show the
+// current take large in the panel; Esc there goes back to the Grid. W, a double click on a take of the
+// Grid or of Survey, Enter in the Grid and the button on a take's picture there show it in a window of
+// its own (ReviewPicture, PictureWindow), which stays open while another tab covers the panel. While the
+// keyboard is there the panel has no active focus: the Selection's `scope` stays as it was, the line
+// of QA checks stays, and the keyboard is given back when it closes.
 //
 // Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
 // through the focus chain and never while text is typed. On the current take (RoundGrid): P, X, U
@@ -143,7 +158,7 @@
 // A (`note.add`) acts on the picture the keyboard is on (`_noteSpot()`, not `_take()`): the Loupe's
 // take `{run_id, file}` or sealed version `{version}`, or Compare's active side, a take or a
 // version (versions mode too), named from what that side shows. In the Grid or Survey it sends
-// nothing and says "Open the Loupe or Compare to add a note."; with no picture shown (a sentence,
+// nothing and says "Open a take large or in Compare to add a note."; with no picture shown (a sentence,
 // one loading or not ready) "There is no picture to add a note to."; with the core not connected,
 // the panel's offline line. A sign-off out doesn't stop a note. Otherwise the pins turn on and a
 // NoteEditor is placed in that ZoomView's overlay, the view's `interactive` off until it goes, and
@@ -174,6 +189,9 @@
 //                                  doesn't hold, "That note is gone.". With `focus` the view takes
 //                                  the keyboard.
 //
+// Finishing (FinishButton, under the view): "Finish this one" on the current take, for a draft whose
+// model has a finish; not in versions mode, nor while the view shows no active take.
+//
 // What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
 // none, never a binding, and only `core` and `title` are required.
 import QtQuick
@@ -184,6 +202,7 @@ import "../../core/BatchWords.js" as BatchWords
 import "../../core/CoreCall.js" as CoreCall
 import "../../core/Refs.js" as Refs
 import "../../core/StatusWords.js" as StatusWords
+import "ReviewRules.js" as Rules
 import "TakeRoles.js" as TakeRoles
 
 ScopeKeys {
@@ -208,6 +227,8 @@ ScopeKeys {
     // Compare's layout (stacked: A above B) and its link, for the session (above).
     property bool compareStacked: false
     property bool compareLinked: true
+    // The size asked for the Grid's pictures (above).
+    property int tilePx: ShellState.reviewTilePx(stateDir)
     // The note pins (above): shown in Loupe and Compare, and the note selected here.
     property bool notePinsShown: true
     property string selectedNoteId
@@ -221,6 +242,9 @@ ScopeKeys {
     readonly property alias banner: banner
     readonly property alias bar: bar
     readonly property alias message: message
+    readonly property alias finishButton: finishButton
+    readonly property alias viewBar: viewBar
+    readonly property alias pictureWindow: pictureWindow
     // The Loupe (LoupeView) while it is shown, else null; Grid's quick look (a ZoomView) while Space
     // is held, else null.
     readonly property var loupe: loupeLoader.item
@@ -256,8 +280,8 @@ ScopeKeys {
     // The marks are settled (above); one landed and the detail hasn't been read since.
     property bool _marksSettled: true
     property bool _needRead: false
-    // The places the shown asset's landed marks hold, key -> the mark's args (`_placeOf`); a mark
-    // lost on the way (`_lostMark`) holds until a read the panel asked. `_readAsk`: 0, or 1 after
+    // The places the shown asset's landed marks hold, key -> the mark's args (`Rules.placeOf`); a
+    // mark lost on the way (`_lostMark`) holds until a read the panel asked. `_readAsk`: 0, or 1 after
     // the panel asked a read, 2 after it asked once more (above).
     property var _heldMarks: ({})
     property bool _lostMark: false
@@ -285,7 +309,7 @@ ScopeKeys {
     // Space is held in Grid (quick look).
     property bool _quickLook: false
     // The current take as Loupe and quick look show it: {run_id, round, take, count, path, file,
-    // media_kind, flag, rating}, read from the takes model; null for none.
+    // media_kind, flag, rating, source, pass, profile}, read from the takes model; null for none.
     property var _current: null
     // The approved version's display file, for Loupe with no open round: {path, media_kind,
     // version}, a JSON copy at `updated()` (values read out of `detail.summary` are live); or null.
@@ -301,6 +325,9 @@ ScopeKeys {
     property bool _noteSaving: false
     // A showNote waiting for its asset's read: {key, id, focus, workspace}, or null.
     property var _noteAsk: null
+    // A showView's round waiting for its asset's read: {key, run, workspace, asked}, `asked` how many
+    // reads the panel asked for it, or null.
+    property var _runAsk: null
 
     scope: "browser_review"
     bindings: JSON.parse(ShellState.shortcuts())
@@ -327,18 +354,9 @@ ScopeKeys {
 
     // ---- the asset and the view ---------------------------------------------------------------
 
-    // `lil://<workspace>/<project>/<asset_id>`, with or without `@<version>` and `#…`.
-    function _isAssetRef(ref) {
-        return /^lil:\/\/[^\/@#]+\/[^\/@#]+\/[^\/@#]+(@[^\/#]*)?(#.*)?$/.test(ref)
-    }
-
     // Whether `ref` is of the workspace shown (Refs.ofWorkspace): with none shown, no ref is.
     function _inWorkspace(ref) {
         return Refs.ofWorkspace(ref, _workspaceId())
-    }
-
-    function _assetKey(ref) {
-        return String(ref || "").replace(/[@#].*$/, "")
     }
 
     function _followSelection() {
@@ -348,7 +366,7 @@ ScopeKeys {
         if (active === _lastActive)
             return
         _lastActive = active
-        if (_isAssetRef(active))
+        if (Rules.isAssetRef(active))
             _assetRef = active
     }
 
@@ -360,11 +378,40 @@ ScopeKeys {
         }
         const ref = arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
         _versionsAsk = null
-        if (_isAssetRef(ref))
+        _runAsk = null
+        if (Rules.isAssetRef(ref))
             _assetRef = ref
         root.view = view
+        // After the asset changed, so its change doesn't drop the ask.
+        if (Rules.isAssetRef(ref) && typeof arg.run === "string" && arg.run !== "") {
+            _runAsk = {key: Rules.assetKey(ref), run: arg.run, workspace: _workspaceId(), asked: 0}
+            runAskLater.restart()
+        }
         if (focus)
             _takeKeyboard()
+    }
+
+    // A showView's round whose asset is read (above).
+    function _actOnRunAsk() {
+        const ask = _runAsk
+        if (!ask || ask.key !== _shownAsset || !detail.loaded || detail.gone || detail.error)
+            return
+        if (grid.showRun(ask.run)) {
+            _runAsk = null
+        } else if (ask.asked < 2) {
+            ask.asked++
+            detail.reload()
+        } else {
+            _runAsk = null
+            _say("That round isn't open any more.")
+        }
+    }
+
+    // After every handler of the read has run (the grid's rounds).
+    Timer {
+        id: runAskLater
+        interval: 0
+        onTriggered: root._actOnRunAsk()
     }
 
     // Compare of two sealed versions (above).
@@ -372,20 +419,20 @@ ScopeKeys {
         const ref = arg && arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
         const v = arg ? arg.versions : null
         const list = v !== null && typeof v === "object" && typeof v.length === "number" ? Array.from(v) : null
-        if (!_isAssetRef(ref) || !_inWorkspace(ref) || !list || list.length !== 2 || list.some(x => typeof x !== "string")) {
+        if (!Rules.isAssetRef(ref) || !_inWorkspace(ref) || !list || list.length !== 2 || list.some(x => typeof x !== "string")) {
             console.warn("Review: compareVersions needs an asset of this workspace and two versions, so it is ignored.")
             return
         }
         // The same asset and the same two versions again: the request stands, so Compare keeps its
         // active side and the keyboard.
-        const same = !!_versionsAsk && _versionsAsk.key === _assetKey(ref)
+        const same = !!_versionsAsk && _versionsAsk.key === Rules.assetKey(ref)
                      && _versionsAsk.versions[0] === list[0] && _versionsAsk.versions[1] === list[1]
-        if (_assetKey(ref) !== _assetKey(_assetRef))
+        if (Rules.assetKey(ref) !== Rules.assetKey(_assetRef))
             _assetRef = ref
         root.view = "compare"
         // After the asset changed, so its change doesn't drop the request.
         if (!same)
-            _versionsAsk = {ref: ref, key: _assetKey(ref), versions: list}
+            _versionsAsk = {ref: ref, key: Rules.assetKey(ref), versions: list}
         if (focus)
             _takeKeyboard()
     }
@@ -415,7 +462,8 @@ ScopeKeys {
     }
 
     // Run `runId`'s take `take` of the open rounds, read from the takes model: {run_id, round, take,
-    // count, path, file, media_kind, flag, rating}, or null. Compare and Survey read their takes here.
+    // count, path, file, media_kind, flag, rating, source, pass, profile}, or null. Compare and Survey
+    // read their takes here.
     function readTake(runId, take) {
         const f = grid.flatOf(runId, take)
         const at = f >= 0 ? grid.placeOf(f) : null
@@ -428,15 +476,8 @@ ScopeKeys {
         return {run_id: r.run_id, round: r.round, take: take, count: r.count,
                 path: String(get("display_path") || ""), file: String(get("file") || ""),
                 media_kind: String(get("media_kind") || "other"), flag: String(get("flag") || ""),
-                rating: Number(get("rating") || 0)}
-    }
-
-    // A take's line, in the Loupe's words ("Round 2, take 3 of 4 · picked · rated 4 of 5").
-    function takeLine(t) {
-        return t ? "Round " + t.round + ", take " + t.take + " of " + t.count + " · "
-                   + (t.flag === "pick" ? "picked" : t.flag === "reject" ? "rejected" : "not flagged") + " · "
-                   + (t.rating > 0 ? "rated " + t.rating + " of 5" : "not rated")
-                 : ""
+                rating: Number(get("rating") || 0), source: String(get("source") || ""),
+                pass: String(get("pass") || ""), profile: String(get("profile") || "")}
     }
 
     // The current take read from the takes model (above), given anew only when it differs.
@@ -490,6 +531,7 @@ ScopeKeys {
             return
         }
         switch (name) {
+        case "view.window": return pictureWindow.open()
         case "flag.pick": return _flag("pick", false)
         case "flag.reject": return _flag("reject", false)
         case "flag.clear": return _flag(null, false)
@@ -509,6 +551,22 @@ ScopeKeys {
         const label = /^label\.(red|yellow|green|blue)$/.exec(name)
         if (label)
             return _label(label[1])
+    }
+
+    // `view`, as its key shows it, with the keyboard. Compare of two versions with no open round stays:
+    // there is no other.
+    function _openView(view) {
+        if (view !== "compare" || !versionsMode || hasOpenRound)
+            _key("view." + view)
+        _takeKeyboard()
+    }
+
+    // The size of the Grid's pictures, kept at once.
+    function _setTilePx(px) {
+        tilePx = px
+        const why = stateDir === "" ? "" : ShellState.setReviewTilePx(stateDir, px)
+        if (why !== "")
+            _say("The size wasn't kept: " + Core.shownText(why, 200))
     }
 
     // {project, asset_id} of the shown asset when something may be written to it, else null.
@@ -688,7 +746,7 @@ ScopeKeys {
             const t = readTake(side.run_id, side.take)
             return t && t.file !== "" ? {target: {run_id: String(t.run_id), file: String(t.file)}, zoom: z} : none
         }
-        return {why: "Open the Loupe or Compare to add a note."}
+        return {why: "Open a take large or in Compare to add a note."}
     }
 
     // What the picture under a note is now, followed while one is placed or typed.
@@ -835,7 +893,7 @@ ScopeKeys {
         if (!shell || typeof shell.openPanelOn !== "function" || _shownAsset === "")
             return
         const insp = shell.docks && shell.docks.inspector ? shell.docks.inspector.content : null
-        if (!insp || _assetKey(insp.assetRef) !== _shownAsset) {
+        if (!insp || Rules.assetKey(insp.assetRef) !== _shownAsset) {
             _say("The Inspector shows another asset.")
             return
         }
@@ -846,14 +904,14 @@ ScopeKeys {
     function showNote(arg, focus) {
         const ref = arg && arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
         const id = arg ? arg.id : undefined
-        if (!_isAssetRef(ref) || !Refs.ofWorkspace(ref, _workspaceId()) || typeof id !== "string" || id === "") {
+        if (!Rules.isAssetRef(ref) || !Refs.ofWorkspace(ref, _workspaceId()) || typeof id !== "string" || id === "") {
             console.warn("Review: showNote needs an asset of this workspace and a note's id, so it is ignored.")
             return
         }
-        if (_assetKey(ref) !== _assetKey(_assetRef))
+        if (Rules.assetKey(ref) !== Rules.assetKey(_assetRef))
             _assetRef = ref
         // After the asset changed, so its change doesn't drop the ask.
-        _noteAsk = {key: _assetKey(ref), id: id, focus: !!focus, workspace: _workspaceId()}
+        _noteAsk = {key: Rules.assetKey(ref), id: id, focus: !!focus, workspace: _workspaceId()}
         noteAskLater.restart()
     }
 
@@ -963,11 +1021,6 @@ ScopeKeys {
         return !!a && a.project === args.project && a.asset_id === args.asset_id
     }
 
-    // The place a mark writes: "label", or "<run_id>#<take>#flag" / "#rating".
-    function _placeOf(m) {
-        return "label" in m ? "label" : m.run_id + "#" + m.take + ("flag" in m ? "#flag" : "#rating")
-    }
-
     // The detail as read shows every held place's value.
     function _showsHeldMarks() {
         const keys = Object.keys(_heldMarks)
@@ -998,20 +1051,6 @@ ScopeKeys {
         _readAsk = 0
         settleTimer.stop()
         _checkSettled()
-    }
-
-    // A good `updated()` for a hold (above): "end" when it ends, "again" when the panel asked and
-    // asks once more, "" when it waits on.
-    // The second ask relies on the detail: an `updated()` after the first ask comes from a read's
-    // answer (the bridge clears its read before telling, so the `reload()` here starts a new one)
-    // or from a snapshot, and the detail delivers no snapshot of an older read once a newer read
-    // was asked (a snapshot comes only after a subscribe, which a new read or a reconnect brings).
-    // If the bridge ever changes that, an older read still out could take the second step and the
-    // hold end one read early.
-    function _holdStep(shows, ask) {
-        if (shows || ask === 2)
-            return "end"
-        return ask === 1 ? "again" : ""
     }
 
     function _pump() {
@@ -1045,7 +1084,7 @@ ScopeKeys {
             if (err)
                 _lostMark = true
             else
-                _heldMarks[_placeOf(args)] = args
+                _heldMarks[Rules.placeOf(args)] = args
         }
         if (err && err.code === "core.unreachable")
             _drop(o.kind === "unsent" ? o.why : BatchWords.reason("not_connected"), "", o)
@@ -1124,7 +1163,7 @@ ScopeKeys {
                 return
             let again = false
             if (root._signoffSettling) {
-                const step = root._holdStep(root._showsSignoff(), root._signoffAsk)
+                const step = Rules.holdStep(root._showsSignoff(), root._signoffAsk)
                 if (step === "end")
                     root._endSignoffHold()
                 else if (step === "again") {
@@ -1133,7 +1172,7 @@ ScopeKeys {
                 }
             }
             if (root._needRead) {
-                const step = root._holdStep(root._showsHeldMarks(), root._readAsk)
+                const step = Rules.holdStep(root._showsHeldMarks(), root._readAsk)
                 if (step === "end")
                     root._endMarkHold()
                 else if (step === "again") {
@@ -1148,6 +1187,7 @@ ScopeKeys {
             if (root.detail.gone) {
                 root._versionsAsk = null
                 root._noteAsk = null
+                root._runAsk = null
                 root._drop("the asset is gone", root._shownName)
             }
         }
@@ -1163,6 +1203,8 @@ ScopeKeys {
             readCurrentLater.restart()
             if (root._noteAsk)
                 noteAskLater.restart()
+            if (root._runAsk)
+                runAskLater.restart()
         }
     }
 
@@ -1198,6 +1240,8 @@ ScopeKeys {
                 root._versionsAsk = null
             if (root._noteAsk && root._noteAsk.workspace !== root._workspaceId())
                 root._noteAsk = null
+            if (root._runAsk && root._runAsk.workspace !== root._workspaceId())
+                root._runAsk = null
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
                 root._drop(BatchWords.reason("workspace_changed"))
             else if (root.connected)
@@ -1306,18 +1350,21 @@ ScopeKeys {
     AssetDetail {
         id: detail
         core: root.core
-        active: root.shown && root.visible
+        active: root.shown && (root.visible || !!pictureWindow.window)
         assetRef: root._refHere
     }
 
-    property string _shownAsset: _assetKey(detail.assetRef)
+    property string _shownAsset: Rules.assetKey(detail.assetRef)
     on_ShownAssetChanged: {
         banner.refusal = ""
+        _current = null
         _sealed = null
         if (_versionsAsk && _versionsAsk.key !== _shownAsset)
             _versionsAsk = null
         if (_noteAsk && _noteAsk.key !== _shownAsset)
             _noteAsk = null
+        if (_runAsk && _runAsk.key !== _shownAsset)
+            _runAsk = null
         selectedNoteId = ""
         // Another asset: the holds were for the one before.
         _endMarkHold()
@@ -1388,6 +1435,22 @@ ScopeKeys {
             onKeyboardLost: root._keyboardBack()
         }
 
+        ReviewBar {
+            id: viewBar
+            Layout.fillWidth: true
+            visible: root.readable
+            shownView: root.shownView
+            tilePx: root.tilePx
+            canShow: ({grid: root.hasOpenRound, loupe: root.hasOpenRound || !!root._sealed,
+                       compare: root.hasOpenRound || root.versionsMode, survey: root.hasOpenRound})
+            hasPicture: !!pictureWindow.picture
+            bindings: root.bindings
+            onViewChosen: view => root._openView(view)
+            onSizeChosen: px => root._setTilePx(px)
+            onWindowChosen: pictureWindow.open()
+            onKeyboardLost: root._keyboardBack()
+        }
+
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -1396,6 +1459,9 @@ ScopeKeys {
                 id: grid
                 anchors.fill: parent
                 detail: root.detail
+                // Never wider than the panel (with no width yet, as asked).
+                picturePx: width > 2 * Theme.spacing ? Math.min(root.tilePx, width - 2 * Theme.spacing) : root.tilePx
+                onOpenAsked: pictureWindow.open()
                 visible: root.hasOpenRound && root.shownView === "grid"
                 onVisibleChanged: {
                     if (visible && root.activeFocus && !activeFocus)
@@ -1420,6 +1486,7 @@ ScopeKeys {
                     notePinsShown: root.notePinsShown
                     selectedNoteId: root.selectedNoteId
                     onNotePicked: id => root.notePicked(id)
+                    onGridAsked: root._openView("grid")
                 }
                 onLoaded: {
                     if (root.activeFocus)
@@ -1451,6 +1518,7 @@ ScopeKeys {
                 active: root.readable && root.shownView === "survey" && root.hasOpenRound
                 sourceComponent: SurveyView {
                     panel: root
+                    onOpenAsked: pictureWindow.open()
                 }
                 onLoaded: {
                     if (root.activeFocus)
@@ -1515,12 +1583,12 @@ ScopeKeys {
         }
 
         // The current take's QA checks, while the grid, the Loupe, Compare (of takes) or Survey has
-        // the keyboard.
+        // the keyboard; while the picture window has it too, so that the pictures over it don't move.
         Text {
             objectName: "currentQaLine"
             Layout.fillWidth: true
             visible: text !== ""
-            text: ((root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
+            text: ((!!pictureWindow.window && !root.versionsMode) || (root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
                    || (!!root.compare && root.compare.activeFocus && root._isCurrent(root.compare.activeTake))
                    || (!!root.survey && root.survey.activeFocus && root._isCurrent(root.survey.activeTake)))
                   && root.grid.currentQaText !== ""
@@ -1534,6 +1602,19 @@ ScopeKeys {
             Accessible.role: Accessible.StaticText
             Accessible.name: text
             Accessible.description: text
+        }
+
+        FinishButton {
+            id: finishButton
+            core: root.core
+            active: root.shown && root.visible
+            assetKey: root._shownAsset
+            // `_current` is read a moment after the Grid's current take changed.
+            take: root.hasOpenRound && !root.versionsMode && root._viewShowsActiveTake() && root._isCurrent(root._current)
+                  ? root._current : null
+            onSaid: line => message.sayWhole(line)
+            onConfirmed: pending => root._confirm(pending)
+            onKeyboardLost: root._keyboardBack()
         }
 
         ReviewMessage {
@@ -1557,5 +1638,10 @@ ScopeKeys {
             onSignOff: (runId, takes, bump, keepRuns) => root._signOff(runId, takes, bump, keepRuns)
             onKeyboardLost: root._keyboardBack()
         }
+    }
+
+    ReviewPicture {
+        id: pictureWindow
+        review: root
     }
 }

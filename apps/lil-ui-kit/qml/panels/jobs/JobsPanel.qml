@@ -100,7 +100,7 @@ Rectangle {
     property string kindFilter: ""
     property string originFilter: ""
     // The kinds the filter offers: the ones this build names, then any the lists have shown.
-    property var kinds: ["comfy.prompt", "comfy.inventory", "comfy.install_node", "assistant_task"]
+    property var kinds: ["comfy.prompt", "comfy.inventory", "comfy.install_node", "image.generate", "image.finish", "assistant_task"]
     // "Clear inactive": the workspace's time (RFC 3339, empty when none), and "Show cleared".
     property string clearedBefore: ""
     // To the whole second: the core's `finished` is in whole seconds (a time kept with milliseconds

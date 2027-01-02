@@ -17,16 +17,20 @@
 //! - [`yaml_edit`], [`workspace_yaml`], [`suite_edit`]: comment-preserving YAML and TOML edits;
 //! - [`logs`]: append-log lines (ARCH-081); [`time`]: UTC dates, written and read;
 //! - [`money`]: integer micro-unit amounts and currencies (CORE-013);
-//! - [`engine_files`]: `registry/models.yaml` and a node pack's `pyproject.toml` version.
+//! - [`engine_files`]: `registry/models.yaml` and a node pack's `pyproject.toml` version;
+//! - [`extra_model_paths`]: the file that names ComfyUI's other model folders (CORE-130);
+//! - [`model_profile`]: what a model profile says (Appendix H; IMG-099, CORE-174).
 
 pub mod attribution;
 pub mod content_hash;
 pub mod display;
 pub mod engine_files;
+pub mod extra_model_paths;
 pub mod lilref;
 pub mod logs;
 pub mod manifest;
 pub mod marks;
+pub mod model_profile;
 pub mod money;
 pub mod notes;
 pub mod pass_env;

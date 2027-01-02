@@ -3,7 +3,7 @@
 //   hidden     10 conversions in the hidden page (the view stays on about:blank), plus a navigation test
 //   visible    loadGraph / readGraph / Export (API) per fixture, one plain Export, navigation tests
 //   down       loadGraph with ComfyUI stopped
-//   firstboot  one hidden conversion against a scratch ComfyUI (own user directory, port 8189)
+//   firstboot  one hidden conversion against a scratch ComfyUI (own user directory)
 // PageDriver's calls block in a nested event loop, so the sequences read top to bottom.
 import QtQuick
 import QtQuick.Controls
@@ -80,6 +80,21 @@ ApplicationWindow {
         return s ? JSON.parse(s) : null
     }
 
+    // The tabs once `accept` holds for them and two reads in a row agree; the last read after
+    // `timeoutMs`.
+    function settledTabs(accept, timeoutMs) {
+        const t0 = elapsed()
+        let last = null
+        while (true) {
+            const now = tabs()
+            const settled = now !== null && accept(now) && JSON.stringify(now) === JSON.stringify(last)
+            last = now
+            if (settled || elapsed() - t0 >= timeoutMs)
+                return last
+            PageDriver.sleep(250)
+        }
+    }
+
     function exportOnce(name, command, path) {
         const before = PageDriver.downloadAttempts
         const text = PageDriver.exportFromView(command, 10000)
@@ -99,8 +114,9 @@ ApplicationWindow {
         SpikeLog.log("view_ready", { ms: readyMs, url: view.url.toString() })
         if (readyMs < 0)
             return quitNow("view not ready")
-        PageDriver.sleep(1500) // let the frontend settle its initial tab
-        SpikeLog.log("tabs_initial", { tabs: tabs() })
+        // The frontend's own first tab, with its graph.
+        const initial = settledTabs(t => t.open.length > 0 && t.open.every(w => w.nodes !== null), 30000)
+        SpikeLog.log("tabs_initial", { tabs: initial })
 
         // Criterion 1, negative probe: loadGraph with arguments that are not plain base64 must be
         // refused by PageDriver ("argument rejected", nothing sent) and leave the page unchanged.
@@ -132,15 +148,15 @@ ApplicationWindow {
             const t0 = elapsed()
             const id = PageDriver.loadGraph(b64)
             let flag = ""
-            while (elapsed() - t0 < 5000) {
+            // The page may have other loads queued before this one: 60 s only bounds a failure.
+            while (elapsed() - t0 < 60000) {
                 flag = PageDriver.pollFlag(id)
                 if (isDone(flag))
                     break
                 PageDriver.sleep(25)
             }
             const flagMs = elapsed() - t0
-            PageDriver.sleep(300)
-            const after = tabs()
+            const after = settledTabs(t => t.active !== before.active && t.open.length > before.open.length, 10000)
             const graph = PageDriver.readGraph()
             PageDriver.writeTextFile(outDir + "/" + name + ".readgraph.json", graph)
             SpikeLog.log("load_graph", {

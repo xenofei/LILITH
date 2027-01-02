@@ -40,6 +40,11 @@ const codes = {
     "confirm.denied": ["declined", "never"],
     "confirm.unknown": ["user_fixable", "never"],
     "confirm.expired": ["cancelled", "after_resolve"],
+    "model.missing": ["user_fixable", "after_resolve"],
+    "comfyui.unreachable": ["external_down", "auto"],
+    "comfyui.execution_failed": ["user_fixable", "after_resolve"],
+    "job.unknown": ["user_fixable", "after_resolve"],
+    "job.not_retryable": ["user_fixable", "never"],
 }
 
 function errorBody(code, message) {
@@ -1159,4 +1164,113 @@ function orphanTrashWill() {
 function restartCoreWill() {
     return "Restart the core. What the core is running is interrupted and not run again: the queued and running "
         + "jobs. Open documents keep working and keep autosaving; AI and workspace actions wait until the core is back."
+}
+
+// ---- the picture tools (Appendix H "Picture tools", "Picture jobs") -------------------------------
+// tst_real_core_generate.qml compares them with what a real core answers.
+
+// A model of `image.profiles` (image/tools.rs ProfileRow).
+function imageProfile(over) {
+    return Object.assign({id: "anima", name: "Anima", scope: "shipped", is_default: true, best_for: [],
+                          presets: [[1024, 1024], [832, 1216], [1216, 832], [1344, 768]], multiple: 16,
+                          min_side: 512, max_side: 2048, uses_negative: false, add_ons: [],
+                          licence: {name: "Test licence", url: "https://example.com/licence", note: "A note.",
+                                    flags: ["non_commercial"], read: "2026-12-01"},
+                          state: "installed", missing: [], finish: {state: "installed", missing: []}}, over || {})
+}
+
+// An add-on of a model.
+function imageAddOn() {
+    return {name: "example.safetensors", size: 1, sha256: "00", strength: 1}
+}
+
+// `refused`: the models that can't be used.
+function imageProfiles(rows, refused) {
+    return tool({profiles: rows, refused: refused || []})
+}
+
+// A model that breaks the shape, and the sentence that says how (lil-schema's model_profile.rs).
+function refusedProfile(id, name, why) {
+    return {id: id, name: name, scope: "personal", why: why || "`files` has no file with the role `vae`."}
+}
+
+// What a model has over imageProfile() when `files` ({name, size, folder} each) aren't there.
+function filesMissing(files) {
+    const list = files.map(f => "`" + f.name + "`, " + f.size + " bytes, in `models\\" + f.folder + "`"
+                                + (f.instead ? " (" + f.instead + ")" : "")).join("; ")
+    return {state: "missing", missing: files,
+            why: files.length === 1 ? "A model file is missing in ComfyUI's folder: " + list + ". Put it there and try again."
+                                    : "Model files are missing in ComfyUI's folder: " + list + ". Put each one there and try again."}
+}
+
+// A file `missing` names. `instead`: what stands in its place, for one where something does.
+function missingFile(name, size, folder, instead) {
+    return Object.assign({name: name, size: size, folder: folder}, instead ? {instead: instead} : {})
+}
+
+// Two of the words for `instead` (image/words.rs).
+const onlyInTheCloud = "it is there, but only in the cloud: keep it on this device"
+const anotherFile = "the file with that name there is another one"
+
+// `why` of a model whose ComfyUI is another program's (image/words.rs `elsewhere`).
+const elsewhere = "The ComfyUI that answers on port 8188 takes its models from `D:\\art\\ComfyUI`, and not from the ComfyUI that "
+    + "LILITH is set up for. Close that ComfyUI, or set root under [engines.comfyui] in suite.toml to its folder."
+
+// `image.generate`'s answer.
+function imageRequested(jobId, assetId, seeds, over) {
+    return tool(Object.assign({job_id: jobId, project: "sketchbook", asset_id: assetId, profile: "anima", seeds: seeds}, over || {}))
+}
+
+// An `image.generate` job's summary.
+function imageJob(id, status, over) {
+    return job(id, status, Object.assign({kind: "image.generate", project: "sketchbook"}, over || {}))
+}
+
+// The same, done: `made` of `requested` pictures as a run of the asset `ref`, `over` replacing fields
+// of its result (image/generate/job.rs `done`; the job's Record step adds `handoff` and `warnings`).
+function imageJobDone(id, ref, made, requested, over) {
+    const run = "r_20261230_0901"
+    const [project, asset] = ref.split("/").slice(-2)
+    const names = Array.from({length: made}, (_, i) => run + "/" + run + "_" + (i + 1) + ".png")
+    const refs = names.map(n => ref + "@candidate/" + n)
+    return imageJob(id, "succeeded", {result: {structured: Object.assign({
+        run_id: run, ref: refs[0], files: names.map(n => "projects/" + project + "/assets/" + asset + "/candidates/" + n),
+        requested: requested, made: made, handoff: {unlocks: [], made_stale: [], refs: refs}, warnings: []}, over || {}),
+                                               artifacts: []}})
+}
+
+// The same, ended by `error` (jobs/runner.rs `job_error`: a job that can be sent again says so).
+function imageJobFailed(id, code, message, over) {
+    const e = errorBody(code, message)
+    if (e.retry !== "never")
+        Object.assign(e, {retry: "after_resolve", fix: {ui_action: {id: "retry_job", label: "Retry the job"}}})
+    return imageJob(id, "failed", Object.assign({error: e}, over || {}))
+}
+
+// `image.finish`'s answer.
+function imageFinishing(jobId, assetId, over) {
+    return tool(Object.assign({job_id: jobId, project: "sketchbook", asset_id: assetId, profile: "anima"}, over || {}))
+}
+
+// An `image.finish` job's summary, from any `image.generate` one: a finish is recorded as a round of
+// one picture.
+function finishJob(job) {
+    return Object.assign({}, job, {kind: "image.finish"})
+}
+
+// What a run's recipe says of how it was made (image/recipe.rs), the parts the kit reads and the
+// prompt, which it never shows. `pass`: "draft" or "finish".
+function pictureRecipe(pass, profile) {
+    return {source: pass === "finish" ? "image.finish" : "image.generate", pass: pass, prompt: "a red cube on a table",
+            profile: {id: profile || "anima", hash: "a".repeat(64)}}
+}
+
+// A progress event of the engine's, which names the node it is at.
+function jobProgressAt(node, value, max) {
+    return {kind: "progress", value: value, max: max, node: node}
+}
+
+// `job:<id>`'s snapshot of a job the core doesn't know (jobs/mod.rs).
+function jobGone(id) {
+    return {error: errorBody("job.unknown", "There is no job \"" + id + "\" here.")}
 }

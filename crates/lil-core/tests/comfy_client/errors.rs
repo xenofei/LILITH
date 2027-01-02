@@ -52,6 +52,24 @@ async fn engine_error_text_is_untrusted_detail() {
     assert!(detail.text.contains(text), "{detail:?}");
 }
 
+/// An error after the first output fails a `comfy.prompt` job like any other error: it doesn't pass
+/// for one that worked, and the output stays in ComfyUI's folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-060, CORE-130
+async fn an_error_after_an_output_fails_the_job_and_leaves_the_output() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake);
+    let message = "a sample failure".to_string();
+    fake.fail_next_after(1, FakeFailure::Execution { message });
+    let rig = Rig::new(&env);
+    let id = rig.submit(tiny_args(2), Priority::Agent).await;
+    let failed = rig.done(&id).await;
+    assert_eq!(failed.status, JobStatus::Failed, "{failed:?}");
+    assert_eq!(failed.error.unwrap().code, "comfyui.execution_failed");
+    assert!(failed.result.is_none(), "{:?}", failed.result);
+    assert_eq!(files_with_prefix(&fake.output_dir(), "lil_").len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-060, QA-003
 async fn prompt_400_fails_with_untrusted_node_detail() {
     let env = TestEnv::new();
@@ -95,37 +113,41 @@ async fn prompt_400_fails_with_untrusted_node_detail() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-069, CORE-120
 async fn outside_cancel_of_a_suite_prompt_fails_the_job_without_resubmitting() {
-    let env = TestEnv::new();
-    let fake = FakeComfy::start();
-    attach(&env, &fake);
-    fake.hold_prompts(true);
-    let rig = Rig::new(&env);
-    let id = rig.submit(tiny_args(1), Priority::Agent).await;
-    rig.executing(&id).await;
-    let prompt_id = rig.row(&id).await.external_id.unwrap();
-    // Another client cancels the suite's prompt.
-    assert_eq!(
-        post_raw(fake.port(), &format!("/api/jobs/{prompt_id}/cancel")),
-        200
-    );
-    let failed = rig.done(&id).await;
-    assert_eq!(
-        (failed.status, failed.attempt),
-        (JobStatus::Failed, 1),
-        "{failed:?}"
-    );
-    let error = failed.error.unwrap();
-    assert_eq!(error.code, "comfyui.execution_failed");
-    assert!(
-        error.message.contains("cancelled from outside the suite"),
-        "{error:?}"
-    );
-    assert_eq!(posted(&fake).len(), 1);
-    assert!(
-        !fake
-            .requests()
-            .iter()
-            .any(|r| r.path.ends_with("/interrupt"))
-    );
-    assert!(rig.all_jobs().await.iter().all(|j| j.retry_of.is_none()));
+    for websocket in [true, false] {
+        let env = TestEnv::new();
+        let fake = FakeComfy::start();
+        attach(&env, &fake);
+        fake.hold_prompts(true);
+        let rig = Rig::new(&env);
+        let id = rig.submit(tiny_args(1), Priority::Agent).await;
+        rig.executing(&id).await;
+        let prompt_id = rig.row(&id).await.external_id.unwrap();
+        // Without one, only the prompt's history tells how it ended.
+        fake.refuse_ws(!websocket);
+        // Another client cancels the suite's prompt.
+        assert_eq!(
+            post_raw(fake.port(), &format!("/api/jobs/{prompt_id}/cancel")),
+            200
+        );
+        let failed = rig.done(&id).await;
+        assert_eq!(
+            (failed.status, failed.attempt),
+            (JobStatus::Failed, 1),
+            "{failed:?}"
+        );
+        let error = failed.error.unwrap();
+        assert_eq!(error.code, "comfyui.execution_failed");
+        assert!(
+            error.message.contains("cancelled from outside the suite"),
+            "{error:?}"
+        );
+        assert_eq!(posted(&fake).len(), 1);
+        assert!(
+            !fake
+                .requests()
+                .iter()
+                .any(|r| r.path.ends_with("/interrupt"))
+        );
+        assert!(rig.all_jobs().await.iter().all(|j| j.retry_of.is_none()));
+    }
 }

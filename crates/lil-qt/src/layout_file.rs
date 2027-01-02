@@ -81,6 +81,11 @@ fn to_i32(v: i64) -> i32 {
 /// other is moved just far enough to fit. With no screens, `window` is returned as it is. The
 /// arithmetic is in i64, so no saved value overflows it.
 pub fn clamp_to_screens(window: Rect, saved_screen: &str, screens: &[Screen]) -> Rect {
+    clamp_frame(window, saved_screen, screens, (MIN_WINDOW_W, MIN_WINDOW_H))
+}
+
+/// [`clamp_to_screens`] with another smallest size, `min` (width, height).
+fn clamp_frame(window: Rect, saved_screen: &str, screens: &[Screen], min: (i32, i32)) -> Rect {
     let Some(screen) = screens
         .iter()
         .find(|s| s.name == saved_screen)
@@ -92,8 +97,8 @@ pub fn clamp_to_screens(window: Rect, saved_screen: &str, screens: &[Screen]) ->
     let aw = i64::from(screen.available.w.max(1));
     let ah = i64::from(screen.available.h.max(1));
     let (wx, wy) = (i64::from(window.x), i64::from(window.y));
-    let w = i64::from(window.w).max(i64::from(MIN_WINDOW_W)).min(aw);
-    let h = i64::from(window.h).max(i64::from(MIN_WINDOW_H)).min(ah);
+    let w = i64::from(window.w).max(i64::from(min.0)).min(aw);
+    let h = i64::from(window.h).max(i64::from(min.1)).min(ah);
     let overlaps = wx < ax + aw
         && ax < wx + i64::from(window.w)
         && wy < ay + ah
@@ -120,6 +125,21 @@ pub fn clamp_client(
     saved_screen: &str,
     screens: &[Screen],
 ) -> Rect {
+    let min = (
+        MIN_WINDOW_W.saturating_sub(margins.left + margins.right),
+        MIN_WINDOW_H.saturating_sub(margins.top + margins.bottom),
+    );
+    clamp_client_to(client, margins, saved_screen, screens, min)
+}
+
+/// [`clamp_client`] with another smallest size of the client area, `min` (width, height).
+pub fn clamp_client_to(
+    client: Rect,
+    margins: Margins,
+    saved_screen: &str,
+    screens: &[Screen],
+    min: (i32, i32),
+) -> Rect {
     let (l, t, r, b) = (
         i64::from(margins.left),
         i64::from(margins.top),
@@ -132,7 +152,11 @@ pub fn clamp_client(
         w: to_i32(i64::from(client.w) + l + r),
         h: to_i32(i64::from(client.h) + t + b),
     };
-    let f = clamp_to_screens(frame, saved_screen, screens);
+    let min_frame = (
+        to_i32(i64::from(min.0) + l + r),
+        to_i32(i64::from(min.1) + t + b),
+    );
+    let f = clamp_frame(frame, saved_screen, screens, min_frame);
     Rect {
         x: to_i32(i64::from(f.x) + l),
         y: to_i32(i64::from(f.y) + t),

@@ -1,5 +1,5 @@
 // The Loupe's Speed / Quality setting (APP-038; P4c-R27; Appendix J "browser.json"): a card "Large
-// previews" with one choice, "Loupe and quick look": Quality (the default: a larger picture is
+// previews" with one choice, "Large view and quick look": Quality (the default: a larger picture is
 // rendered as you zoom in) or Speed (the 512 px preview is scaled). It is kept in the app's
 // browser.json as `loupe` (ShellState.loupeQuality / setLoupeQuality, which write that key alone),
 // not the core's, so it works while the core isn't connected. It reads the stored value when the
@@ -52,7 +52,7 @@ LCard {
 
         Text {
             width: parent.width
-            text: "Loupe and quick look"
+            text: "Large view and quick look"
             textFormat: Text.PlainText
             elide: Text.ElideRight
             color: Theme.text
@@ -63,7 +63,7 @@ LCard {
             id: choice
             objectName: "loupeQualityChoice"
             width: Math.min(parent.width, 240)
-            label: "Loupe and quick look"
+            label: "Large view and quick look"
             enabled: root.stateDir !== ""
             model: ["Quality", "Speed"]
             onActivated: index => root._choose(index)

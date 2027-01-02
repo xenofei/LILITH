@@ -5,7 +5,8 @@
 //! ([`crate::FakeComfy`]). The probe:
 //! - opens the websocket `/ws?clientId=<id>` and announces an empty `feature_flags`;
 //! - posts one tiny prompt (`EmptyImage` 8×8 into `SaveImage` with the prefix
-//!   [`CAPTURE_PREFIX`]; no model) and keeps every text message until the prompt ends;
+//!   [`CAPTURE_PREFIX`]; no model) and keeps every text message until the prompt ends. Its colour
+//!   is another one each time, or ComfyUI would answer a second probe from its cache;
 //! - reads `/api/jobs/{id}`, `/api/jobs` (its own row only), `/api/jobs` with a bad `status`,
 //!   the per-job and the batch cancel of its own, finished prompt, `/queue` and
 //!   `/history/{id}`.
@@ -435,9 +436,10 @@ pub fn capture(base: &str) -> Result<Capture, String> {
             .map_err(|_| "the websocket said nothing".to_string())??,
     ];
 
+    let color = u32::from_str_radix(&prompt_id[..6], 16).expect("a UUID starts with hex digits");
     let graph = json!({
         "1": {"class_type": "EmptyImage",
-              "inputs": {"width": 8, "height": 8, "batch_size": 1, "color": 0}},
+              "inputs": {"width": 8, "height": 8, "batch_size": 1, "color": color}},
         "2": {"class_type": "SaveImage",
               "inputs": {"images": ["1", 0], "filename_prefix": CAPTURE_PREFIX}},
     });

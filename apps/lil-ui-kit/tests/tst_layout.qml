@@ -372,6 +372,22 @@ TestCase {
         tryVerify(() => !shell.docks.hardware.isOpen, 5000, "Space closes Hardware")
     }
 
+    // At the window's first width the right area is too narrow for its tabs' whole names.
+    function test_every_tab_of_a_narrow_bar_can_be_clicked() { // spec: APP-001
+        const shell = makeShell("")
+        showShell(shell)
+        for (const p of Panels.all.filter(p => p.area === "right")) {
+            const tab = findItem(shell.contentItem, item => item.tabIndex !== undefined && item.title === p.title)
+            verify(tab, p.title + "'s tab")
+            const bar = tab.parent.parent
+            const left = tab.mapToItem(bar, 0, 0).x
+            verify(left >= 0 && left + tab.width <= bar.width,
+                   p.title + "'s tab is in the bar: " + left + " to " + (left + tab.width) + " of " + bar.width)
+            mouseClick(bar, left + tab.width / 2, bar.height / 2)
+            tryVerify(() => shown(shell, p.id), 5000, "a click shows " + p.title)
+        }
+    }
+
     // The first item under `root` for which `test` holds.
     function findItem(root, test) {
         if (test(root))
@@ -1204,7 +1220,7 @@ TestCase {
         for (const id of ["browser", "review", "jobs", "settings"])
             compare(shell.docks[id].content.stateDir, shared, id + "'s stateDir is the shared folder")
         compare(shell.docks.home.content.stateDir, dir, "Home keeps the app's")
-        compare(Panels.all.filter(p => p.sharedState).map(p => p.id).sort(), ["browser", "jobs", "review", "settings"])
+        compare(Panels.all.filter(p => p.sharedState).map(p => p.id).sort(), ["browser", "generate", "jobs", "review", "settings"])
     }
 
     // A window that starts minimised shows no panel: `shown` waits until the window is restored.

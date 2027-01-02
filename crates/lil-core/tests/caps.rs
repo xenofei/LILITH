@@ -85,6 +85,8 @@ impl PaidHandler {
             artifacts: Vec::new(),
             record: None,
             windows: Vec::new(),
+            stopped: None,
+            folders: Vec::new(),
         });
         match job.spec.args["end"].as_str().unwrap_or("ok") {
             "fail" => Err(JobFailure::Final(error(&codes::COMFYUI_EXECUTION_FAILED))),

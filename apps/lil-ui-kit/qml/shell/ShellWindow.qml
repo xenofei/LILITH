@@ -628,6 +628,9 @@ Window {
     // accessibility only when a screen reader first asks the new window for it, so an
     // announcement made as the window first shows can be lost (Step 2b found it was).
     onVisibleChanged: {
+        // At once: a window still open would keep the app running without its own.
+        if (!visible)
+            OpenPicture.close()
         if (visible && layoutBanner.text !== "" && !layoutBanner.visible) {
             layoutBanner.show(undefined, false)
             bannerAnnouncement.start()
@@ -658,6 +661,7 @@ Window {
             createDock(panel.id)
         openedCard = docks.home.content.openedCard
         _confirmPanel = docks.confirmations ? docks.confirmations.content : null
+        OpenPicture.confirmPanel = _confirmPanel
         restoreLayout()
         _settling = false
         if (core)
@@ -995,10 +999,17 @@ Window {
         const content = dock.content
         if (!(content && content.dialogPopup && content.dialogPopup.visible))
             dock.focusPanel()
-        // A panel in a floating window: that window takes the keys.
+        // A panel in a floating window, or the user in the picture window: the panel's window takes the
+        // keys.
         const win = dock.content ? dock.content.Window.window : null
-        if (win && win !== root)
+        if (win && _inPictureWindow())
+            OpenPicture.bringForward(win)
+        else if (win && win !== root)
             win.requestActivate()
+    }
+
+    function _inPictureWindow() {
+        return !!OpenPicture.window && OpenPicture.window.active
     }
 
     // The open panels in Panels.js order.
@@ -1038,8 +1049,11 @@ Window {
             cyclePanel(-1)
         else if (action === "gpu.toggle_pause")
             gpuPauseToggleRequested()
-        else if (action === "notes.pick")
+        else if (action === "notes.pick") {
+            if (_inPictureWindow())
+                OpenPicture.bringForward(root)
             topBar.startPointing()
+        }
         else {
             const panel = Panels.byAction(action)
             if (panel)

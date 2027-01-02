@@ -38,6 +38,10 @@ const DIRS: &[&str] = &[
 /// ([`is_count`]).
 const PLAIN: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/diagnostics/bundle.rs", &["file"]),
+    (
+        "crates/lil-core/src/engines/comfyui/model_unread.rs",
+        &["words"],
+    ),
     ("crates/lil-core/src/inbox/entry.rs", &["id"]),
     (
         "crates/lil-core/src/interchange/handlers.rs",
@@ -57,9 +61,10 @@ const PLAIN: &[(&str, &[&str])] = &[
         &["what", "when", PROVIDER],
     ),
     ("crates/lil-core/src/projects/staleness.rs", &["version"]),
-    ("crates/lil-core/src/server/mod.rs", &["section"]),
+    ("crates/lil-core/src/server/suite_settings.rs", &["section"]),
     ("crates/lil-core/src/tools/dispatcher.rs", &["d.name"]),
     ("crates/lil-core/src/tools/record_stage.rs", &["d.name"]),
+    ("crates/lil-qt/src/state_file.rs", &["title"]),
 ];
 const PROVIDER: &str =
     "row.record.get(\"provider\").and_then(Value::as_str).unwrap_or(\"a provider\")";
@@ -102,7 +107,7 @@ const DEBUGGED: &[(&str, &[&str])] = &[
     ),
     ("crates/lil-core/src/docs/holds.rs", &["e"]),
     (
-        "crates/lil-core/src/engines/comfyui/handler.rs",
+        "crates/lil-core/src/engines/comfyui/handler/ingest.rs",
         &["file.filename", "file.subfolder"],
     ),
     (
@@ -129,10 +134,8 @@ const DEBUGGED: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/meter/caps.rs", &["outside", "spent"]),
     ("crates/lil-core/src/resources/mod.rs", &["purged"]),
     ("crates/lil-core/src/rpc.rs", &["timeout"]),
-    (
-        "crates/lil-core/src/server/mod.rs",
-        &["outcome", "report.steps"],
-    ),
+    ("crates/lil-core/src/server/notices.rs", &["outcome"]),
+    ("crates/lil-core/src/server/shutdown.rs", &["report.steps"]),
     ("crates/lil-core/src/store/order.rs", &["unlisted"]),
     ("crates/lil-core/src/store/suite_toml.rs", &["moved_from"]),
     ("crates/lil-core/src/store/versions.rs", &["stays"]),

@@ -68,10 +68,13 @@
 //!   topic as `{kind: "error", code, tool?, at}`.
 //!   A job's final failure is one too: as a [`JobCompletion`] it records the error with the job's
 //!   kind as the tool and the job's id; a cancel, a job that never started and a resolved unknown
-//!   job are not failures. Every message is kept redacted as a bundle's entries are, then with its
-//!   paths cut by the rule the core and the apps share (Appendix M "App reports"), as all free text
-//!   the store keeps: an occurrence's message and an event's free-text fields ([`EVENT_TEXT_KEYS`];
-//!   [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
+//!   job are not failures. The error that stopped a job which is done with a part of its work
+//!   ([`JobDone::stopped`]) is one like a failed job's, unless it is a cancel, and its run counts
+//!   as one that didn't work; so is the error of a Record step that failed, which ends a job
+//!   whose handler worked as failed ([`JobCompletion::record_failed`]). Every message is kept
+//!   redacted as a bundle's entries are, then with its paths cut by the rule the core and the apps
+//!   share (Appendix M "App reports"), as all free text the store keeps: an occurrence's message
+//!   and an event's free-text fields ([`EVENT_TEXT_KEYS`]; [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
 //!   redacted, and only the values under [`PATH_KEYS`] are cut: the rest, such as an id the core
 //!   reads back, is kept as it is.
 //! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the server hands every
@@ -168,8 +171,8 @@ use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
 use crate::events::{Op, PlaceComponent, Reporter, app_op, app_op_subject};
 use crate::jobs::{
-    COMPLETION_GRACE, JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started,
-    resolved_unknown,
+    COMPLETION_GRACE, JOB_CANCELLED, JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled,
+    never_started, resolved_unknown,
 };
 use crate::session::Session;
 use crate::store::FailPoints;
@@ -813,13 +816,13 @@ fn job_run(job: &JobCtx) -> String {
 
 impl JobCompletion for Diagnostics {
     /// A job's run starts ([`envrecord`]): opened in its span, with the record taken now,
-    /// its models those its graph names.
+    /// its models those its arguments name.
     fn started<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
         Box::pin(async move {
             let kind = job_run(job);
             self.run_opened(&kind, job.id.as_str());
-            let graph = Diagnostics::job_graph(job.spec.kind, &job.spec.args);
-            self.run_recorded(&kind, job.id.as_str(), graph).await;
+            self.run_recorded(&kind, job.id.as_str(), Some(&job.spec.args))
+                .await;
         })
     }
 
@@ -827,7 +830,7 @@ impl JobCompletion for Diagnostics {
         &'a self,
         job: &'a JobCtx,
         outcome: &'a Outcome<ToolOutput>,
-        _done: Option<&'a JobDone>,
+        done: Option<&'a JobDone>,
     ) -> JobFuture<'a, ()> {
         Box::pin(async move {
             // Not failures: a cancel, a job that never started, an unknown one you resolved.
@@ -836,13 +839,17 @@ impl JobCompletion for Diagnostics {
             {
                 self.record_job_error(job, error);
             }
+            let stopped = done.and_then(|done| done.stopped.as_ref());
+            if let Some(error) = stopped.filter(|e| e.code != JOB_CANCELLED) {
+                self.record_job_error(job, error);
+            }
             // Its run ends ([`envrecord`]), its error among its findings; a job that never
-            // started in this core has none.
-            self.run_closed(
-                &job_run(job),
-                job.id.as_str(),
-                matches!(outcome, Outcome::Ok(_)),
-            );
+            // started in this core has none. One that still has its Record step to come worked
+            // only once that has.
+            let ok = matches!(outcome, Outcome::Ok(_)) && stopped.is_none();
+            if !(ok && done.is_some_and(|done| done.record.is_some())) {
+                self.run_closed(&job_run(job), job.id.as_str(), ok);
+            }
             // An inventory read ComfyUI's version and nodes again: from now on they are the
             // environment ([`envrecord`]), without waiting past what a shutdown gives a completion.
             if job.spec.kind == INVENTORY_KIND && matches!(outcome, Outcome::Ok(_)) {
@@ -850,6 +857,17 @@ impl JobCompletion for Diagnostics {
                 self.keep_record(&record);
             }
         })
+    }
+
+    fn succeeded<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
+        self.run_closed(&job_run(job), job.id.as_str(), true);
+        Box::pin(std::future::ready(()))
+    }
+
+    fn record_failed<'a>(&'a self, job: &'a JobCtx, error: &'a ErrorBody) -> JobFuture<'a, ()> {
+        self.record_job_error(job, error);
+        self.run_closed(&job_run(job), job.id.as_str(), false);
+        Box::pin(std::future::ready(()))
     }
 }
 
@@ -862,12 +880,13 @@ impl ErrorSink for Diagnostics {
 /// The codes whose pass through the route verifies at once, claimed or not: a cap back below
 /// its alert level, a hardware alert's clear, a walk of a workspace that looked at everything
 /// and lists no orphan, an open that takes a workspace's locks, so serves it read-write, a
-/// workspace whose folder is watched, and a cycle of the integrity pass that ended with nothing
-/// left that doesn't match.
+/// workspace whose folder is watched, a cycle of the integrity pass that ended with nothing
+/// left that doesn't match, and an inventory of ComfyUI's models that read everything there is.
 pub const VERIFIED_AT_ONCE: &[&CodeSpec] = &[
     &codes::CAP_ALERT,
     &codes::HARDWARE_ALERT,
     &codes::INTEGRITY_MISMATCH,
+    &codes::MODEL_UNREADABLE,
     &codes::STORE_ORPHAN,
     &codes::WATCH_LOST,
     &codes::WORKSPACE_READ_ONLY,

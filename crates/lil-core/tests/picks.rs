@@ -20,8 +20,10 @@ use lil_core::interchange::thumbs::{ThumbOptions, ThumbService};
 use lil_core::projects::Redirect;
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
-use lil_core::store::{FailPoints, append_local_line, fsops};
-use lil_core::tools::pick_log::{Decision, PICKS_FILE, PickLine, forget_asset_copies};
+use lil_core::store::{FailPoints, StoreError, append_local_line, fsops};
+use lil_core::tools::pick_log::{
+    APPEND_BUDGET, Decision, PICKS_FILE, PickLine, forget_asset_copies,
+};
 use lil_core::tools::{
     AssetServices, Dispatcher, ErrorSink, PipelineHooks, TestGates, Thumbnails, core_registry,
 };
@@ -950,7 +952,6 @@ async fn a_held_log_delays_a_mark_by_its_short_budget_only() {
     let fx = Fx::new(&[KITE], false);
     let file = open_log(&fx.log());
     let lock = hold_append_lock(&file);
-    let start = tokio::time::Instant::now();
     let out = fx
         .ok_as(
             app(),
@@ -961,21 +962,19 @@ async fn a_held_log_delays_a_mark_by_its_short_budget_only() {
             ),
         )
         .await;
-    let took = start.elapsed();
-    // A bound on the wait, well above the 1 s budget, not a measurement (QA-031).
-    assert!(
-        took < Duration::from_secs(3),
-        "the mark answered after {took:?}"
-    );
+    // It answered while the log is still held.
+    drop(lock);
     assert_eq!(out["take"]["flag"], "pick", "{out}");
     let files = fx.manifest(KITE)["candidate_runs"][0]["files"].clone();
     assert_eq!(files[0]["flag"], "pick", "the mark stands: {files}");
     let failed = fx.reported("pick_log.append_failed");
-    assert!(
-        failed.iter().any(|(_, data)| data["tool"] == "asset.mark"),
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    // The budget its append had is the mark's own, not the store's 10 s.
+    assert_eq!(
+        failed[0].1,
+        json!({"tool": "asset.mark", "budget_ms": APPEND_BUDGET.as_millis() as u64}),
         "{failed:?}"
     );
-    drop(lock);
     assert!(jsonl(&fx.log()).is_empty());
     drop(file);
     fx.shutdown().await;
@@ -1192,12 +1191,16 @@ async fn lines_are_whole_under_concurrent_appends() {
                     recipe_body: None,
                 };
                 let text = format!("{}\n", serde_json::to_string(&line).unwrap());
-                // The pick log's own append, with the store's usual 10 s budget: eight writers
-                // without pause can starve one past the pick log's 1 s, which `log_pick`
-                // reports as `pick_log.append_failed` (`a_held_log_delays_a_mark_by_...`).
-                append_local_line(log.clone(), text, Duration::from_secs(10))
-                    .await
-                    .unwrap();
+                // The pick log's own append. Eight writers without pause can starve one past any
+                // budget, so a busy one tries again: it wrote nothing, or a line would be there
+                // twice below.
+                loop {
+                    match append_local_line(log.clone(), text.clone(), APPEND_BUDGET).await {
+                        Ok(()) => break,
+                        Err(StoreError::Busy(_)) => {}
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
             }
         }));
     }

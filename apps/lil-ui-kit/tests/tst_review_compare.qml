@@ -552,6 +552,8 @@ TestCase {
         verify(!find(cmp, "compareNext").enabled, "Next take is off")
         compare([find(cmp, "compareNext").Accessible.description, cmp.nextTip.text],
                 ["No other take to show.", "No other take to show."], "and says why")
+        // The bar over the view has come back with the asset: the button is in its place once that is laid out.
+        tryVerify(() => cmp.mapToItem(panel, 0, 0).y >= panel.viewBar.y + panel.viewBar.height && panel.viewBar.height > 0)
         mouseMove(find(cmp, "compareNext"))
         tryVerify(() => cmp.nextTip.visible, 2000, "the tooltip, under the pointer")
         verify(!find(cmp, "compareSwap").enabled, "Swap is off")
